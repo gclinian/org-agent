@@ -1,0 +1,483 @@
+{
+  "styles": {
+    "footer": {
+      "separator": true,
+      "separatorColor": "#E5E7EB"
+    }
+  },
+  "header": {
+    "layout": "vertical",
+    "flex": 0,
+    "spacing": "sm",
+    "backgroundColor": "#1F2A44",
+    "paddingAll": "20px",
+    "type": "box",
+    "contents": [
+      {
+        "flex": 0,
+        "text": "待審批 ・ 第 1 版 ・ #7F3A2B",
+        "size": "xs",
+        "color": "#B8C2D6",
+        "wrap": true,
+        "maxLines": 0,
+        "scaling": false,
+        "type": "text"
+      },
+      {
+        "flex": 0,
+        "text": "整理大安科技上季報價並安排檢討會",
+        "size": "lg",
+        "color": "#FFFFFF",
+        "weight": "bold",
+        "wrap": true,
+        "maxLines": 3,
+        "scaling": false,
+        "type": "text"
+      }
+    ]
+  },
+  "body": {
+    "layout": "vertical",
+    "flex": 0,
+    "spacing": "lg",
+    "paddingAll": "20px",
+    "type": "box",
+    "contents": [
+      {
+        "layout": "vertical",
+        "flex": 0,
+        "spacing": "sm",
+        "type": "box",
+        "contents": [
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "md",
+            "type": "box",
+            "contents": [
+              {
+                "flex": 2,
+                "text": "交辦主管",
+                "size": "sm",
+                "color": "#6B7280",
+                "wrap": false,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              },
+              {
+                "flex": 5,
+                "text": "林總",
+                "size": "sm",
+                "color": "#1F2937",
+                "weight": "regular",
+                "wrap": true,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "md",
+            "type": "box",
+            "contents": [
+              {
+                "flex": 2,
+                "text": "承辦人",
+                "size": "sm",
+                "color": "#6B7280",
+                "wrap": false,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              },
+              {
+                "flex": 5,
+                "text": "王小明",
+                "size": "sm",
+                "color": "#1F2937",
+                "weight": "regular",
+                "wrap": true,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "layout": "vertical",
+        "flex": 0,
+        "spacing": "sm",
+        "type": "box",
+        "contents": [
+          {
+            "flex": 0,
+            "text": "交辦內容",
+            "size": "xs",
+            "color": "#6B7280",
+            "weight": "bold",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "md",
+            "backgroundColor": "#F4F6FA",
+            "cornerRadius": "md",
+            "paddingAll": "12px",
+            "type": "box",
+            "contents": [
+              {
+                "layout": "vertical",
+                "flex": 0,
+                "backgroundColor": "#C3CBD9",
+                "width": "3px",
+                "type": "box",
+                "contents": []
+              },
+              {
+                "flex": 1,
+                "text": "小明，幫我整理大安科技上一季的報價，下週找時間跟我開個會檢討一下。",
+                "size": "sm",
+                "color": "#374151",
+                "wrap": true,
+                "lineSpacing": "4px",
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "color": "#E5E7EB",
+        "type": "separator"
+      },
+      {
+        "layout": "vertical",
+        "flex": 0,
+        "spacing": "sm",
+        "type": "box",
+        "contents": [
+          {
+            "flex": 0,
+            "text": "任務摘要",
+            "size": "sm",
+            "color": "#1F2A44",
+            "weight": "bold",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "flex": 0,
+            "text": "已從 CRM 查到大安科技上季共 3 筆報價，總金額 NT$2,380,000，其中 1 筆仍在議價中。建議下週三下午與林總開會檢討。",
+            "size": "sm",
+            "color": "#1F2937",
+            "wrap": true,
+            "lineSpacing": "4px",
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          }
+        ]
+      },
+      {
+        "layout": "vertical",
+        "flex": 0,
+        "spacing": "sm",
+        "type": "box",
+        "contents": [
+          {
+            "flex": 0,
+            "text": "報價重點",
+            "size": "sm",
+            "color": "#1F2A44",
+            "weight": "bold",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "sm",
+            "type": "box",
+            "contents": [
+              {
+                "flex": 0,
+                "text": "●",
+                "size": "xxs",
+                "color": "#2F6FED",
+                "wrap": false,
+                "offsetTop": "3px",
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              },
+              {
+                "flex": 1,
+                "text": "Q-2026-0712 伺服器維運合約 NT$1,260,000（已成交）",
+                "size": "sm",
+                "color": "#1F2937",
+                "wrap": true,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "sm",
+            "type": "box",
+            "contents": [
+              {
+                "flex": 0,
+                "text": "●",
+                "size": "xxs",
+                "color": "#2F6FED",
+                "wrap": false,
+                "offsetTop": "3px",
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              },
+              {
+                "flex": 1,
+                "text": "Q-2026-0805 資安健檢 NT$680,000（議價中，客戶希望降價 8%）",
+                "size": "sm",
+                "color": "#1F2937",
+                "wrap": true,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "sm",
+            "type": "box",
+            "contents": [
+              {
+                "flex": 0,
+                "text": "●",
+                "size": "xxs",
+                "color": "#2F6FED",
+                "wrap": false,
+                "offsetTop": "3px",
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              },
+              {
+                "flex": 1,
+                "text": "Q-2026-0911 教育訓練 NT$440,000（已送出）",
+                "size": "sm",
+                "color": "#1F2937",
+                "wrap": true,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "layout": "vertical",
+        "flex": 0,
+        "spacing": "sm",
+        "type": "box",
+        "contents": [
+          {
+            "flex": 0,
+            "text": "待確認事項",
+            "size": "sm",
+            "color": "#1F2A44",
+            "weight": "bold",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "sm",
+            "type": "box",
+            "contents": [
+              {
+                "flex": 0,
+                "text": "●",
+                "size": "xxs",
+                "color": "#2F6FED",
+                "wrap": false,
+                "offsetTop": "3px",
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              },
+              {
+                "flex": 1,
+                "text": "議價中報價的底價",
+                "size": "sm",
+                "color": "#1F2937",
+                "wrap": true,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "sm",
+            "type": "box",
+            "contents": [
+              {
+                "flex": 0,
+                "text": "●",
+                "size": "xxs",
+                "color": "#2F6FED",
+                "wrap": false,
+                "offsetTop": "3px",
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              },
+              {
+                "flex": 1,
+                "text": "付款條件是否維持月結 60 天",
+                "size": "sm",
+                "color": "#1F2937",
+                "wrap": true,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "layout": "vertical",
+        "flex": 0,
+        "spacing": "sm",
+        "backgroundColor": "#EEF2F7",
+        "cornerRadius": "md",
+        "paddingAll": "14px",
+        "type": "box",
+        "contents": [
+          {
+            "flex": 0,
+            "text": "建議會議時段",
+            "size": "xs",
+            "color": "#4A5B78",
+            "weight": "bold",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "flex": 0,
+            "text": "大安科技報價檢討會",
+            "size": "sm",
+            "color": "#1F2937",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "flex": 0,
+            "text": "12/16（三）14:00–15:00",
+            "size": "md",
+            "color": "#1F2A44",
+            "weight": "bold",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "flex": 0,
+            "text": "與會者：林總、王小明、陳經理",
+            "size": "xs",
+            "color": "#6B7280",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "flex": 0,
+            "text": "地點：台北總部 8F 第一會議室",
+            "size": "xs",
+            "color": "#6B7280",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          }
+        ]
+      }
+    ]
+  },
+  "footer": {
+    "layout": "vertical",
+    "flex": 0,
+    "spacing": "sm",
+    "paddingAll": "16px",
+    "type": "box",
+    "contents": [
+      {
+        "flex": 0,
+        "color": "#06C755",
+        "style": "primary",
+        "action": {
+          "label": "核准並回報老闆",
+          "data": "a=approve\u0026r=1\u0026t=7f3a2b00-0000-4000-8000-000000000000\u0026v=1",
+          "displayText": "核准並回報老闆",
+          "type": "postback"
+        },
+        "height": "md",
+        "scaling": false,
+        "type": "button"
+      },
+      {
+        "flex": 0,
+        "style": "secondary",
+        "action": {
+          "label": "退回修改",
+          "data": "a=reject\u0026r=1\u0026t=7f3a2b00-0000-4000-8000-000000000000\u0026v=1",
+          "displayText": "退回修改",
+          "inputOption": "openKeyboard",
+          "fillInText": "修改意見：",
+          "type": "postback"
+        },
+        "height": "md",
+        "scaling": false,
+        "type": "button"
+      }
+    ]
+  },
+  "size": "giga",
+  "type": "bubble"
+}

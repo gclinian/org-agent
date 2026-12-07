@@ -1,0 +1,188 @@
+{
+  "styles": {
+    "footer": {
+      "separator": true,
+      "separatorColor": "#E5E7EB"
+    }
+  },
+  "header": {
+    "layout": "vertical",
+    "flex": 0,
+    "spacing": "sm",
+    "backgroundColor": "#1F2A44",
+    "paddingAll": "20px",
+    "type": "box",
+    "contents": [
+      {
+        "flex": 0,
+        "text": "待審批 ・ 第 1 版 ・ #7F3A2B",
+        "size": "xs",
+        "color": "#B8C2D6",
+        "wrap": true,
+        "maxLines": 0,
+        "scaling": false,
+        "type": "text"
+      },
+      {
+        "flex": 0,
+        "text": "回覆客戶詢價",
+        "size": "lg",
+        "color": "#FFFFFF",
+        "weight": "bold",
+        "wrap": true,
+        "maxLines": 3,
+        "scaling": false,
+        "type": "text"
+      }
+    ]
+  },
+  "body": {
+    "layout": "vertical",
+    "flex": 0,
+    "spacing": "lg",
+    "paddingAll": "20px",
+    "type": "box",
+    "contents": [
+      {
+        "layout": "vertical",
+        "flex": 0,
+        "spacing": "sm",
+        "type": "box",
+        "contents": [
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "md",
+            "type": "box",
+            "contents": [
+              {
+                "flex": 2,
+                "text": "交辦主管",
+                "size": "sm",
+                "color": "#6B7280",
+                "wrap": false,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              },
+              {
+                "flex": 5,
+                "text": "林總",
+                "size": "sm",
+                "color": "#1F2937",
+                "weight": "regular",
+                "wrap": true,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "md",
+            "type": "box",
+            "contents": [
+              {
+                "flex": 2,
+                "text": "承辦人",
+                "size": "sm",
+                "color": "#6B7280",
+                "wrap": false,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              },
+              {
+                "flex": 5,
+                "text": "王小明",
+                "size": "sm",
+                "color": "#1F2937",
+                "weight": "regular",
+                "wrap": true,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "color": "#E5E7EB",
+        "type": "separator"
+      },
+      {
+        "layout": "vertical",
+        "flex": 0,
+        "spacing": "sm",
+        "type": "box",
+        "contents": [
+          {
+            "flex": 0,
+            "text": "任務摘要",
+            "size": "sm",
+            "color": "#1F2A44",
+            "weight": "bold",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "flex": 0,
+            "text": "已草擬回覆內容，請確認。",
+            "size": "sm",
+            "color": "#1F2937",
+            "wrap": true,
+            "lineSpacing": "4px",
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          }
+        ]
+      }
+    ]
+  },
+  "footer": {
+    "layout": "vertical",
+    "flex": 0,
+    "spacing": "sm",
+    "paddingAll": "16px",
+    "type": "box",
+    "contents": [
+      {
+        "flex": 0,
+        "color": "#06C755",
+        "style": "primary",
+        "action": {
+          "label": "核准並回報老闆",
+          "data": "a=approve\u0026r=1\u0026t=7f3a2b00-0000-4000-8000-000000000000\u0026v=1",
+          "displayText": "核准並回報老闆",
+          "type": "postback"
+        },
+        "height": "md",
+        "scaling": false,
+        "type": "button"
+      },
+      {
+        "flex": 0,
+        "style": "secondary",
+        "action": {
+          "label": "退回修改",
+          "data": "a=reject\u0026r=1\u0026t=7f3a2b00-0000-4000-8000-000000000000\u0026v=1",
+          "displayText": "退回修改",
+          "inputOption": "openKeyboard",
+          "fillInText": "修改意見：",
+          "type": "postback"
+        },
+        "height": "md",
+        "scaling": false,
+        "type": "button"
+      }
+    ]
+  },
+  "size": "giga",
+  "type": "bubble"
+}

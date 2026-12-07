@@ -1,0 +1,410 @@
+{
+  "header": {
+    "layout": "vertical",
+    "flex": 0,
+    "spacing": "sm",
+    "backgroundColor": "#0E7C5A",
+    "paddingAll": "20px",
+    "type": "box",
+    "contents": [
+      {
+        "flex": 0,
+        "text": "結案回報 ・ #7F3A2B",
+        "size": "xs",
+        "color": "#B8C2D6",
+        "wrap": true,
+        "maxLines": 0,
+        "scaling": false,
+        "type": "text"
+      },
+      {
+        "flex": 0,
+        "text": "整理大安科技上季報價並安排檢討會",
+        "size": "lg",
+        "color": "#FFFFFF",
+        "weight": "bold",
+        "wrap": true,
+        "maxLines": 3,
+        "scaling": false,
+        "type": "text"
+      }
+    ]
+  },
+  "body": {
+    "layout": "vertical",
+    "flex": 0,
+    "spacing": "lg",
+    "paddingAll": "20px",
+    "type": "box",
+    "contents": [
+      {
+        "layout": "vertical",
+        "flex": 0,
+        "spacing": "sm",
+        "type": "box",
+        "contents": [
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "md",
+            "type": "box",
+            "contents": [
+              {
+                "flex": 2,
+                "text": "承辦人",
+                "size": "sm",
+                "color": "#6B7280",
+                "wrap": false,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              },
+              {
+                "flex": 5,
+                "text": "王小明",
+                "size": "sm",
+                "color": "#1F2937",
+                "weight": "regular",
+                "wrap": true,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "md",
+            "type": "box",
+            "contents": [
+              {
+                "flex": 2,
+                "text": "狀態",
+                "size": "sm",
+                "color": "#6B7280",
+                "wrap": false,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              },
+              {
+                "flex": 5,
+                "text": "已結案",
+                "size": "sm",
+                "color": "#0E7C5A",
+                "weight": "bold",
+                "wrap": true,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "md",
+            "type": "box",
+            "contents": [
+              {
+                "flex": 2,
+                "text": "結案時間",
+                "size": "sm",
+                "color": "#6B7280",
+                "wrap": false,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              },
+              {
+                "flex": 5,
+                "text": "2026/12/09 16:30",
+                "size": "sm",
+                "color": "#1F2937",
+                "weight": "regular",
+                "wrap": true,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "layout": "vertical",
+        "flex": 0,
+        "spacing": "sm",
+        "type": "box",
+        "contents": [
+          {
+            "flex": 0,
+            "text": "交辦內容",
+            "size": "xs",
+            "color": "#6B7280",
+            "weight": "bold",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "md",
+            "backgroundColor": "#F4F6FA",
+            "cornerRadius": "md",
+            "paddingAll": "12px",
+            "type": "box",
+            "contents": [
+              {
+                "layout": "vertical",
+                "flex": 0,
+                "backgroundColor": "#C3CBD9",
+                "width": "3px",
+                "type": "box",
+                "contents": []
+              },
+              {
+                "flex": 1,
+                "text": "小明，幫我整理大安科技上一季的報價，下週找時間跟我開個會檢討一下。",
+                "size": "sm",
+                "color": "#374151",
+                "wrap": true,
+                "lineSpacing": "4px",
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "color": "#E5E7EB",
+        "type": "separator"
+      },
+      {
+        "layout": "vertical",
+        "flex": 0,
+        "spacing": "sm",
+        "type": "box",
+        "contents": [
+          {
+            "flex": 0,
+            "text": "處理摘要",
+            "size": "sm",
+            "color": "#1F2A44",
+            "weight": "bold",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "flex": 0,
+            "text": "王小明已核准助理草案：上季 3 筆報價共 NT$2,380,000，檢討會已排入行事曆。",
+            "size": "sm",
+            "color": "#1F2937",
+            "wrap": true,
+            "lineSpacing": "4px",
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          }
+        ]
+      },
+      {
+        "layout": "vertical",
+        "flex": 0,
+        "spacing": "sm",
+        "type": "box",
+        "contents": [
+          {
+            "flex": 0,
+            "text": "報價重點",
+            "size": "sm",
+            "color": "#1F2A44",
+            "weight": "bold",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "sm",
+            "type": "box",
+            "contents": [
+              {
+                "flex": 0,
+                "text": "●",
+                "size": "xxs",
+                "color": "#2F6FED",
+                "wrap": false,
+                "offsetTop": "3px",
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              },
+              {
+                "flex": 1,
+                "text": "Q-2026-0712 NT$1,260,000（已成交）",
+                "size": "sm",
+                "color": "#1F2937",
+                "wrap": true,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "sm",
+            "type": "box",
+            "contents": [
+              {
+                "flex": 0,
+                "text": "●",
+                "size": "xxs",
+                "color": "#2F6FED",
+                "wrap": false,
+                "offsetTop": "3px",
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              },
+              {
+                "flex": 1,
+                "text": "Q-2026-0805 NT$680,000（議價中）",
+                "size": "sm",
+                "color": "#1F2937",
+                "wrap": true,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "layout": "vertical",
+        "flex": 0,
+        "spacing": "sm",
+        "backgroundColor": "#EEF2F7",
+        "cornerRadius": "md",
+        "paddingAll": "14px",
+        "type": "box",
+        "contents": [
+          {
+            "flex": 0,
+            "text": "已排定會議",
+            "size": "xs",
+            "color": "#4A5B78",
+            "weight": "bold",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "flex": 0,
+            "text": "大安科技報價檢討會",
+            "size": "sm",
+            "color": "#1F2937",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "flex": 0,
+            "text": "12/16（三）14:00–15:00",
+            "size": "md",
+            "color": "#1F2A44",
+            "weight": "bold",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "flex": 0,
+            "text": "與會者：林總、王小明、陳經理",
+            "size": "xs",
+            "color": "#6B7280",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "flex": 0,
+            "text": "地點：台北總部 8F 第一會議室",
+            "size": "xs",
+            "color": "#6B7280",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          }
+        ]
+      },
+      {
+        "layout": "vertical",
+        "flex": 0,
+        "spacing": "sm",
+        "type": "box",
+        "contents": [
+          {
+            "flex": 0,
+            "text": "執行結果",
+            "size": "sm",
+            "color": "#1F2A44",
+            "weight": "bold",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "sm",
+            "type": "box",
+            "contents": [
+              {
+                "flex": 0,
+                "text": "✓",
+                "size": "xxs",
+                "color": "#0E7C5A",
+                "wrap": false,
+                "offsetTop": "3px",
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              },
+              {
+                "flex": 1,
+                "text": "已建立會議「大安科技報價檢討會」12/16（三）14:00–15:00",
+                "size": "sm",
+                "color": "#1F2937",
+                "wrap": true,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "size": "giga",
+  "type": "bubble"
+}

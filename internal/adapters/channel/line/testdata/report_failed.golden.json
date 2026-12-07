@@ -1,0 +1,223 @@
+{
+  "header": {
+    "layout": "vertical",
+    "flex": 0,
+    "spacing": "sm",
+    "backgroundColor": "#B42318",
+    "paddingAll": "20px",
+    "type": "box",
+    "contents": [
+      {
+        "flex": 0,
+        "text": "任務失敗 ・ #7F3A2B",
+        "size": "xs",
+        "color": "#B8C2D6",
+        "wrap": true,
+        "maxLines": 0,
+        "scaling": false,
+        "type": "text"
+      },
+      {
+        "flex": 0,
+        "text": "整理大安科技上季報價並安排檢討會",
+        "size": "lg",
+        "color": "#FFFFFF",
+        "weight": "bold",
+        "wrap": true,
+        "maxLines": 3,
+        "scaling": false,
+        "type": "text"
+      }
+    ]
+  },
+  "body": {
+    "layout": "vertical",
+    "flex": 0,
+    "spacing": "lg",
+    "paddingAll": "20px",
+    "type": "box",
+    "contents": [
+      {
+        "layout": "vertical",
+        "flex": 0,
+        "spacing": "sm",
+        "type": "box",
+        "contents": [
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "md",
+            "type": "box",
+            "contents": [
+              {
+                "flex": 2,
+                "text": "承辦人",
+                "size": "sm",
+                "color": "#6B7280",
+                "wrap": false,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              },
+              {
+                "flex": 5,
+                "text": "王小明",
+                "size": "sm",
+                "color": "#1F2937",
+                "weight": "regular",
+                "wrap": true,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "md",
+            "type": "box",
+            "contents": [
+              {
+                "flex": 2,
+                "text": "狀態",
+                "size": "sm",
+                "color": "#6B7280",
+                "wrap": false,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              },
+              {
+                "flex": 5,
+                "text": "處理失敗",
+                "size": "sm",
+                "color": "#B42318",
+                "weight": "bold",
+                "wrap": true,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "md",
+            "type": "box",
+            "contents": [
+              {
+                "flex": 2,
+                "text": "結案時間",
+                "size": "sm",
+                "color": "#6B7280",
+                "wrap": false,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              },
+              {
+                "flex": 5,
+                "text": "2026/12/09 16:30",
+                "size": "sm",
+                "color": "#1F2937",
+                "weight": "regular",
+                "wrap": true,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "layout": "vertical",
+        "flex": 0,
+        "spacing": "sm",
+        "type": "box",
+        "contents": [
+          {
+            "flex": 0,
+            "text": "交辦內容",
+            "size": "xs",
+            "color": "#6B7280",
+            "weight": "bold",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "md",
+            "backgroundColor": "#F4F6FA",
+            "cornerRadius": "md",
+            "paddingAll": "12px",
+            "type": "box",
+            "contents": [
+              {
+                "layout": "vertical",
+                "flex": 0,
+                "backgroundColor": "#C3CBD9",
+                "width": "3px",
+                "type": "box",
+                "contents": []
+              },
+              {
+                "flex": 1,
+                "text": "小明，幫我整理大安科技上一季的報價。",
+                "size": "sm",
+                "color": "#374151",
+                "wrap": true,
+                "lineSpacing": "4px",
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "layout": "vertical",
+        "flex": 0,
+        "spacing": "xs",
+        "backgroundColor": "#FEF3F2",
+        "borderColor": "#FDA29B",
+        "borderWidth": "1px",
+        "cornerRadius": "md",
+        "paddingAll": "12px",
+        "type": "box",
+        "contents": [
+          {
+            "flex": 0,
+            "text": "失敗原因",
+            "size": "xs",
+            "color": "#B42318",
+            "weight": "bold",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "flex": 0,
+            "text": "CRM 系統連線逾時，重試 3 次後仍失敗。",
+            "size": "sm",
+            "color": "#7A271A",
+            "wrap": true,
+            "lineSpacing": "4px",
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          }
+        ]
+      }
+    ]
+  },
+  "size": "giga",
+  "type": "bubble"
+}

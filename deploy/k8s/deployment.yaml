@@ -1,0 +1,77 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: org-agent
+  labels:
+    app.kubernetes.io/name: org-agent
+spec:
+  # 服務完全無狀態（任務、草稿、對話紀錄皆在 PostgreSQL），可任意水平擴充。
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: org-agent
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: org-agent
+    spec:
+      # SIGTERM → /readyz 轉 503 → 停止接收新請求 → 排空 in-flight 任務 → 結束。
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: org-agent
+      containers:
+        - name: org-agent
+          image: org-agent
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: org-agent-config
+            - secretRef:
+                name: org-agent-secrets
+          lifecycle:
+            # 給 Service / Ingress 幾秒鐘把這個 Pod 從端點移除，再開始優雅關機。
+            # （映像檔沒有 shell，使用 Kubernetes 1.30+ 內建的 sleep 動作）
+            preStop:
+              sleep:
+                seconds: 5
+          startupProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

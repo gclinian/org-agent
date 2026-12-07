@@ -1,0 +1,436 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/gclinian/org-agent/internal/domain"
+	"github.com/gclinian/org-agent/internal/ports"
+)
+
+// Limits of calendar_find_free_slots.
+const (
+	// MaxFreeSlots caps the number of free slots returned.
+	MaxFreeSlots = 24
+	// MaxSearchDays is the longest date range, in days, one search may cover.
+	MaxSearchDays = 31
+	// DefaultMeetingMinutes is the meeting length assumed when none is given.
+	DefaultMeetingMinutes = 60
+	// MinMeetingMinutes and MaxMeetingMinutes bound duration_minutes.
+	MinMeetingMinutes = 15
+	MaxMeetingMinutes = 480
+	// SlotAlignment is the granularity of candidate start times.
+	SlotAlignment = 30 * time.Minute
+)
+
+// MaxMeetingDuration is the longest meeting calendar_create_meeting accepts.
+const MaxMeetingDuration = 8 * time.Hour
+
+// workWindow is a working-hours window within a day, as offsets from 00:00.
+type workWindow struct{ start, end time.Duration }
+
+var (
+	morningWindow   = workWindow{9 * time.Hour, 12 * time.Hour}
+	afternoonWindow = workWindow{13 * time.Hour, 18 * time.Hour}
+)
+
+// windowsFor returns the working windows of a part of day; "" means any.
+// Unknown values have no windows.
+func windowsFor(partOfDay string) []workWindow {
+	switch partOfDay {
+	case ports.PartOfDayMorning:
+		return []workWindow{morningWindow}
+	case ports.PartOfDayAfternoon:
+		return []workWindow{afternoonWindow}
+	case ports.PartOfDayAny, "":
+		return []workWindow{morningWindow, afternoonWindow}
+	default:
+		return nil
+	}
+}
+
+// FindFreeSlots computes the free meeting slots between the calendar days of
+// from and to (inclusive, both read in loc).
+//
+// Rules: only Monday to Friday; working windows are 09:00–12:00 (morning)
+// and 13:00–18:00 (afternoon), and "any" (or "") means both but a slot never
+// spans the lunch break; candidate starts are aligned to 30 minutes from the
+// window start; a candidate [start, start+duration) qualifies when it lies
+// entirely inside one window, overlaps no busy interval (intervals are
+// half-open, so back-to-back meetings are fine) and starts at or after
+// notBefore (ignored when zero). Slots are chronological, carry loc, and at
+// most MaxFreeSlots are returned. An unknown partOfDay or a non-positive
+// duration yields no slots. The result is never nil. loc nil means UTC.
+func FindFreeSlots(busy []domain.TimeSlot, from, to time.Time, partOfDay string, duration time.Duration, notBefore time.Time, loc *time.Location) []domain.TimeSlot {
+	slots := make([]domain.TimeSlot, 0)
+	windows := windowsFor(partOfDay)
+	if duration <= 0 || len(windows) == 0 {
+		return slots
+	}
+	loc = mustLocation(loc)
+	fy, fm, fd := from.In(loc).Date()
+	ty, tm, td := to.In(loc).Date()
+	last := time.Date(ty, tm, td, 0, 0, 0, 0, loc)
+
+	for i := 0; ; i++ {
+		// time.Date normalises the day overflow and stays correct across DST.
+		day := time.Date(fy, fm, fd+i, 0, 0, 0, 0, loc)
+		if day.After(last) {
+			break
+		}
+		if wd := day.Weekday(); wd == time.Saturday || wd == time.Sunday {
+			continue
+		}
+		y, m, d := day.Date()
+		for _, w := range windows {
+			wStart := time.Date(y, m, d, 0, 0, 0, 0, loc).Add(w.start)
+			wEnd := time.Date(y, m, d, 0, 0, 0, 0, loc).Add(w.end)
+			for start := wStart; !start.Add(duration).After(wEnd); start = start.Add(SlotAlignment) {
+				if !notBefore.IsZero() && start.Before(notBefore) {
+					continue
+				}
+				cand := domain.TimeSlot{Start: start, End: start.Add(duration)}
+				if overlapsAny(cand, busy) {
+					continue
+				}
+				slots = append(slots, cand)
+				if len(slots) == MaxFreeSlots {
+					return slots
+				}
+			}
+		}
+	}
+	return slots
+}
+
+func overlapsAny(s domain.TimeSlot, busy []domain.TimeSlot) bool {
+	for _, b := range busy {
+		if s.Overlaps(b) {
+			return true
+		}
+	}
+	return false
+}
+
+// ---- calendar_find_free_slots ---------------------------------------------
+
+const freeSlotsArgHint = `正確範例：{"date_from":"2026-12-16","date_to":"2026-12-18","part_of_day":"afternoon","duration_minutes":60}。`
+
+const freeSlotsDescription = `查詢「目前承辦人本人」行事曆在指定日期範圍內的空檔，用於安排或建議會議時間；只能讀取，不會建立會議。` +
+	`只會回傳週一至週五、上班時段內的時段：上午 09:00–12:00、下午 13:00–18:00（不跨午休），開始時間以 30 分鐘為單位，且不早於現在時間，最多 24 筆。` +
+	`date_from 為必填的起始日期（YYYY-MM-DD）；date_to 為結束日期（含當日，預設等於 date_from，範圍最多 31 天）；` +
+	`part_of_day 為 morning（上午）、afternoon（下午）或 any（全天，預設）；duration_minutes 為會議長度（分鐘，15–480，預設 60）。` +
+	`回傳的 busy 是範圍內既有的會議，free_slots 是可用時段，時間皆含公司時區的 UTC 偏移。`
+
+var freeSlotsParameters = json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "date_from": {
+      "type": "string",
+      "description": "起始日期 YYYY-MM-DD（公司當地日期），例如 2026-12-16。"
+    },
+    "date_to": {
+      "type": "string",
+      "description": "結束日期 YYYY-MM-DD（含當日）。省略時只查 date_from 當天；與 date_from 相距最多 31 天。"
+    },
+    "part_of_day": {
+      "type": "string",
+      "enum": ["morning", "afternoon", "any"],
+      "description": "時段：morning=上午 09:00–12:00、afternoon=下午 13:00–18:00、any=兩者皆可（預設）。"
+    },
+    "duration_minutes": {
+      "type": "integer",
+      "description": "會議長度（分鐘），15 到 480，預設 60。"
+    }
+  },
+  "required": ["date_from"]
+}`)
+
+type calendarFindFreeSlots struct {
+	cal   ports.CalendarGateway
+	clock ports.Clock
+	loc   *time.Location
+}
+
+// NewCalendarFindFreeSlots returns the calendar_find_free_slots tool. It
+// always searches the acting employee's own calendar, interprets dates in loc
+// (UTC when nil) and never offers slots before clock.Now(). cal and clock
+// must not be nil.
+func NewCalendarFindFreeSlots(cal ports.CalendarGateway, clock ports.Clock, loc *time.Location) ports.Tool {
+	requireNonNil(ports.ToolCalendarFindFreeSlots, "CalendarGateway", cal == nil)
+	requireNonNil(ports.ToolCalendarFindFreeSlots, "Clock", clock == nil)
+	return &calendarFindFreeSlots{cal: cal, clock: clock, loc: mustLocation(loc)}
+}
+
+// Spec implements ports.Tool.
+func (t *calendarFindFreeSlots) Spec() ports.ToolSpec {
+	return ports.ToolSpec{
+		Name:        ports.ToolCalendarFindFreeSlots,
+		Description: freeSlotsDescription,
+		Parameters:  freeSlotsParameters,
+	}
+}
+
+// Execute implements ports.Tool.
+func (t *calendarFindFreeSlots) Execute(ctx context.Context, in ports.ToolInput) (ports.ToolResult, error) {
+	const name = ports.ToolCalendarFindFreeSlots
+	if in.Actor.ID == "" {
+		return ports.ToolResult{}, ports.NewToolArgumentError(name, "無法判斷要查詢誰的行事曆：此工具只能查詢目前承辦人本人的行事曆，但目前沒有承辦人身分。")
+	}
+	var args ports.FreeSlotsArgs
+	if err := decodeArgs(name, in.Arguments, &args, freeSlotsArgHint); err != nil {
+		return ports.ToolResult{}, err
+	}
+	from, to, part, minutes, err := t.validate(args)
+	if err != nil {
+		return ports.ToolResult{}, err
+	}
+
+	rangeStart := from
+	rangeEnd := time.Date(to.Year(), to.Month(), to.Day()+1, 0, 0, 0, 0, t.loc)
+	meetings, err := t.cal.ListMeetings(ctx, in.Actor.ID, rangeStart, rangeEnd)
+	if err != nil {
+		return ports.ToolResult{}, fmt.Errorf("%s: list meetings: %w", name, err)
+	}
+	slices.SortStableFunc(meetings, func(a, b domain.Meeting) int { return a.Start.Compare(b.Start) })
+
+	busy := make([]domain.TimeSlot, 0, len(meetings))
+	busyOut := make([]ports.BusySlot, 0, len(meetings))
+	for _, m := range meetings {
+		slot := domain.TimeSlot{Start: m.Start.In(t.loc), End: m.End.In(t.loc)}
+		busy = append(busy, slot)
+		busyOut = append(busyOut, ports.BusySlot{Title: m.Title, Slot: slot})
+	}
+
+	free := FindFreeSlots(busy, from, to, part, time.Duration(minutes)*time.Minute, t.clock.Now(), t.loc)
+
+	owner := in.Actor.Name
+	if owner == "" {
+		owner = in.Actor.ID
+	}
+	res := ports.FreeSlotsResult{
+		Owner:           owner,
+		Timezone:        t.loc.String(),
+		DateFrom:        from.Format(dateLayout),
+		DateTo:          to.Format(dateLayout),
+		PartOfDay:       part,
+		DurationMinutes: minutes,
+		Busy:            busyOut,
+		FreeSlots:       free,
+	}
+	content, err := marshalResult(name, res)
+	if err != nil {
+		return ports.ToolResult{}, err
+	}
+	return ports.ToolResult{Content: content, Summary: freeSlotsSummary(from, to, part, free)}, nil
+}
+
+// validate checks and normalises the arguments, applying defaults.
+func (t *calendarFindFreeSlots) validate(args ports.FreeSlotsArgs) (from, to time.Time, part string, minutes int, err error) {
+	const name = ports.ToolCalendarFindFreeSlots
+	fail := func(format string, a ...any) (time.Time, time.Time, string, int, error) {
+		return time.Time{}, time.Time{}, "", 0, ports.NewToolArgumentError(name, format, a...)
+	}
+
+	if strings.TrimSpace(args.DateFrom) == "" {
+		return fail("缺少必填參數 date_from（起始日期，格式 YYYY-MM-DD）。%s", freeSlotsArgHint)
+	}
+	if from, err = parseDate(args.DateFrom, t.loc); err != nil {
+		return fail("date_from「%s」不是有效日期，請使用 YYYY-MM-DD 格式，例如 2026-12-16。", args.DateFrom)
+	}
+	to = from
+	if strings.TrimSpace(args.DateTo) != "" {
+		if to, err = parseDate(args.DateTo, t.loc); err != nil {
+			return fail("date_to「%s」不是有效日期，請使用 YYYY-MM-DD 格式，例如 2026-12-18。", args.DateTo)
+		}
+	}
+	if to.Before(from) {
+		return fail("date_to（%s）不可早於 date_from（%s），請修正日期範圍。", to.Format(dateLayout), from.Format(dateLayout))
+	}
+	// Count calendar days with time.Date so DST transitions do not skew it.
+	days := 1
+	for d := from; d.Before(to); d = time.Date(d.Year(), d.Month(), d.Day()+1, 0, 0, 0, 0, t.loc) {
+		days++
+		if days > MaxSearchDays {
+			return fail("日期範圍最多 %d 天（目前為 %s 至 %s），請縮小範圍後分次查詢。", MaxSearchDays, from.Format(dateLayout), to.Format(dateLayout))
+		}
+	}
+
+	part = strings.ToLower(strings.TrimSpace(args.PartOfDay))
+	if part == "" {
+		part = ports.PartOfDayAny
+	}
+	if windowsFor(part) == nil {
+		return fail("part_of_day「%s」無效，只能是 morning（上午）、afternoon（下午）或 any（全天）。", args.PartOfDay)
+	}
+
+	minutes = args.DurationMinutes
+	if minutes == 0 {
+		minutes = DefaultMeetingMinutes
+	}
+	if minutes < MinMeetingMinutes || minutes > MaxMeetingMinutes {
+		return fail("duration_minutes 必須介於 %d 到 %d 分鐘之間（目前為 %d），例如 60 代表一小時。", MinMeetingMinutes, MaxMeetingMinutes, args.DurationMinutes)
+	}
+	return from, to, part, minutes, nil
+}
+
+// freeSlotsSummary renders e.g. "12/16（三）下午有 5 個可用時段，最早 14:00".
+func freeSlotsSummary(from, to time.Time, part string, free []domain.TimeSlot) string {
+	sameDay := from.Equal(to)
+	scope := formatDay(from)
+	if !sameDay {
+		scope += "–" + formatDay(to)
+	}
+	switch part {
+	case ports.PartOfDayMorning:
+		scope += "上午"
+	case ports.PartOfDayAfternoon:
+		scope += "下午"
+	}
+	if len(free) == 0 {
+		return scope + "沒有可用時段"
+	}
+	count := fmt.Sprintf("有 %d 個", len(free))
+	if len(free) >= MaxFreeSlots {
+		count = fmt.Sprintf("至少有 %d 個", len(free))
+	}
+	earliest := free[0].Start.Format("15:04")
+	if !sameDay {
+		earliest = formatDay(free[0].Start) + earliest
+	}
+	return fmt.Sprintf("%s%s可用時段，最早 %s", scope, count, earliest)
+}
+
+// ---- calendar_create_meeting ----------------------------------------------
+
+const createMeetingArgHint = `start 與 end 必須是含時區的 RFC 3339 時間字串。正確範例：{"title":"大安科技報價討論","start":"2026-12-16T14:00:00+08:00","end":"2026-12-16T15:00:00+08:00","attendees":["王小明"],"location":"3F 會議室"}。`
+
+const createMeetingDescription = `在「目前承辦人本人」的行事曆上建立一場會議（會寫入行事曆，屬於有副作用的動作，須經承辦人核准後才會執行）。` +
+	`請先用 calendar_find_free_slots 確認時段空檔再使用。` +
+	`title 為必填的會議主題；start、end 為必填的開始與結束時間，須為含時區的 RFC 3339 格式（例如 2026-12-16T14:00:00+08:00），end 必須晚於 start，會議最長 8 小時；` +
+	`attendees 為與會者姓名清單；location 為地點；agenda 為議程說明。同一任務重複執行不會重複建立會議。`
+
+var createMeetingParameters = json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "title": {
+      "type": "string",
+      "description": "會議主題，例如「大安科技報價討論」。"
+    },
+    "start": {
+      "type": "string",
+      "description": "開始時間，含時區的 RFC 3339 格式，例如 2026-12-16T14:00:00+08:00。"
+    },
+    "end": {
+      "type": "string",
+      "description": "結束時間，含時區的 RFC 3339 格式，必須晚於 start，且會議長度不超過 8 小時。"
+    },
+    "attendees": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "與會者姓名清單，例如 [\"王小明\", \"大安科技 陳經理\"]。"
+    },
+    "location": {
+      "type": "string",
+      "description": "會議地點或線上會議連結。"
+    },
+    "agenda": {
+      "type": "string",
+      "description": "議程或會議目的說明。"
+    }
+  },
+  "required": ["title", "start", "end"]
+}`)
+
+type calendarCreateMeeting struct {
+	cal   ports.CalendarGateway
+	clock ports.Clock
+	loc   *time.Location
+}
+
+// NewCalendarCreateMeeting returns the mutating calendar_create_meeting tool.
+// Its arguments are a domain.MeetingProposal; the meeting is created on the
+// acting employee's calendar with the input's TaskID and IdempotencyKey, so
+// running it again with the same key returns the existing meeting instead of
+// creating a second one. New meetings are stamped with clock.Now() as
+// CreatedAt. Times in the result carry loc (UTC when nil). cal and clock
+// must not be nil.
+func NewCalendarCreateMeeting(cal ports.CalendarGateway, clock ports.Clock, loc *time.Location) ports.Tool {
+	requireNonNil(ports.ToolCalendarCreateMeeting, "CalendarGateway", cal == nil)
+	requireNonNil(ports.ToolCalendarCreateMeeting, "Clock", clock == nil)
+	return &calendarCreateMeeting{cal: cal, clock: clock, loc: mustLocation(loc)}
+}
+
+// Spec implements ports.Tool.
+func (t *calendarCreateMeeting) Spec() ports.ToolSpec {
+	return ports.ToolSpec{
+		Name:        ports.ToolCalendarCreateMeeting,
+		Description: createMeetingDescription,
+		Parameters:  createMeetingParameters,
+		Mutating:    true,
+	}
+}
+
+// Execute implements ports.Tool.
+func (t *calendarCreateMeeting) Execute(ctx context.Context, in ports.ToolInput) (ports.ToolResult, error) {
+	const name = ports.ToolCalendarCreateMeeting
+	if in.Actor.ID == "" {
+		return ports.ToolResult{}, ports.NewToolArgumentError(name, "無法判斷要在誰的行事曆建立會議：此工具只能寫入目前承辦人本人的行事曆，但目前沒有承辦人身分。")
+	}
+	var p domain.MeetingProposal
+	if err := decodeArgs(name, in.Arguments, &p, createMeetingArgHint); err != nil {
+		return ports.ToolResult{}, err
+	}
+	p.Title = strings.TrimSpace(p.Title)
+	switch {
+	case p.Title == "":
+		return ports.ToolResult{}, ports.NewToolArgumentError(name, "缺少必填參數 title（會議主題）。%s", createMeetingArgHint)
+	case p.Start.IsZero():
+		return ports.ToolResult{}, ports.NewToolArgumentError(name, "缺少必填參數 start（開始時間）。%s", createMeetingArgHint)
+	case p.End.IsZero():
+		return ports.ToolResult{}, ports.NewToolArgumentError(name, "缺少必填參數 end（結束時間）。%s", createMeetingArgHint)
+	case !p.End.After(p.Start):
+		return ports.ToolResult{}, ports.NewToolArgumentError(name, "end（%s）必須晚於 start（%s），請修正會議時間。",
+			p.End.In(t.loc).Format(time.RFC3339), p.Start.In(t.loc).Format(time.RFC3339))
+	case p.End.Sub(p.Start) > MaxMeetingDuration:
+		return ports.ToolResult{}, ports.NewToolArgumentError(name, "會議長度不可超過 8 小時（目前為 %s 至 %s），請縮短會議或拆成多場。",
+			p.Start.In(t.loc).Format(time.RFC3339), p.End.In(t.loc).Format(time.RFC3339))
+	}
+
+	m := domain.Meeting{
+		OwnerID:        in.Actor.ID,
+		Title:          p.Title,
+		Start:          p.Start,
+		End:            p.End,
+		Attendees:      slices.Clone(p.Attendees),
+		Location:       strings.TrimSpace(p.Location),
+		Agenda:         strings.TrimSpace(p.Agenda),
+		Source:         domain.MeetingSourceAgent,
+		TaskID:         in.TaskID,
+		IdempotencyKey: in.IdempotencyKey,
+		CreatedAt:      t.clock.Now(),
+	}
+	saved, created, err := t.cal.CreateMeeting(ctx, m)
+	if err != nil {
+		return ports.ToolResult{}, fmt.Errorf("%s: create meeting: %w", name, err)
+	}
+
+	saved.Start = inLoc(saved.Start, t.loc)
+	saved.End = inLoc(saved.End, t.loc)
+	saved.CreatedAt = inLoc(saved.CreatedAt, t.loc)
+	content, err := marshalResult(name, ports.CreateMeetingResult{Meeting: saved, Created: created})
+	if err != nil {
+		return ports.ToolResult{}, err
+	}
+
+	when := domain.FormatTimeRange(saved.Start, saved.End)
+	summary := fmt.Sprintf("已建立會議「%s」%s", saved.Title, when)
+	if !created {
+		summary = fmt.Sprintf("會議「%s」%s 先前已建立，未重複新增", saved.Title, when)
+	}
+	return ports.ToolResult{Content: content, Summary: summary}, nil
+}

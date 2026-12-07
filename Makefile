@@ -1,0 +1,106 @@
+SHELL := /bin/bash
+.DEFAULT_GOAL := help
+
+VERSION  ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+IMAGE    ?= org-agent:$(VERSION)
+BASE_URL ?= http://localhost:8080
+TEST_PG_PORT ?= 55433
+TEST_DATABASE_URL ?= postgres://postgres:test@localhost:$(TEST_PG_PORT)/postgres?sslmode=disable
+
+.PHONY: help
+help: ## 顯示所有指令
+	@grep -E '^[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*## "}{printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
+
+# ---- 開發 -------------------------------------------------------------------
+.PHONY: build
+build: ## 編譯 server 與 mockcli 到 ./bin
+	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o bin/org-agent ./cmd/server
+	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/mockcli ./cmd/mockcli
+
+.PHONY: run
+run: ## 本機執行（讀取 .env；需要可連線的 PostgreSQL，可先 make db-up）
+	go run ./cmd/server
+
+.PHONY: run-offline
+run-offline: ## 零依賴執行：記憶體儲存 + 規則式假 LLM（免資料庫、免金鑰、免 LINE）
+	STORAGE_DRIVER=memory LLM_PROVIDER=mock LOG_FORMAT=text go run ./cmd/server
+
+.PHONY: fmt
+fmt: ## gofmt
+	gofmt -w cmd internal migrations
+
+.PHONY: lint
+lint: ## gofmt 檢查 + go vet
+	@test -z "$$(gofmt -l cmd internal migrations)" || (echo "gofmt needed:"; gofmt -l cmd internal migrations; exit 1)
+	go vet ./...
+
+.PHONY: tidy
+tidy: ## go mod tidy
+	go mod tidy
+
+# ---- 測試 -------------------------------------------------------------------
+.PHONY: test
+test: ## 單元測試 + 整合測試（記憶體後端，不需資料庫）
+	go test -race -count=1 ./...
+
+.PHONY: test-integration
+test-integration: ## 以真實 PostgreSQL 16 重跑全部測試（自動啟動並清除暫時容器）
+	@docker rm -f org-agent-test-pg >/dev/null 2>&1 || true
+	docker run -d --name org-agent-test-pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:$(TEST_PG_PORT):5432 postgres:16-alpine >/dev/null
+	@echo "waiting for PostgreSQL..."; \
+	for i in $$(seq 1 60); do docker exec org-agent-test-pg pg_isready -U postgres >/dev/null 2>&1 && break; sleep 1; done; sleep 1
+	TEST_DATABASE_URL='$(TEST_DATABASE_URL)' go test -race -count=1 ./... ; status=$$? ; \
+	docker rm -f org-agent-test-pg >/dev/null ; exit $$status
+
+.PHONY: cover
+cover: ## 產生覆蓋率報告 coverage.html
+	go test -race -count=1 -coverprofile=coverage.out ./...
+	go tool cover -html=coverage.out -o coverage.html
+	@go tool cover -func=coverage.out | tail -1
+
+# ---- Docker -----------------------------------------------------------------
+.PHONY: docker-build
+docker-build: ## 建置映像檔
+	docker build --build-arg VERSION=$(VERSION) -t $(IMAGE) .
+
+.PHONY: up
+up: ## docker compose up --build（背景執行）
+	docker compose up --build -d
+	@echo "→ $(BASE_URL)/readyz"
+
+.PHONY: down
+down: ## 停止並移除容器（保留資料）
+	docker compose down
+
+.PHONY: reset
+reset: ## 停止並清除所有資料
+	docker compose down -v
+
+.PHONY: logs
+logs: ## 追蹤 app 日誌
+	docker compose logs -f app
+
+.PHONY: db-up
+db-up: ## 只啟動 PostgreSQL（搭配 make run）
+	docker compose up -d postgres
+
+.PHONY: psql
+psql: ## 進入資料庫
+	docker compose exec postgres psql -U orgagent -d orgagent
+
+# ---- 免 LINE 測試 -----------------------------------------------------------
+.PHONY: demo
+demo: ## 對執行中的服務自動跑完整 Demo 劇本（派工→草擬→退回→重擬→核准→回報）
+	go run ./cmd/mockcli -url $(BASE_URL) demo
+
+.PHONY: chat-boss
+chat-boss: ## 以老闆身分互動（mock channel）
+	go run ./cmd/mockcli -url $(BASE_URL) chat -as mock-boss
+
+.PHONY: chat-staff
+chat-staff: ## 以小明身分互動（mock channel）
+	go run ./cmd/mockcli -url $(BASE_URL) chat -as mock-xiaoming
+
+.PHONY: clean
+clean: ## 清除建置產物
+	rm -rf bin dist coverage.out coverage.html

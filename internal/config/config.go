@@ -1,0 +1,380 @@
+// Package config reads the service configuration from environment variables
+// (twelve-factor style) and validates it before anything else starts.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/url"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Environment names.
+const (
+	EnvDevelopment = "development"
+	EnvProduction  = "production"
+)
+
+// Storage drivers.
+const (
+	StoragePostgres = "postgres"
+	// StorageMemory keeps everything in process memory. It exists for tests
+	// and quick local experiments only: data is lost on restart and replicas
+	// do not share it.
+	StorageMemory = "memory"
+)
+
+// LLM providers.
+const (
+	LLMOpenAI = "openai" // any OpenAI-compatible endpoint (OpenAI, Gemini, LiteLLM, ...)
+	LLMMock   = "mock"   // offline rule-based fake, no API key needed
+)
+
+// Config is the complete runtime configuration.
+type Config struct {
+	Env             string
+	HTTPAddr        string
+	LogLevel        slog.Level
+	LogFormat       string // "json" or "text"
+	Location        *time.Location
+	ShutdownTimeout time.Duration
+
+	Storage  StorageConfig
+	LLM      LLMConfig
+	LINE     LINEConfig
+	Mock     MockChannelConfig
+	Seed     SeedConfig
+	Bus      BusConfig
+	Workflow WorkflowConfig
+}
+
+// StorageConfig selects and configures persistence.
+type StorageConfig struct {
+	Driver         string
+	DatabaseURL    string
+	MaxConns       int32
+	ConnectTimeout time.Duration
+}
+
+// LLMConfig configures the chat model and speech-to-text.
+type LLMConfig struct {
+	Provider    string
+	BaseURL     string
+	APIKey      string
+	Model       string
+	Temperature *float64
+	Timeout     time.Duration
+	MaxRetries  int
+
+	STTBaseURL  string
+	STTAPIKey   string
+	STTModel    string
+	STTLanguage string
+	STTPrompt   string
+}
+
+// LINEConfig holds the LINE Messaging API credentials. The LINE channel is
+// enabled when both values are set.
+type LINEConfig struct {
+	ChannelSecret      string
+	ChannelAccessToken string
+}
+
+// Enabled reports whether the LINE channel is configured.
+func (c LINEConfig) Enabled() bool {
+	return c.ChannelSecret != "" && c.ChannelAccessToken != ""
+}
+
+// MockChannelConfig configures the mock channel used for local testing.
+type MockChannelConfig struct {
+	Enabled bool
+	// Token, when set, must be sent as X-Mock-Token on every mock request.
+	Token string
+}
+
+// SeedConfig controls demo data and the demo identity bindings.
+type SeedConfig struct {
+	// DemoData refreshes the mock CRM quotes and calendar on every start so
+	// that "last quarter" and "next week" always have data.
+	DemoData bool
+	// BossLINEID / StaffLINEID bind LINE user IDs to the seeded boss and to
+	// the seeded subordinate (王小明) at startup.
+	BossLINEID  string
+	StaffLINEID string
+}
+
+// BusConfig sizes the in-process event bus.
+type BusConfig struct {
+	Workers     int
+	QueueSize   int
+	MaxAttempts int
+}
+
+// WorkflowConfig tunes task processing.
+type WorkflowConfig struct {
+	TaskLease         time.Duration
+	TaskMaxAttempts   int
+	ReconcileInterval time.Duration
+	AgentMaxSteps     int
+}
+
+// IsProduction reports whether the service runs with production defaults.
+func (c Config) IsProduction() bool { return c.Env == EnvProduction }
+
+// LogValue renders the configuration for logs with every secret removed.
+func (c Config) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("env", c.Env),
+		slog.String("http_addr", c.HTTPAddr),
+		slog.String("timezone", c.Location.String()),
+		slog.String("storage", c.Storage.Driver),
+		slog.String("llm_provider", c.LLM.Provider),
+		slog.String("llm_base_url", c.LLM.BaseURL),
+		slog.String("llm_model", c.LLM.Model),
+		slog.Bool("llm_api_key_set", c.LLM.APIKey != ""),
+		slog.String("stt_model", c.LLM.STTModel),
+		slog.Bool("line_enabled", c.LINE.Enabled()),
+		slog.Bool("mock_channel_enabled", c.Mock.Enabled),
+		slog.Bool("mock_channel_token_set", c.Mock.Token != ""),
+		slog.Bool("seed_demo_data", c.Seed.DemoData),
+		slog.Bool("seed_boss_line_id_set", c.Seed.BossLINEID != ""),
+		slog.Bool("seed_staff_line_id_set", c.Seed.StaffLINEID != ""),
+	)
+}
+
+// Load reads the configuration from the process environment.
+func Load() (Config, error) { return LoadFrom(os.LookupEnv) }
+
+// lineUserID is the shape of a LINE user ID: "U" followed by 32 hex digits.
+// It is NOT the "LINE ID" people search friends with.
+var lineUserID = regexp.MustCompile(`^U[0-9a-f]{32}$`)
+
+// LoadFrom reads the configuration through lookup, which has the signature
+// of os.LookupEnv. Every problem found is reported, not just the first.
+func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
+	r := &reader{lookup: lookup}
+
+	env := strings.ToLower(r.str("APP_ENV", EnvDevelopment))
+	if env != EnvDevelopment && env != EnvProduction {
+		r.fail("APP_ENV", "must be %q or %q", EnvDevelopment, EnvProduction)
+	}
+
+	cfg := Config{
+		Env:             env,
+		HTTPAddr:        r.str("HTTP_ADDR", ":8080"),
+		LogLevel:        r.level("LOG_LEVEL", slog.LevelInfo),
+		LogFormat:       strings.ToLower(r.str("LOG_FORMAT", "json")),
+		Location:        r.location("APP_TIMEZONE", "Asia/Taipei"),
+		ShutdownTimeout: r.duration("SHUTDOWN_TIMEOUT", 25*time.Second),
+		Storage: StorageConfig{
+			Driver:         strings.ToLower(r.str("STORAGE_DRIVER", StoragePostgres)),
+			DatabaseURL:    r.str("DATABASE_URL", ""),
+			MaxConns:       int32(r.integer("DB_MAX_CONNS", 10, 1, 1000)),
+			ConnectTimeout: r.duration("DB_CONNECT_TIMEOUT", 30*time.Second),
+		},
+		LLM: LLMConfig{
+			Provider:    strings.ToLower(r.str("LLM_PROVIDER", LLMOpenAI)),
+			BaseURL:     r.str("LLM_BASE_URL", "https://api.openai.com/v1"),
+			APIKey:      r.str("LLM_API_KEY", ""),
+			Model:       r.str("LLM_MODEL", "gpt-4o-mini"),
+			Temperature: r.optionalFloat("LLM_TEMPERATURE", 0, 2),
+			Timeout:     r.duration("LLM_TIMEOUT", 60*time.Second),
+			MaxRetries:  r.integer("LLM_MAX_RETRIES", 2, 0, 10),
+			STTBaseURL:  r.str("STT_BASE_URL", ""),
+			STTAPIKey:   r.str("STT_API_KEY", ""),
+			STTModel:    r.str("STT_MODEL", "whisper-1"),
+			STTLanguage: r.str("STT_LANGUAGE", "zh"),
+			STTPrompt:   r.str("STT_PROMPT", "以下是繁體中文（台灣）的語音訊息。"),
+		},
+		LINE: LINEConfig{
+			ChannelSecret:      r.str("LINE_CHANNEL_SECRET", ""),
+			ChannelAccessToken: r.str("LINE_CHANNEL_ACCESS_TOKEN", ""),
+		},
+		Mock: MockChannelConfig{
+			Enabled: r.boolean("MOCK_CHANNEL_ENABLED", env != EnvProduction),
+			Token:   r.str("MOCK_CHANNEL_TOKEN", ""),
+		},
+		Seed: SeedConfig{
+			DemoData:    r.boolean("SEED_DEMO_DATA", true),
+			BossLINEID:  r.str("SEED_BOSS_LINE_ID", ""),
+			StaffLINEID: r.str("SEED_STAFF_LINE_ID", ""),
+		},
+		Bus: BusConfig{
+			Workers:     r.integer("BUS_WORKERS", 8, 1, 256),
+			QueueSize:   r.integer("BUS_QUEUE_SIZE", 256, 1, 100000),
+			MaxAttempts: r.integer("BUS_MAX_ATTEMPTS", 5, 1, 50),
+		},
+		Workflow: WorkflowConfig{
+			TaskLease:         r.duration("TASK_LEASE", 3*time.Minute),
+			TaskMaxAttempts:   r.integer("TASK_MAX_ATTEMPTS", 3, 1, 20),
+			ReconcileInterval: r.duration("RECONCILE_INTERVAL", 30*time.Second),
+			AgentMaxSteps:     r.integer("AGENT_MAX_STEPS", 8, 2, 50),
+		},
+	}
+
+	if cfg.LogFormat != "json" && cfg.LogFormat != "text" {
+		r.fail("LOG_FORMAT", `must be "json" or "text"`)
+	}
+
+	switch cfg.Storage.Driver {
+	case StoragePostgres:
+		if cfg.Storage.DatabaseURL == "" {
+			r.fail("DATABASE_URL", "is required when STORAGE_DRIVER=%s", StoragePostgres)
+		} else if u, err := url.Parse(cfg.Storage.DatabaseURL); err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
+			r.fail("DATABASE_URL", "must be a postgres:// URL")
+		}
+	case StorageMemory:
+		if cfg.IsProduction() {
+			r.fail("STORAGE_DRIVER", "%q is not allowed when APP_ENV=%s: the service must stay stateless", StorageMemory, EnvProduction)
+		}
+	default:
+		r.fail("STORAGE_DRIVER", "must be %q or %q", StoragePostgres, StorageMemory)
+	}
+
+	switch cfg.LLM.Provider {
+	case LLMOpenAI:
+		if cfg.LLM.BaseURL == "" {
+			r.fail("LLM_BASE_URL", "is required when LLM_PROVIDER=%s", LLMOpenAI)
+		} else if u, err := url.Parse(cfg.LLM.BaseURL); err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			r.fail("LLM_BASE_URL", "must be an http(s) URL such as https://api.openai.com/v1")
+		}
+		if cfg.LLM.Model == "" {
+			r.fail("LLM_MODEL", "is required when LLM_PROVIDER=%s", LLMOpenAI)
+		}
+		if cfg.LLM.STTBaseURL != "" {
+			if u, err := url.Parse(cfg.LLM.STTBaseURL); err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+				r.fail("STT_BASE_URL", "must be an http(s) URL")
+			}
+		}
+	case LLMMock:
+	default:
+		r.fail("LLM_PROVIDER", "must be %q or %q", LLMOpenAI, LLMMock)
+	}
+
+	if (cfg.LINE.ChannelSecret == "") != (cfg.LINE.ChannelAccessToken == "") {
+		r.fail("LINE_CHANNEL_SECRET", "and LINE_CHANNEL_ACCESS_TOKEN must be set together (or both left empty to disable LINE)")
+	}
+	if !cfg.LINE.Enabled() && !cfg.Mock.Enabled {
+		r.fail("MOCK_CHANNEL_ENABLED", "no channel is enabled: configure LINE or enable the mock channel")
+	}
+	if cfg.Mock.Enabled && cfg.IsProduction() && cfg.Mock.Token == "" {
+		r.fail("MOCK_CHANNEL_TOKEN", "is required when the mock channel is enabled with APP_ENV=%s (it can impersonate any employee)", EnvProduction)
+	}
+
+	for name, id := range map[string]string{"SEED_BOSS_LINE_ID": cfg.Seed.BossLINEID, "SEED_STAFF_LINE_ID": cfg.Seed.StaffLINEID} {
+		if id != "" && !lineUserID.MatchString(id) {
+			r.fail(name, `must be a LINE user ID ("U" followed by 32 hex digits), not the LINE ID used to add friends`)
+		}
+	}
+	if cfg.Seed.BossLINEID != "" && cfg.Seed.BossLINEID == cfg.Seed.StaffLINEID {
+		r.fail("SEED_STAFF_LINE_ID", "must differ from SEED_BOSS_LINE_ID: one LINE account maps to one employee")
+	}
+
+	if err := errors.Join(r.errs...); err != nil {
+		return Config{}, fmt.Errorf("invalid configuration:\n%w", err)
+	}
+	return cfg, nil
+}
+
+// reader collects typed environment lookups and their errors.
+type reader struct {
+	lookup func(string) (string, bool)
+	errs   []error
+}
+
+func (r *reader) fail(key, format string, args ...any) {
+	r.errs = append(r.errs, fmt.Errorf("  %s %s", key, fmt.Sprintf(format, args...)))
+}
+
+func (r *reader) raw(key string) (string, bool) {
+	v, ok := r.lookup(key)
+	v = strings.TrimSpace(v)
+	return v, ok && v != ""
+}
+
+func (r *reader) str(key, def string) string {
+	if v, ok := r.raw(key); ok {
+		return v
+	}
+	return def
+}
+
+func (r *reader) boolean(key string, def bool) bool {
+	v, ok := r.raw(key)
+	if !ok {
+		return def
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		r.fail(key, "must be true or false, got %q", v)
+		return def
+	}
+	return b
+}
+
+func (r *reader) integer(key string, def, min, max int) int {
+	v, ok := r.raw(key)
+	if !ok {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < min || n > max {
+		r.fail(key, "must be an integer between %d and %d, got %q", min, max, v)
+		return def
+	}
+	return n
+}
+
+func (r *reader) optionalFloat(key string, min, max float64) *float64 {
+	v, ok := r.raw(key)
+	if !ok {
+		return nil
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil || f < min || f > max {
+		r.fail(key, "must be a number between %g and %g, got %q", min, max, v)
+		return nil
+	}
+	return &f
+}
+
+func (r *reader) duration(key string, def time.Duration) time.Duration {
+	v, ok := r.raw(key)
+	if !ok {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		r.fail(key, `must be a positive duration such as "30s" or "3m", got %q`, v)
+		return def
+	}
+	return d
+}
+
+func (r *reader) level(key string, def slog.Level) slog.Level {
+	v, ok := r.raw(key)
+	if !ok {
+		return def
+	}
+	var l slog.Level
+	if err := l.UnmarshalText([]byte(v)); err != nil {
+		r.fail(key, "must be debug, info, warn or error, got %q", v)
+		return def
+	}
+	return l
+}
+
+func (r *reader) location(key, def string) *time.Location {
+	name := r.str(key, def)
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		r.fail(key, "unknown time zone %q", name)
+		return time.UTC
+	}
+	return loc
+}

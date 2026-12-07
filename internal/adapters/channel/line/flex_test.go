@@ -1,0 +1,447 @@
+package line
+
+import (
+	"bytes"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	mapi "github.com/line/line-bot-sdk-go/v8/linebot/messaging_api"
+
+	"github.com/gclinian/org-agent/internal/domain"
+)
+
+var update = flag.Bool("update", false, "rewrite testdata/*.golden.json")
+
+var taipei = time.FixedZone("CST", 8*3600)
+
+const fixtureTaskID = "7f3a2b00-0000-4000-8000-000000000000"
+
+func cardActions(revision int) []domain.CardAction {
+	return []domain.CardAction{
+		{Type: domain.ActionApprove, TaskID: fixtureTaskID, Revision: revision, Label: domain.LabelApprove},
+		{Type: domain.ActionReject, TaskID: fixtureTaskID, Revision: revision, Label: domain.LabelReject},
+	}
+}
+
+func fixtureMeeting() *domain.MeetingProposal {
+	return &domain.MeetingProposal{
+		Title:     "大安科技報價檢討會",
+		Start:     time.Date(2026, 12, 16, 14, 0, 0, 0, taipei),
+		End:       time.Date(2026, 12, 16, 15, 0, 0, 0, taipei),
+		Attendees: []string{"林總", "王小明", "陳經理"},
+		Location:  "台北總部 8F 第一會議室",
+		Agenda:    "檢討上季報價與付款條件",
+	}
+}
+
+func fullCard() domain.ApprovalCard {
+	return domain.ApprovalCard{
+		TaskID:   fixtureTaskID,
+		Revision: 1,
+		Title:    "整理大安科技上季報價並安排檢討會",
+		Assigner: "林總",
+		Assignee: "王小明",
+		Request:  "小明，幫我整理大安科技上一季的報價，下週找時間跟我開個會檢討一下。",
+		Summary:  "已從 CRM 查到大安科技上季共 3 筆報價，總金額 NT$2,380,000，其中 1 筆仍在議價中。建議下週三下午與林總開會檢討。",
+		Sections: []domain.CardSection{
+			{Title: "報價重點", Items: []string{
+				"Q-2026-0712 伺服器維運合約 NT$1,260,000（已成交）",
+				"Q-2026-0805 資安健檢 NT$680,000（議價中，客戶希望降價 8%）",
+				"Q-2026-0911 教育訓練 NT$440,000（已送出）",
+			}},
+			{Title: "待確認事項", Items: []string{"議價中報價的底價", "付款條件是否維持月結 60 天"}},
+		},
+		Meeting:   fixtureMeeting(),
+		Actions:   cardActions(1),
+		CreatedAt: time.Date(2026, 12, 8, 10, 0, 0, 0, taipei),
+	}
+}
+
+func minimalCard() domain.ApprovalCard {
+	return domain.ApprovalCard{
+		TaskID:   fixtureTaskID,
+		Revision: 1,
+		Title:    "回覆客戶詢價",
+		Assigner: "林總",
+		Assignee: "王小明",
+		Summary:  "已草擬回覆內容，請確認。",
+		Actions: []domain.CardAction{
+			{Type: domain.ActionApprove, TaskID: fixtureTaskID, Revision: 1},
+			{Type: domain.ActionReject, TaskID: fixtureTaskID, Revision: 1},
+		},
+	}
+}
+
+func revisedCard() domain.ApprovalCard {
+	c := fullCard()
+	c.Revision = 2
+	c.RevisionNote = "會議改到下週四早上，並請把議價中的那筆單獨列出來。"
+	c.Meeting.Start = time.Date(2026, 12, 17, 10, 0, 0, 0, taipei)
+	c.Meeting.End = time.Date(2026, 12, 17, 11, 0, 0, 0, taipei)
+	c.Actions = cardActions(2)
+	return c
+}
+
+func completedReport() domain.TaskReport {
+	return domain.TaskReport{
+		TaskID:   fixtureTaskID,
+		Title:    "整理大安科技上季報價並安排檢討會",
+		Status:   domain.StatusCompleted,
+		Assigner: "林總",
+		Assignee: "王小明",
+		Request:  "小明，幫我整理大安科技上一季的報價，下週找時間跟我開個會檢討一下。",
+		Summary:  "王小明已核准助理草案：上季 3 筆報價共 NT$2,380,000，檢討會已排入行事曆。",
+		Sections: []domain.CardSection{
+			{Title: "報價重點", Items: []string{"Q-2026-0712 NT$1,260,000（已成交）", "Q-2026-0805 NT$680,000（議價中）"}},
+		},
+		Meeting:   fixtureMeeting(),
+		Outcomes:  []string{"已建立會議「大安科技報價檢討會」12/16（三）14:00–15:00"},
+		Revisions: 2,
+		ClosedAt:  time.Date(2026, 12, 9, 16, 30, 0, 0, taipei),
+	}
+}
+
+func failedReport() domain.TaskReport {
+	return domain.TaskReport{
+		TaskID:        fixtureTaskID,
+		Title:         "整理大安科技上季報價並安排檢討會",
+		Status:        domain.StatusFailed,
+		Assigner:      "林總",
+		Assignee:      "王小明",
+		Request:       "小明，幫我整理大安科技上一季的報價。",
+		FailureReason: "CRM 系統連線逾時，重試 3 次後仍失敗。",
+		ClosedAt:      time.Date(2026, 12, 9, 16, 30, 0, 0, taipei),
+	}
+}
+
+func marshalIndent(t *testing.T, v any) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func checkGolden(t *testing.T, name string, got []byte) {
+	t.Helper()
+	path := filepath.Join("testdata", name+".golden.json")
+	if *update {
+		if err := os.MkdirAll("testdata", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, got, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read golden (run with -update to create): %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("%s differs from golden file; run go test -run TestFlexGolden -update to accept.\ngot:\n%s", path, got)
+	}
+}
+
+func TestFlexGolden(t *testing.T) {
+	cases := []struct {
+		name   string
+		bubble *mapi.FlexBubble
+	}{
+		{"approval_full", BuildApprovalFlex(fullCard())},
+		{"approval_minimal", BuildApprovalFlex(minimalCard())},
+		{"approval_revised", BuildApprovalFlex(revisedCard())},
+		{"report_completed", BuildReportFlex(completedReport())},
+		{"report_failed", BuildReportFlex(failedReport())},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			checkGolden(t, tc.name, marshalIndent(t, tc.bubble))
+		})
+	}
+}
+
+func TestFlexBuildersArePure(t *testing.T) {
+	card := fullCard()
+	a := marshalIndent(t, BuildApprovalFlex(card))
+	b := marshalIndent(t, BuildApprovalFlex(card))
+	if !bytes.Equal(a, b) {
+		t.Fatal("BuildApprovalFlex is not deterministic")
+	}
+	if !reflect.DeepEqual(card, fullCard()) {
+		t.Fatal("BuildApprovalFlex mutated its input")
+	}
+}
+
+// reparse round-trips a bubble through the SDK's flex unmarshaller.
+func reparse(t *testing.T, bubble *mapi.FlexBubble) mapi.FlexBubble {
+	t.Helper()
+	data, err := json.Marshal(bubble)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	c, err := mapi.UnmarshalFlexContainer(data)
+	if err != nil {
+		t.Fatalf("UnmarshalFlexContainer: %v", err)
+	}
+	switch b := c.(type) {
+	case mapi.FlexBubble:
+		return b
+	case *mapi.FlexBubble:
+		return *b
+	default:
+		t.Fatalf("container is %T, want bubble", c)
+		return mapi.FlexBubble{}
+	}
+}
+
+// footerPostbacks extracts the postback actions of a re-parsed bubble's
+// footer buttons, together with each button's style.
+func footerPostbacks(t *testing.T, b mapi.FlexBubble) ([]mapi.PostbackAction, []mapi.FlexButtonSTYLE) {
+	t.Helper()
+	if b.Footer == nil {
+		return nil, nil
+	}
+	var actions []mapi.PostbackAction
+	var styles []mapi.FlexButtonSTYLE
+	for _, c := range b.Footer.Contents {
+		var btn mapi.FlexButton
+		switch v := c.(type) {
+		case mapi.FlexButton:
+			btn = v
+		case *mapi.FlexButton:
+			btn = *v
+		default:
+			t.Fatalf("footer component is %T, want button", c)
+		}
+		switch pa := btn.Action.(type) {
+		case mapi.PostbackAction:
+			actions = append(actions, pa)
+		case *mapi.PostbackAction:
+			actions = append(actions, *pa)
+		default:
+			t.Fatalf("button action is %T, want postback", btn.Action)
+		}
+		styles = append(styles, btn.Style)
+	}
+	return actions, styles
+}
+
+func TestApprovalFlexButtons(t *testing.T) {
+	for name, card := range map[string]domain.ApprovalCard{"full": fullCard(), "minimal": minimalCard(), "revised": revisedCard()} {
+		t.Run(name, func(t *testing.T) {
+			actions, styles := footerPostbacks(t, reparse(t, BuildApprovalFlex(card)))
+			if len(actions) != 2 {
+				t.Fatalf("got %d buttons, want 2", len(actions))
+			}
+			if styles[0] != mapi.FlexButtonSTYLE_PRIMARY || styles[1] != mapi.FlexButtonSTYLE_SECONDARY {
+				t.Fatalf("styles = %v", styles)
+			}
+			wantLabels := []string{domain.LabelApprove, domain.LabelReject}
+			wantTypes := []domain.ActionType{domain.ActionApprove, domain.ActionReject}
+			for i, pa := range actions {
+				if pa.Label != wantLabels[i] || pa.DisplayText != wantLabels[i] {
+					t.Errorf("button %d label=%q displayText=%q, want %q", i, pa.Label, pa.DisplayText, wantLabels[i])
+				}
+				got, err := domain.ParseCardAction(pa.Data)
+				if err != nil {
+					t.Fatalf("button %d data %q: %v", i, pa.Data, err)
+				}
+				if got.Type != wantTypes[i] || got.TaskID != card.TaskID || got.Revision != card.Revision {
+					t.Errorf("button %d action = %+v", i, got)
+				}
+				if len(pa.Data) > 300 {
+					t.Errorf("postback data is %d chars, LINE allows 300", len(pa.Data))
+				}
+			}
+			if actions[0].InputOption != "" || actions[0].FillInText != "" {
+				t.Errorf("approve button must not open the keyboard: %+v", actions[0])
+			}
+			if actions[1].InputOption != mapi.PostbackActionINPUT_OPTION_OPEN_KEYBOARD || actions[1].FillInText != "修改意見：" {
+				t.Errorf("reject button inputOption=%q fillInText=%q", actions[1].InputOption, actions[1].FillInText)
+			}
+		})
+	}
+}
+
+func TestApprovalFlexRendersOnlyPresentActions(t *testing.T) {
+	card := minimalCard()
+	card.Actions = card.Actions[1:] // reject only
+	actions, _ := footerPostbacks(t, reparse(t, BuildApprovalFlex(card)))
+	if len(actions) != 1 || actions[0].Label != domain.LabelReject {
+		t.Fatalf("actions = %+v", actions)
+	}
+	card.Actions = nil
+	b := BuildApprovalFlex(card)
+	if b.Footer != nil || b.Styles != nil {
+		t.Fatal("card without actions must have no footer")
+	}
+}
+
+func TestReportFlexHasNoButtonsAndStatusColours(t *testing.T) {
+	for _, tc := range []struct {
+		report domain.TaskReport
+		color  string
+		label  string
+	}{
+		{completedReport(), "#0E7C5A", "結案回報"},
+		{failedReport(), "#B42318", "任務失敗"},
+	} {
+		b := BuildReportFlex(tc.report)
+		if b.Footer != nil {
+			t.Errorf("%s: report has a footer", tc.report.Status)
+		}
+		if b.Header.BackgroundColor != tc.color {
+			t.Errorf("%s: header colour %s, want %s", tc.report.Status, b.Header.BackgroundColor, tc.color)
+		}
+		data, _ := json.Marshal(b)
+		if !strings.Contains(string(data), tc.label) {
+			t.Errorf("%s: missing label %s", tc.report.Status, tc.label)
+		}
+		reparse(t, b)
+	}
+}
+
+func TestFlexReparses(t *testing.T) {
+	for _, b := range []*mapi.FlexBubble{
+		BuildApprovalFlex(fullCard()), BuildApprovalFlex(minimalCard()), BuildApprovalFlex(revisedCard()),
+		BuildReportFlex(completedReport()), BuildReportFlex(failedReport()), BuildApprovalFlex(domain.ApprovalCard{}),
+	} {
+		got := reparse(t, b)
+		if got.Header == nil || got.Body == nil {
+			t.Fatalf("re-parsed bubble lost header/body: %+v", got)
+		}
+	}
+	// A whole Flex Message must survive the SDK's message unmarshaller too.
+	data, err := json.Marshal(flexMessage(BuildApprovalFlex(fullCard()), "alt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := mapi.UnmarshalMessage(data)
+	if err != nil {
+		t.Fatalf("UnmarshalMessage: %v", err)
+	}
+	if m.GetType() != "flex" {
+		t.Fatalf("message type %q", m.GetType())
+	}
+}
+
+func hugeCard() domain.ApprovalCard {
+	long := strings.Repeat("這是一段非常冗長的內容，用來測試截斷。", 100)
+	c := fullCard()
+	c.Title = long
+	c.Request = long
+	c.Summary = long
+	c.RevisionNote = long
+	c.Assigner = long
+	c.Sections = nil
+	for i := range 10 {
+		s := domain.CardSection{Title: fmt.Sprintf("段落 %d %s", i, long)}
+		for range 12 {
+			s.Items = append(s.Items, long)
+		}
+		c.Sections = append(c.Sections, s)
+	}
+	c.Meeting.Title = long
+	c.Meeting.Location = long
+	for range 50 {
+		c.Meeting.Attendees = append(c.Meeting.Attendees, "與會者姓名很長")
+	}
+	c.Actions[0].Label = long
+	return c
+}
+
+func TestFlexRespectsLimits(t *testing.T) {
+	card := hugeCard()
+	b := BuildApprovalFlex(card)
+	data, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) > maxFlexBytes {
+		t.Fatalf("flex JSON is %d bytes, budget %d", len(data), maxFlexBytes)
+	}
+	reparsed := reparse(t, b)
+	actions, _ := footerPostbacks(t, reparsed)
+	if n := utf8.RuneCountInString(actions[0].Label); n > maxButtonRunes {
+		t.Fatalf("button label has %d runes", n)
+	}
+	if !strings.Contains(string(data), "另有") {
+		t.Fatal("hidden sections/items are not announced")
+	}
+	// Every text component must be non-empty and bounded.
+	var walk func(v any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			if x["type"] == "text" {
+				s, _ := x["text"].(string)
+				if s == "" {
+					t.Error("empty text component")
+				}
+				if n := utf8.RuneCountInString(s); n > 805 {
+					t.Errorf("text component has %d runes", n)
+				}
+			}
+			for _, c := range x {
+				walk(c)
+			}
+		case []any:
+			for _, c := range x {
+				walk(c)
+			}
+		}
+	}
+	var generic any
+	if err := json.Unmarshal(data, &generic); err != nil {
+		t.Fatal(err)
+	}
+	walk(generic)
+
+	report := completedReport()
+	report.Summary = card.Summary
+	report.Sections = card.Sections
+	for range 30 {
+		report.Outcomes = append(report.Outcomes, card.Summary)
+	}
+	if data, _ := json.Marshal(BuildReportFlex(report)); len(data) > maxFlexBytes {
+		t.Fatalf("report JSON is %d bytes", len(data))
+	}
+}
+
+func TestAltText(t *testing.T) {
+	for _, plain := range []string{
+		domain.CardMessage(hugeCard()).PlainText(),
+		strings.Repeat("😀", 1000),
+		domain.CardMessage(fullCard()).PlainText(),
+	} {
+		alt := AltText(plain)
+		if n := utf8.RuneCountInString(alt); n > MaxAltTextUnits {
+			t.Fatalf("altText has %d runes", n)
+		}
+		if textUnits(alt) > MaxAltTextUnits {
+			t.Fatalf("altText has %d UTF-16 units", textUnits(alt))
+		}
+		if !utf8.ValidString(alt) {
+			t.Fatal("altText is not valid UTF-8")
+		}
+	}
+	if AltText("  ") == "" {
+		t.Fatal("blank altText must fall back to a default")
+	}
+	if got := AltText("短訊息"); got != "短訊息" {
+		t.Fatalf("short altText changed: %q", got)
+	}
+}

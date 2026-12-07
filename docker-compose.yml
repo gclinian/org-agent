@@ -1,0 +1,60 @@
+# org-agent — local / demo stack.
+#   cp .env.example .env   # then fill in LLM_API_KEY and the LINE credentials
+#   docker compose up --build
+name: org-agent
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: orgagent
+      POSTGRES_PASSWORD: orgagent
+      POSTGRES_DB: orgagent
+      TZ: Asia/Taipei
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      # Bound to localhost only; change POSTGRES_PORT if 5432 is taken.
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U orgagent -d orgagent"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+
+  app:
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-dev}
+    image: org-agent:${VERSION:-dev}
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Inside the compose network the database is always reachable as "postgres".
+      DATABASE_URL: postgres://orgagent:orgagent@postgres:5432/orgagent?sslmode=disable
+      HTTP_ADDR: ":8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "/app/org-agent", "healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 20s
+    # The service is stateless: a read-only root filesystem and no extra
+    # privileges are enough, exactly as it will run on Kubernetes.
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 35s
+    restart: unless-stopped
+
+volumes:
+  pgdata:
