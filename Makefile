@@ -25,6 +25,8 @@ run: ## 本機執行（讀取 .env；需要可連線的 PostgreSQL，可先 make
 
 .PHONY: run-offline
 run-offline: ## 零依賴執行：記憶體儲存 + 規則式假 LLM（免資料庫、免金鑰、免 LINE；即使 .env 已填 LINE 金鑰也一樣）
+	@# 沒有 token 的 mock channel 可以冒充任何員工，所以沒有另外指定 HTTP_ADDR 時只綁本機。
+	@if [ -z "$$HTTP_ADDR" ] && ! grep -qs '^[[:space:]]*\(export[[:space:]]\+\)\?HTTP_ADDR=' .env; then export HTTP_ADDR=127.0.0.1:8080; fi; \
 	APP_ENV=development STORAGE_DRIVER=memory LLM_PROVIDER=mock LOG_FORMAT=text \
 	LINE_CHANNEL_SECRET= LINE_CHANNEL_ACCESS_TOKEN= MOCK_CHANNEL_ENABLED=true \
 	go run ./cmd/server

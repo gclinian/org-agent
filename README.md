@@ -106,7 +106,7 @@ sequenceDiagram
 | --- | --- |
 | 組織 | 林志豪（總經理，老闆）、王小明（別名「小明」）、陳小華、張美玲（財務經理）、李志傑 |
 | Mock CRM | 5 筆報價：大安科技 ×2（上季，合計 NT$1,449,000）、宏遠電子、聯合精密、北辰生醫 |
-| Mock 行事曆 | 小明本週與下週共 14 筆行程；下週三下午第一個空檔是 14:00，下週四早上是 10:00 |
+| Mock 行事曆 | 小明本週與下週共 13 筆行程（另有陳小華 1 筆）；下週三下午第一個空檔是 14:00，下週四早上是 10:00。助理建立的會議會保留：同一個資料庫排練過幾次之後這些時段會被占掉，助理會改提最接近的空檔並在備註說明；要回到原始劇本請 `make reset && make up`（compose）或重新啟動 `make run-offline` |
 
 ---
 
@@ -167,7 +167,7 @@ go list -deps ./internal/domain ./internal/ports ./internal/agent ./internal/ser
 ```text
 org-agent/
 ├── cmd/
-│   ├── server/main.go          # 進入點：設定、slog、訊號處理、graceful shutdown；另有 healthcheck / version 子指令
+│   ├── server/main.go          # 進入點：設定、slog、訊號處理、graceful shutdown；另有 preflight / healthcheck / version 子指令
 │   └── mockcli/                # 免 LINE 的本機測試 CLI（demo / chat / send / approve / reject / outbox）
 ├── internal/
 │   ├── config/                 # 環境變數 → 型別化設定（集中驗證、機敏值遮罩）
@@ -176,8 +176,8 @@ org-agent/
 │   ├── agent/
 │   │   ├── supervisor.go       # 主管端：意圖解析、找下屬、產生派工計畫、結案報告
 │   │   └── employee.go         # 員工端：工具呼叫迴圈、草稿、依回饋重擬（只拿得到唯讀工具）
-│   ├── service/
-│   │   └── orchestrator.go     # 狀態機、審批流程、冪等、跨通路路由、對帳（reconciler）
+│   ├── service/                # Orchestrator：orchestrator.go（收件、對帳）、incoming.go（訊息處理與派工）、actions.go（核准／退回）、
+│   │                           # advance.go（草擬與執行）、notify.go（卡片與結案發送）、messages.go（使用者看到的文字）
 │   ├── adapters/
 │   │   ├── channel/
 │   │   │   ├── registry.go     # ChannelRegistry
@@ -190,10 +190,12 @@ org-agent/
 │   │   │   ├── postgres/       # pgx 實作、遷移執行器、種子資料
 │   │   │   ├── memory/         # 記憶體實作（測試與離線模式）
 │   │   │   ├── demodata/       # 示範資料（Go 版，與 SQL 種子等價）
+│   │   │   ├── sanitize/       # 寫入前清掉 NUL 與無效 UTF-8，讓兩種實作行為一致
 │   │   │   └── storagetest/    # 兩種儲存實作共用的一致性測試
 │   │   └── bus/                # EventBus：in-process 分區 worker pool（可替換為 NATS / Kafka）
-│   └── app/                    # composition root + 端到端整合測試（e2e_test.go、e2e_resilience_test.go）
-├── migrations/                 # 0001_init、0002_seed_org、0003_durable_inbox_and_conversations、R__demo_data（embed.FS，啟動時自動執行）
+│   ├── preflight/              # org-agent preflight：Demo 前對資料庫、LLM、語音轉文字、LINE 的自我檢查
+│   └── app/                    # composition root + 端到端整合測試（e2e_*_test.go）
+├── migrations/                 # 0001_init … 0005_inbox_processing_claim、R__demo_data（embed.FS，啟動時自動執行）
 ├── deploy/k8s/                 # Deployment / Service / Ingress / HPA / PDB / ConfigMap / Secret 範例
 ├── Dockerfile                  # 多階段建置 → distroless static、nonroot
 ├── docker-compose.yml          # app + postgres（皆有 healthcheck）
@@ -249,6 +251,9 @@ stateDiagram-v2
     WAITING_APPROVAL --> REVISION_REQUESTED: 退回修改
     REVISION_REQUESTED --> REVISING: 收到修改意見
     REVISING --> IN_PROGRESS: Claim（重擬，revision + 1）
+    WAITING_APPROVAL --> REVISING: 退回時直接附上修改意見
+    IN_PROGRESS --> DISPATCHED: 草擬失敗或被中斷，稍後重試（第 1 版）
+    IN_PROGRESS --> REVISING: 草擬失敗或被中斷，稍後重試（重擬中）
     APPROVED --> REVISING: 核准的動作已無法執行（時段被占用或已過期）→ 自動重擬
     IN_PROGRESS --> FAILED: 重試次數用盡
     WAITING_APPROVAL --> FAILED: 審批卡片持續送不到承辦人
@@ -262,16 +267,16 @@ stateDiagram-v2
 | 重複點擊「核准」／兩個副本同時處理 | 所有狀態轉移都是 SQL **compare-and-swap**（`WHERE status = $from AND revision = $rev`）；輸的一方收到 `ErrConflict`，回覆「已經核准過了」而不重做 |
 | 點了舊卡片 | 按鈕資料帶 `task_id + revision`；revision 不符回覆「這張卡片已過期」 |
 | LINE 重送同一個 Webhook | `inbound_events (channel, event_id)` 去重；任務另有 `dedup_key` 唯一鍵（`<channel>:<event>:<assignee>:<n>`） |
-| 收到 Webhook 後、處理前當機或被重啟 | 事件本身（payload）在回 200 之前就寫進 `inbound_events`；reconciler 會把超過 5 分鐘仍未處理完的事件重新派送，連續 5 次都沒處理成功才放棄並請使用者重傳 |
-| 同一則訊息被處理兩次（重新派送與原本的處理撞在一起） | 每次開始處理前先向收件匣登記（`StartProcessing`）：已處理過的副本直接丟棄；處理中的事件不會再被派出去，而且單次處理有時間上限，一定在可以重新派送之前結束 |
+| 收到 Webhook 後、處理前當機或被重啟 | 事件本身（payload）在回 200 之前就寫進 `inbound_events`；reconciler 會把「上次派送或開始處理後」超過 `IncomingGrace`（預設 5 分鐘，`LLM_TIMEOUT` × 重試次數需要更久時自動加長）仍未處理完的事件重新派送；每次派送在 bus 內還會重試最多 `BUS_MAX_ATTEMPTS` 次，派送 5 次仍未成功才放棄並請使用者重傳。因為關機而中斷的處理會立刻交還，下一輪對帳（`RECONCILE_INTERVAL`）就由其他副本接手，不必等 5 分鐘 |
+| 同一則訊息被處理兩次（重新派送與原本的處理撞在一起） | 每一份排進佇列的副本都帶著派送序號，開始處理前先向收件匣登記（`StartProcessing`）：事件已經處理過、或另一份副本正在處理中，這一份就直接丟棄；先輪到的那一份先做，不論它是第幾次派送（所以佇列塞車時不會每一份都被後來的派送作廢）。處理中的事件不會再被派出去，而且單次處理有時間上限，一定在可以重新派送之前結束。所以同一時間只會有一個 worker 在處理同一則訊息（前提：各副本的時鐘誤差加上資料庫延遲在保留的 30 秒內，扣掉標記「已處理」的時間後，實際能容忍的時鐘誤差約 20 秒） |
 | 核准後執行到一半當機 | 會議寫入帶冪等鍵 `<task>:r<revision>:a<i>`（唯一索引），重跑不會多建一場會 |
 | 核准時時段已被占用或已過期 | 建立會議前重新檢查行事曆；無法執行時任務退回重擬（`APPROVED → REVISING`），承辦人會收到說明與新的審批卡片，不會重複訂會議 |
 | 草擬到一半 Pod 被砍 | 任務有租約（`TASK_LEASE`）與 fencing token（`attempt`）；被關機中斷的草擬會立刻釋放租約，當機的則在租約逾時後由 reconciler 重新排入，舊 worker 的寫入會被擋下 |
 | Bus 中的訊息遺失（in-process） | `AdvanceTask` 是 level-triggered 且冪等的；每個副本定期執行 reconciler 掃描「該動卻沒動」的任務與事件 |
-| 卡片／回報發送失敗 | 逐項記錄是否送達（`card_delivered_revision`、`report_delivered_at`、`closure_notified_at`）：老闆的結案回報**最多送一次**，即使承辦人的通知一直失敗；重送帶固定的冪等鍵（LINE：`X-Line-Retry-Key`）。連續失敗超過 10 分鐘**而且**至少試過 5 次才停止重試（筆電休眠或服務重啟造成的空檔不算）：卡片送不到 → 任務失敗並回報老闆 |
-| 兩個副本同時替同一個任務結案 | 發送結案訊息前先以 compare-and-swap 取得「結案發送權」（`closure_claimed_until`），同一時間只有一個副本在送，稽核紀錄也只會有一筆 |
+| 卡片／回報發送失敗 | 逐項記錄是否送達（`card_delivered_revision`、`report_delivered_at`、`closure_notified_at`）：老闆的結案回報一旦記錄為已送達就不會再送，承辦人的通知一直失敗也不會連帶重送回報；只有「已送出但來不及記錄」這類極端情況會以同一個冪等鍵重送（LINE 以 `X-Line-Retry-Key` 在 24 小時內擋下，其他通路要靠各自 adapter 去重）。連續失敗超過 10 分鐘**而且**至少試過 5 次才停止重試（筆電休眠或服務重啟造成的空檔不算）：卡片送不到 → 任務失敗並回報老闆 |
+| 兩個副本同時替同一個任務結案 | 發送結案訊息前先以 compare-and-swap 取得「結案發送權」（`closure_claimed_until`，保留 2 分鐘），正常情況下同一時間只有一個副本在送；發送失敗時立刻交還發送權讓下一次重試接手，而且只會交還自己拿到的那一次。取得發送權的 worker 若當機，要等發送權過期（最多 2 分鐘）才由其他副本補送 |
 | 使用者貼了資料庫不接受的字元（NUL、壞掉的 UTF-8） | 進門時就清掉（`IncomingEvent.Sanitized`），不會讓 Webhook 回 500 |
-| 交辦給沒有綁定聊天帳號的人 | 派工當下就檢查，直接回覆主管「此人尚未綁定帳號，無法交辦」 |
+| 交辦給沒有綁定聊天帳號的人 | 派工當下就檢查，直接回覆主管「○○還沒有綁定可用的聊天帳號，助理聯絡不到，這項工作沒有交辦。請先請系統管理員完成帳號綁定，再重新交辦。」 |
 | Agent 自己亂寫資料 | EmployeeAgent 只拿得到**唯讀**工具；有副作用的動作只能以 `PlannedAction` 形式放進草稿，核准後由 Orchestrator 執行 |
 
 **完全無狀態**：任務、草稿、員工助理的 LLM 對話紀錄（重擬時回放）、主管與助理的對話紀錄（`conversation_turns`，讓主管回答助理的追問時不會失去上下文；只保留 24 小時）、
@@ -347,7 +352,48 @@ SEED_STAFF_LINE_ID=U...    # 小明的 LINE userId
 
 ## Demo 前自我檢查（make preflight）
 
-<!-- PREFLIGHT_SECTION -->
+`make preflight`（或 `org-agent preflight`）用和伺服器**完全相同的方式**讀取 `.env`，然後實際連線檢查每一個外部服務。
+它不啟動伺服器、不寫入任何資料；設定摘要不顯示任何金鑰，供應商回傳的錯誤訊息裡如果夾帶了已設定的金鑰也會先遮蔽再印出；我們手上沒有金鑰所以沒驗證過的部分，就是靠它讓你在 Demo 前自己驗證一次。
+
+```bash
+make preflight                          # 本機：go run ./cmd/server preflight
+docker compose run --rm app preflight   # 用容器裡的設定與網路（資料庫位址是 compose 內的 postgres）
+```
+
+| 檢查 | 實際做了什麼 | 抓得到的問題 |
+| --- | --- | --- |
+| 設定 | 載入並驗證所有環境變數，印出摘要 | 漏填必填項目、格式錯誤、mock channel 的安全規則 |
+| 資料庫 | 連線、ping、比對待套用的 migration（唯讀） | `DATABASE_URL` 錯誤、資料庫沒開、版本落差 |
+| LLM 工具呼叫 | 用 agent 相同的方式做一次「呼叫工具 → 回傳結果 → 收到答覆」的完整往返 | 金鑰或模型名稱錯誤、模型不支援 tool calling、`LLM_REASONING_EFFORT` 設錯、Gemini 的 thought signature 沒有被帶回 |
+| 語音轉文字 | 把內建的一段 M4A 中文語音（與 LINE 語音訊息相同的格式）送去轉寫，印出結果 | `STT_MODEL` / `STT_MODE` 不對、供應商不收 M4A、端點不存在 |
+| LINE | 讀取 Bot 資訊、Webhook 網址與啟用狀態，並確認 `SEED_BOSS_LINE_ID` / `SEED_STAFF_LINE_ID` 兩個帳號都已加 Bot 好友 | Access token 無效、Webhook 沒開或網址不是 `/webhooks/line`、填成加好友用的 LINE ID、還沒加好友 |
+
+以離線設定執行時（`STORAGE_DRIVER=memory LLM_PROVIDER=mock make preflight`，也就是 `make run-offline` 用的設定）輸出長這樣；每一項失敗或警告都會附上「→ 下一步該怎麼做」：
+
+```text
+org-agent preflight：依 .env 檢查外部服務（不啟動伺服器、不修改資料）
+✅ 設定：LLM=離線 mock，頻道=mock，儲存=memory，時區=Asia/Taipei
+✅ 資料庫：記憶體儲存（STORAGE_DRIVER=memory）：不需連線；資料在重啟後消失，只適合本機 demo
+⚠️ LLM 工具呼叫：略過：LLM_PROVIDER=mock 是離線的規則式模擬，不會連線到任何模型
+   → 正式 demo 前請設定 LLM_PROVIDER=openai、LLM_BASE_URL、LLM_API_KEY 與 LLM_MODEL 後再跑一次
+⚠️ 語音轉文字：略過：離線 mock LLM 不會轉錄語音，語音訊息會收到「請改用文字」的提示
+⚠️ LINE：未設定（LINE_CHANNEL_SECRET / LINE_CHANNEL_ACCESS_TOKEN 為空），只能用 mock channel 測試
+   → 要用 LINE demo 時，請從 LINE Developers Console 的 Messaging API channel 填入這兩個值
+
+結果：2 項通過、3 項警告、0 項失敗
+```
+
+結束碼：沒有任何失敗是 `0`，有失敗或設定無效是 `1`，選項打錯是 `2`（可以放進部署前的檢查腳本）。
+
+| 選項 | 說明 |
+| --- | --- |
+| `-skip-llm` / `-skip-stt` / `-skip-line` | 略過其中一項檢查 |
+| `-audio my-voice.m4a` | 用自己的錄音取代內建樣本（建議用手機 LINE 實際錄一段再試） |
+| `-timeout 2m` | 整體逾時 |
+| `-v` | 把 adapter 的日誌輸出到 stderr，方便看供應商回了什麼 |
+
+> LLM 與語音轉文字的檢查會**真的呼叫供應商**（各一次很小的請求，會產生極少量費用）。
+> 內建樣本是合成語音，辨識結果只供確認「這條路是通的」；實際辨識品質請用 `-audio` 搭配真人錄音確認。
 
 ---
 
@@ -419,7 +465,7 @@ cloudflared tunnel --url http://localhost:8080
 
 現場小提醒：
 
-- **推播額度**：審批卡片與結案回報是主動推播（push），會計入官方帳號的每月免費訊息則數；即時回覆（reply）不計。Demo 前確認額度沒用完。
+- **推播額度**：審批卡片（每一版）、給老闆的結案回報，以及核准後給承辦人的「已結案」通知都是主動推播（push），會計入官方帳號的每月免費訊息則數；即時回覆（reply）不計，但回覆權杖過期或已用過時也會改用推播。一個任務至少用掉 3 則推播，Demo 前確認額度沒用完。
 - **語音訊息會慢幾秒**：語音的下載與轉寫在 Webhook 請求內完成（文字訊息則是立刻回 200、非同步處理），所以語音 Webhook 的回應會超過 LINE 建議的 2 秒，
   Console 的錯誤統計可能出現 `request_timeout`——功能不受影響。**請讓「Webhook redelivery」維持關閉（預設值）**；
   就算開啟，重送的事件也會被去重，不會變成兩個任務。
@@ -442,7 +488,9 @@ mock channel 可以冒充任何員工，所以預設值刻意保守：
 | 已設定 LINE（`LINE_CHANNEL_SECRET` + `LINE_CHANNEL_ACCESS_TOKEN`） | 自動**關閉**；要同時使用請設 `MOCK_CHANNEL_ENABLED=true` **並且**設定 `MOCK_CHANNEL_TOKEN` |
 | `APP_ENV=production` | 自動**關閉**；手動啟用時同樣必須設定 `MOCK_CHANNEL_TOKEN`，否則啟動失敗 |
 
-`docker compose` 另外只把埠綁在 `127.0.0.1`，mock 端點不會暴露到區網（見上一節）。
+沒有 token 的 mock channel 只應該在本機連得到，所以預設都只綁 `127.0.0.1`：`docker compose` 的對外埠（見上一節）、`.env.example` 裡的 `HTTP_ADDR=127.0.0.1:8080`（`make run`），
+以及沒有另外指定 `HTTP_ADDR` 時的 `make run-offline`。如果你把 `HTTP_ADDR` 改成 `:8080` 直接對區網開放（例如 Demo 現場的 Wi-Fi），同一個網路上的人就能冒充任何員工並讀取所有 outbox——
+請同時設定 `MOCK_CHANNEL_TOKEN`；啟動日誌也會對這種組合提出警告。在 production 或與 LINE 並存時 token 至少要 16 個字元（例如 `openssl rand -hex 16`）。
 
 ### CLI（`cmd/mockcli`）
 
@@ -452,7 +500,7 @@ make chat-boss                              # 互動模式：扮演老闆
 make chat-staff                             # 互動模式：扮演小明（另開一個終端機）
 
 go run ./cmd/mockcli send -as mock-boss -wait 30s "幫我叫小明查一下大安科技上季的報價，順便約下週三下午跟他們開檢討會。"
-go run ./cmd/mockcli send -as mock-boss -voice "幫我叫小明..."   # 走語音轉文字路徑
+go run ./cmd/mockcli send -as mock-boss -voice "幫我叫小明..."   # 模擬語音訊息：文字直接當成轉寫結果（不經過 STT；要測 STT 請用 make preflight 或 audio_base64）
 go run ./cmd/mockcli outbox  -as mock-xiaoming                   # Bot 傳給小明的所有訊息
 go run ./cmd/mockcli reject  -as mock-xiaoming -comment "改成下週四早上"
 go run ./cmd/mockcli approve -as mock-xiaoming
@@ -503,6 +551,7 @@ curl -s "$B/mock/outbox?user_id=mock-boss&after=1&wait=15"
 | `audio_base64` | 選填，真的把音檔送去 STT；離線假模型不會轉寫，會回覆「目前無法處理語音訊息」 |
 | `action` | `{"type":"approve"\|"reject","task_id":"…","revision":1,"comment":"…"}` |
 | `action_data` | 也可以直接貼 outbox 裡 `actions[].data` 的字串 |
+| `explicit_feedback` | 選填（`text` / `voice`）；`true` 代表「這是透過退回按鈕輸入的修改意見」，等同 LINE 上以「修改意見：」開頭的訊息 |
 | `event_id` | 選填；重送相同 `event_id` 可測試 Webhook 去重 |
 
 設定了 `MOCK_CHANNEL_TOKEN` 時，所有 mock 請求都要帶標頭 `X-Mock-Token: <token>`。
@@ -511,15 +560,16 @@ curl -s "$B/mock/outbox?user_id=mock-boss&after=1&wait=15"
 
 ## 環境變數
 
-完整清單與說明見 [`.env.example`](.env.example)。設定在啟動時集中驗證，有問題會一次列出所有錯誤後結束。
+範本與說明見 [`.env.example`](.env.example)。設定在啟動時集中驗證，有問題會一次列出所有錯誤後結束。
+`.env` 裡同一個變數出現兩次時以最後一行為準（`make run`、`make preflight` 與 `docker compose` 的行為一致）；值後面的說明要以「空白 + `#`」開頭。
 
 | 變數 | 預設 | 說明 |
 | --- | --- | --- |
 | `APP_ENV` | `development` | `production` 時不允許記憶體儲存，mock channel 預設關閉 |
-| `HTTP_ADDR` | `:8080` | 監聽位址 |
+| `HTTP_ADDR` | `:8080` | 監聽位址。`.env.example` 填的是 `127.0.0.1:8080`（只綁本機）；`docker compose` 固定用容器內的 `:8080` |
 | `LOG_LEVEL` / `LOG_FORMAT` | `info` / `json` | `slog` 輸出 |
 | `APP_TIMEZONE` | `Asia/Taipei` | 「下週三」「上季」以此時區計算 |
-| `SHUTDOWN_TIMEOUT` | `25s` | Graceful shutdown 上限（需小於 K8s `terminationGracePeriodSeconds`） |
+| `SHUTDOWN_TIMEOUT` | `25s` | Graceful shutdown 的總預算，依序分給 HTTP 排空、bus 排空、收尾（預設 10s / 5s / 10s）；容器的寬限時間要比它長（compose 40s、K8s 45s） |
 | `STORAGE_DRIVER` | `postgres` | `memory` 僅供本機試玩與測試 |
 | `DATABASE_URL` | — | PostgreSQL 連線字串（`postgres` 時必填） |
 | `DB_MAX_CONNS` / `DB_CONNECT_TIMEOUT` | `10` / `30s` | 連線池上限、啟動時等待資料庫的時間 |
@@ -528,7 +578,7 @@ curl -s "$B/mock/outbox?user_id=mock-boss&after=1&wait=15"
 | `LLM_MODEL` | **無，必填** | 聊天模型（需支援 tool calling） |
 | `LLM_REASONING_EFFORT` | 空（不送） | 送出 `reasoning_effort`；OpenAI GPT-6 系列要設 `none` |
 | `LLM_TEMPERATURE` | 空（不送） | 部分推理模型不接受自訂溫度 |
-| `LLM_TIMEOUT` / `LLM_MAX_RETRIES` | `60s` / `2` | 單次請求逾時、重試次數（429 / 5xx / 逾時才重試） |
+| `LLM_TIMEOUT` / `LLM_MAX_RETRIES` | `60s` / `2` | 單次請求逾時、重試次數（408 / 409 / 425 / 429 / 5xx、逾時與連線錯誤才重試；遵守 `Retry-After`，最多等 60 秒） |
 | `STT_MODEL` | 空（停用語音） | 語音轉文字模型 |
 | `STT_MODE` | `auto` | `transcriptions`（`/audio/transcriptions`）、`gemini`（Google 原生 API）、`chat`（`input_audio`）、`off`；`auto` 依端點選擇 |
 | `STT_LANGUAGE` / `STT_PROMPT` | `zh` / 繁體中文提示 | 語言提示與轉寫提示詞 |
@@ -537,15 +587,23 @@ curl -s "$B/mock/outbox?user_id=mock-boss&after=1&wait=15"
 | `SEED_BOSS_LINE_ID` / `SEED_STAFF_LINE_ID` | — | 啟動時綁定 Demo 帳號 |
 | `SEED_DEMO_DATA` | `true` | 啟動時與每天換日時刷新 Mock CRM 與行事曆（助理建立的會議會保留） |
 | `MOCK_CHANNEL_ENABLED` | 開發環境且未設定 LINE 時 `true`，其餘 `false` | 免 LINE 測試通路 |
-| `MOCK_CHANNEL_TOKEN` | 空 | mock 請求的共用密碼；在 production 或與 LINE 並存時啟用 mock 就必填 |
+| `MOCK_CHANNEL_TOKEN` | 空 | mock 請求的共用密碼；在 production 或與 LINE 並存時啟用 mock 就必填，而且至少 16 個字元 |
 | `TASK_LEASE` / `TASK_MAX_ATTEMPTS` / `RECONCILE_INTERVAL` | `3m` / `3` / `30s` | 任務租約、草擬重試上限、對帳週期 |
 | `BUS_WORKERS` / `BUS_QUEUE_SIZE` / `BUS_MAX_ATTEMPTS` | `8` / `256` / `5` | in-process bus |
 | `AGENT_MAX_STEPS` | `8` | 單次草擬最多幾輪工具呼叫 |
-| `APP_BIND` / `APP_PORT` / `POSTGRES_PORT` | `127.0.0.1` / `8080` / `5432` | 只給 `docker compose` 用：對外綁定的介面與埠 |
+| `APP_BIND` / `APP_PORT` / `POSTGRES_PORT` | `127.0.0.1` / `8080` / `5432` | 只給 `docker compose` 用：對外綁定的介面與埠。`APP_BIND` 也會傳進容器，讓 app 知道埠有沒有對外公開（沒有 token 的 mock channel 對外公開時會在啟動日誌警告） |
 
 以下時間常數寫在 `internal/service`（`service.Config` 的預設值），目前沒有開成環境變數：
 
-<!-- SERVICE_DEFAULTS -->
+| 常數 | 預設 | 作用 |
+| --- | --- | --- |
+| `IncomingGrace` | `5m`（`LLM_TIMEOUT` × 重試次數需要更久時自動加長） | 已接收的事件多久沒處理完，reconciler 才再發一次；單次處理會在這之前 30 秒被中止 |
+| `MaxIncomingDeliveries` | `5` | 同一個事件最多發出幾次，之後放棄並請對方重傳 |
+| `InboxRetention` | `7d` | 已處理事件的保留時間（用於 Webhook 去重） |
+| `DeliveryTimeout` + `MinDeliveryAttempts` | `10m` + `5` 次 | 卡片或結案訊息連續送不出去時，**兩個條件都滿足**才放棄 |
+| `FeedbackWindow` | `30m` | 只對「自己也能交辦工作」的承辦人（主管）有意義：點了「退回修改」之後多久內的下一則文字（沒有點名自己的下屬時）會被當成修改意見；再按一次「退回修改」會重新計時。一般承辦人在任務等待修改意見期間傳的文字，以及 LINE 退回輸入框送出的內容，一律視為修改意見，沒有時間限制 |
+| `ConversationWindow` / `ConversationTurns` | `30m` / `8` 則 | 主管端對話紀錄帶給 LLM 的範圍 |
+| `ConversationRetention` | `24h` | 對話紀錄的保留時間，之後每小時清除一次 |
 
 ---
 
@@ -579,6 +637,27 @@ make cover              # 覆蓋率報告
 - 通路的 Webhook 握手（例如 Slack `url_verification`）由 adapter 回應，不會被當成事件
 - 沒有語音轉文字時婉拒語音；有的時候音檔真的經過 STT 再派工
 - 示範資料隨著日期更新，不會因為服務開太久而查不到「上季」
+
+[`internal/app/e2e_round3_test.go`](internal/app/e2e_round3_test.go) 與 [`e2e_shutdown_test.go`](internal/app/e2e_shutdown_test.go) 針對多副本與邊界情況（多副本的情境在 PostgreSQL 上會真的啟動第二個 App）：
+
+- 主管端的 LLM 回得很慢 → 同一則訊息不會被處理兩次
+- 另一個副本正在處理某則訊息時，佇列裡的另一份副本才輪到 → 直接丟棄：只回覆一次、只建立一個任務
+- 佇列塞車超過重新派送的時間、期間又被重新派送了兩次 → 最早那一份輪到時照常處理，訊息不會被放棄
+- 助理連續追問（交給誰？做什麼？）→ 最後只建立一個任務
+- 主管在「等待修改意見」期間交辦新工作 → 建立新任務，並提醒還有一張卡片在等意見
+- 兩個副本同時結案 → 老闆只收到一份結案回報
+- 訊息裡夾了 NUL 字元 → 照常接收，不會讓資料庫回 500
+- 核准後時段被占用而重擬 → 新卡片標示為「系統通知」，不會寫成承辦人的修改意見
+- 關機時還有開著的長輪詢與請求 → 仍在 `SHUTDOWN_TIMEOUT` 內結束
+
+[`internal/app/e2e_dialogue_test.go`](internal/app/e2e_dialogue_test.go) 與 [`e2e_line_test.go`](internal/app/e2e_line_test.go) 針對「人實際會怎麼用」：
+
+- 主管沒講清楚要交給誰、只回一個名字補充 → 卡片與結案回報上的「交辦內容」仍是原本的要求（附上補充），不是只有一個名字
+- 連續退回兩張卡片 → 系統講清楚下一則訊息會算在哪一張、另一張還在等
+- 同一個資料庫連跑四次 Demo → 每次都排到會議；早上排滿後改提最接近的空檔，並在備註說明原因
+- 句子裡順帶提到的同事（請假的人、會議的出席者）不會莫名收到任務；「謝謝」「好的」不會被當成交辦
+- 沒有任務在等修改意見時，從退回輸入框送出的文字不會被當成新的交辦
+- LINE：先傳語音、馬上再打字 → 真正的 LINE adapter（假的 LINE API 與較慢的語音轉文字）仍依序交給核心
 
 同一組測試在設定 `TEST_DATABASE_URL` 時會對真實 PostgreSQL 再跑一遍（各自使用隔離的 schema）。
 儲存層另有一套共用的一致性測試（`storagetest`），確保記憶體與 PostgreSQL 兩種實作行為一致。
@@ -616,10 +695,12 @@ kubectl apply -k deploy/k8s
 
 - **無狀態 + 多副本**：預設 2 個副本、HPA、PDB；所有協調都靠資料庫的 CAS 與租約，不需要 sticky session 或 leader election。
 - **探針**：`livenessProbe` → `/healthz`；`readinessProbe` / `startupProbe` → `/readyz`（會實際 ping 資料庫）。
-- **優雅關閉**：收到 SIGTERM 後先讓 `/readyz` 回 503 → 停止接收新連線 → 等待進行中的請求與 bus 工作完成 → 關閉資料庫連線。
-  `preStop` sleep 5s + `SHUTDOWN_TIMEOUT=25s` < `terminationGracePeriodSeconds=40`。
+- **優雅關閉**：收到 SIGTERM 後先讓 `/readyz` 回 503，再把 `SHUTDOWN_TIMEOUT`（預設 25s）依序分成三段，每一段的結束時間都從開始起算，所以正常情況下會在預算內結束（被取消的工作仍有最多 10 秒的收尾，極端情況可能略為超過，容器寬限時間多留的 15 秒就是為此）：
+  HTTP 排空（預設 10s，進行中的請求做完，逾時的連線會被關閉）→ bus 排空（至少 5s，佇列與執行中的工作做完）→ 收尾（10s，還沒做完的工作被取消、釋放租約、存下已完成的草稿，最後關閉資料庫連線）。
+  被取消的工作不會遺失：任務與事件都在資料庫裡，其他副本或下次啟動的 reconciler 會接手。
+  Kubernetes 把 `preStop` 算在寬限時間內，所以 `preStop` sleep 5s + `SHUTDOWN_TIMEOUT=25s` + 緩衝 < `terminationGracePeriodSeconds=45`；`docker-compose.yml` 沒有 preStop，`stop_grace_period` 是 40s。
 - **安全**：distroless static 映像檔、非 root（UID 65532）、唯讀根檔案系統、drop ALL capabilities、無 shell。
-  健康檢查用二進位檔自帶的 `org-agent healthcheck` 子指令。
+  映像檔沒有 shell 與 curl：Docker / docker compose 的健康檢查用二進位檔自帶的 `org-agent healthcheck` 子指令，Kubernetes 則直接用 `httpGet` 探針。
 - **資料庫遷移**：啟動時自動執行（以 advisory lock 序列化，多副本同時啟動也安全）。
 
 ---
@@ -640,7 +721,7 @@ kubectl apply -k deploy/k8s
    - `SendMessage`：把 `domain.ApprovalCard` 畫成 Block Kit（Teams 則是 Adaptive Card），純文字走 `chat.postMessage`。
      `msg.IdempotencyKey` 非空代表這則訊息可能被重送（審批卡片、結案回報）：平台有冪等機制就用，
      沒有的話在 adapter 內自行去重。
-2. 在 `internal/config` 加上 `SLACK_SIGNING_SECRET`、`SLACK_BOT_TOKEN`。
+2. 在 `internal/config` 加上 `SLACK_SIGNING_SECRET`、`SLACK_BOT_TOKEN`，並一併更新兩條規則：「至少要啟用一個通路」的檢查，以及 mock channel 的預設值與必須設定 `MOCK_CHANNEL_TOKEN` 的條件（目前只看 LINE；Slack 的 Webhook 網址同樣是公開的）。
 3. 在 `internal/app/app.go` 的 `newChannels` 註冊：`registry.Register(slackAdapter)`。
 4. `POST /webhooks/slack` 立即可用；在 `employee_identities` 新增 `(employee_id, 'slack', 'U…')` 即完成綁定。
 
@@ -660,13 +741,19 @@ type ToolProvider interface {
 1. 在 `internal/adapters/tools/mcp/` 寫一個 MCP client adapter：連上 MCP server、`tools/list` 取得清單，
    把每個遠端工具包成 `ports.Tool`（`Spec()` 帶 JSON Schema；`Execute()` 轉呼叫 `tools/call`）。
 2. 在 composition root 呼叫 `registry.RegisterProvider(ctx, mcpProvider)`。
-3. **務必標示 `ToolSpec.Mutating`**：唯讀工具可直接給 EmployeeAgent 使用；有副作用的工具只會在承辦人核准後由 Orchestrator 執行，維持 human-in-the-loop。
+3. **務必標示 `ToolSpec.Mutating`**：唯讀工具註冊後就會提供給 EmployeeAgent；有副作用的工具不會給 agent 直接呼叫，只能以 `PlannedAction` 放進草稿、承辦人核准後由 Orchestrator 執行，維持 human-in-the-loop。
+   目前草稿只會產生「建立會議」這一種動作；要讓 agent 提議其他有副作用的工具，還需要擴充 `ports.SubmitDraftArgs` 與 `internal/agent/employee.go` 的 `buildDraft`。
 
 ### 把 EventBus 換成 NATS / Kafka
 
-實作 `ports.EventBus`（`Publish` / `Subscribe` / `Start` / `Close`）並在 `app.go` 替換即可。語意要求只有兩點，
-正好對應 JetStream / Kafka 的原生能力：**at-least-once** 與**同一個 key 依序處理**（`BusMessage.Key` = task id → partition key）。
-Handler 本身是冪等的，所以重送無害。
+實作 `ports.EventBus`（`Publish` / `Subscribe` / `Start` / `Close`）並在 `app.go` 替換即可。語意要求有三點：
+
+- **at-least-once**；
+- **同一個 key 依序處理**（`BusMessage.Key`：任務是 task id，收到的訊息是 `<channel>:<user>`，對應 partition key）；
+- **處理中的訊息不可以被重送給另一個 consumer**：ack 逾時（JetStream 的 `AckWait`）必須大於單一 handler 的時限
+  （`max(TASK_LEASE + 1m, IncomingGrace)`，預設 5 分鐘），否則同一份副本會被兩個 worker 同時處理。
+
+Handler 本身是冪等的，所以處理完之後的重送無害。
 
 ### 接上真實的 CRM / 行事曆
 
@@ -689,19 +776,22 @@ Handler 本身是冪等的，所以重送無害。
 
 **設計上的取捨**
 
-- **語音在 Webhook 請求內轉寫**：語音訊息的回應時間會超過 LINE 建議的 2 秒（見 LINE Demo 的小提醒）；滾動更新時正在轉寫的語音可能被中斷，使用者需要重傳。
+- **語音在 Webhook 請求內轉寫**（規格要求 `ParseWebhook` 負責語音轉文字）：語音訊息的回應時間會超過 LINE 建議的 2 秒（見 LINE Demo 的小提醒）；滾動更新時正在轉寫的語音可能被中斷，使用者需要重傳。
+  同一位使用者「先語音、馬上再打字」時，LINE adapter 會讓後到的 Webhook 等前面的語音轉寫完再交給核心，順序不會顛倒——但這個排隊只在同一個行程內有效：
+  多副本時兩個 Webhook 可能落在不同副本，後打的字就可能先被處理。要徹底解決得把轉寫移到核心的 per-user 佇列裡做（adapter 只回報「有一則語音」並提供下載），這是往後值得做的重構。
+- **同一個 Webhook 裡的多則語音共用一個轉寫時限**：LINE 一次送來好幾則語音時，第一則轉得慢，後面的可能收到「語音辨識暫時發生問題」，需要重傳。轉寫結果只快取在同一個行程內，重送到另一個副本會再轉寫一次（多一次費用）。
 - **in-process bus 不持久**：已排入但尚未處理的訊息在行程崩潰時會從記憶體消失。東西不會丟——任務由 reconciler 在一個 `RECONCILE_INTERVAL` 後撿回來，
   收到但沒處理完的 Webhook 事件則在 5 分鐘後重新派送——但會有延遲。要更即時請換成 NATS / Kafka。
-- **訊息是 at-least-once**：承辦人的結案通知、審批卡片在極端情況（送出成功但來不及記錄就當機）可能重送；在 LINE 上會被 `X-Line-Retry-Key` 擋下（24 小時內），
+- **訊息是 at-least-once**：審批卡片、老闆的結案回報與承辦人的結案通知在極端情況（送出成功但來不及記錄就當機）都可能重送；在 LINE 上會被 `X-Line-Retry-Key` 擋下（24 小時內），
   其他通路要靠各自 adapter 的去重。
 - **主管同時是承辦人時**：按下「退回修改」之後 30 分鐘內的下一則訊息會被當成修改意見，除非訊息裡點名了自己的下屬（那就視為新的交辦）。
-  LINE 上從退回按鈕開啟的輸入框送出的內容一律視為修改意見。
+  LINE 上從退回按鈕開啟的輸入框送出的內容一律視為修改意見；如果當下沒有任務在等修改意見（例如點的是已過期的卡片），會直接回覆「目前沒有任務在等您的修改意見，這則訊息沒有轉給助理。」，不會被當成新的交辦。
 - **重擬期間補充的意見不會併入**：助理正在重擬時再傳訊息，系統會明講「這則不會併入，請等新卡片再退回」，不會默默吃掉。
 - **會議時段的檢查不是原子操作**：建立會議前會重查行事曆，但兩個任務在同一毫秒核准同一個時段時仍可能都通過。真實的行事曆 API 要靠它自己的衝突檢查。
 - **Mock CRM / 行事曆**：資料存在 `mock_quotes`、`mock_meetings`，僅供 Demo。
 - **權限模型刻意簡化**：只有「主管可交辦給下屬」「只有承辦人能核准自己的任務」兩條規則。
 - **離線假模型不代表真實模型的表現**：`LLM_PROVIDER=mock` 是規則式的，只認得 Demo 劇本這類句型。
-- **LINE 推播額度**：審批卡片與結案回報屬於 push message，受官方帳號方案的每月則數限制。
+- **LINE 推播額度**：審批卡片、結案回報與承辦人的結案通知屬於 push message（一個任務至少 3 則），受官方帳號方案的每月則數限制。
 
 ---
 
