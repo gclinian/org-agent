@@ -1,0 +1,144 @@
+package domain
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestCardActionRoundTrip(t *testing.T) {
+	in := CardAction{Type: ActionReject, TaskID: NewID(), Revision: 3, Label: "退回修改", Comment: "x"}
+	enc := in.Encode()
+	if len(enc) > 300 {
+		t.Fatalf("encoded action is %d chars; LINE postback data allows 300", len(enc))
+	}
+	out, err := ParseCardAction(enc)
+	if err != nil {
+		t.Fatalf("ParseCardAction: %v", err)
+	}
+	if out.Type != in.Type || out.TaskID != in.TaskID || out.Revision != in.Revision {
+		t.Fatalf("round trip mismatch: %+v vs %+v", out, in)
+	}
+	if out.Label != "" || out.Comment != "" {
+		t.Fatalf("label/comment must not be encoded: %+v", out)
+	}
+}
+
+func TestParseCardActionRejectsGarbage(t *testing.T) {
+	for _, s := range []string{"", "hello", "v=2&a=approve&t=x&r=1", "v=1&a=delete&t=x&r=1", "v=1&a=approve&r=1", "v=1&a=approve&t=x&r=abc", "v=1&a=approve&t=x&r=-1"} {
+		if _, err := ParseCardAction(s); !errors.Is(err, ErrInvalidAction) {
+			t.Errorf("ParseCardAction(%q) = %v, want ErrInvalidAction", s, err)
+		}
+	}
+}
+
+func TestStateMachine(t *testing.T) {
+	happy := []TaskStatus{StatusDispatched, StatusInProgress, StatusWaitingApproval, StatusRevisionRequested,
+		StatusRevising, StatusInProgress, StatusWaitingApproval, StatusApproved, StatusCompleted}
+	for i := 0; i+1 < len(happy); i++ {
+		if !CanTransition(happy[i], happy[i+1]) {
+			t.Errorf("%s → %s should be allowed", happy[i], happy[i+1])
+		}
+	}
+	forbidden := [][2]TaskStatus{
+		{StatusCompleted, StatusApproved}, {StatusCompleted, StatusFailed}, {StatusFailed, StatusDispatched},
+		{StatusDispatched, StatusWaitingApproval}, {StatusDispatched, StatusCompleted},
+		{StatusWaitingApproval, StatusCompleted}, {StatusApproved, StatusWaitingApproval},
+		{StatusRevisionRequested, StatusApproved},
+	}
+	for _, f := range forbidden {
+		if CanTransition(f[0], f[1]) {
+			t.Errorf("%s → %s must be forbidden", f[0], f[1])
+		}
+	}
+	for _, s := range []TaskStatus{StatusDispatched, StatusInProgress, StatusWaitingApproval, StatusRevisionRequested, StatusRevising, StatusApproved} {
+		if !CanTransition(s, StatusFailed) {
+			t.Errorf("%s → FAILED should be allowed", s)
+		}
+		if s.Terminal() || !s.Valid() {
+			t.Errorf("%s: Terminal=%v Valid=%v", s, s.Terminal(), s.Valid())
+		}
+	}
+	if !StatusCompleted.Terminal() || !StatusFailed.Terminal() || TaskStatus("NOPE").Valid() {
+		t.Error("terminal/valid classification is wrong")
+	}
+}
+
+func TestQueueStatus(t *testing.T) {
+	if got := (&Task{}).QueueStatus(); got != StatusDispatched {
+		t.Errorf("fresh task: %s", got)
+	}
+	redo := &Task{Revision: 1, Feedback: []Feedback{{Revision: 1, Text: "改成下週四早上"}}}
+	if got := redo.QueueStatus(); got != StatusRevising {
+		t.Errorf("task with feedback: %s", got)
+	}
+}
+
+func TestEmployeeMatchesName(t *testing.T) {
+	e := Employee{Name: "王小明", Aliases: []string{"小明", "Ming"}}
+	for _, q := range []string{"王小明", "小明", "ming", " 小明 ", "王小明經理", "叫小明"} {
+		if !e.MatchesName(q) {
+			t.Errorf("%q should match", q)
+		}
+	}
+	for _, q := range []string{"", "小華", "王", "明"} {
+		if e.MatchesName(q) {
+			t.Errorf("%q should not match", q)
+		}
+	}
+}
+
+func TestFormatting(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+	start := time.Date(2026, 12, 16, 14, 0, 0, 0, loc)
+	if got := FormatTimeRange(start, start.Add(time.Hour)); got != "12/16（三）14:00–15:00" {
+		t.Errorf("FormatTimeRange = %q", got)
+	}
+	for in, want := range map[int64]string{0: "NT$0", 999: "NT$999", 1000: "NT$1,000", 1260000: "NT$1,260,000", -4500: "-NT$4,500"} {
+		if got := FormatTWD(in); got != want {
+			t.Errorf("FormatTWD(%d) = %q, want %q", in, got, want)
+		}
+	}
+	a := TimeSlot{Start: start, End: start.Add(time.Hour)}
+	if a.Overlaps(TimeSlot{Start: a.End, End: a.End.Add(time.Hour)}) {
+		t.Error("touching slots must not overlap")
+	}
+	if !a.Overlaps(TimeSlot{Start: start.Add(30 * time.Minute), End: start.Add(2 * time.Hour)}) {
+		t.Error("intersecting slots must overlap")
+	}
+}
+
+func TestPlainTextRenderings(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+	id := "7f3a2b00-0000-4000-8000-000000000000"
+	meeting := &MeetingProposal{Title: "大安科技檢討會", Start: time.Date(2026, 12, 16, 14, 0, 0, 0, loc),
+		End: time.Date(2026, 12, 16, 15, 0, 0, 0, loc), Attendees: []string{"王小明", "陳經理"}}
+	card := ApprovalCard{TaskID: id, Revision: 2, Title: "大安科技報價與檢討會", Assigner: "林總", Assignee: "王小明",
+		Summary: "已查到上季報價", Sections: []CardSection{{Title: "報價重點", Items: []string{"Q-1 NT$1,260,000"}}},
+		Meeting: meeting, RevisionNote: "改成下週四早上",
+		Actions: []CardAction{{Type: ActionApprove, Label: LabelApprove}, {Type: ActionReject, Label: LabelReject}}}
+	msg := CardMessage(card).WithReplyToken("tok")
+	text := msg.PlainText()
+	for _, want := range []string{"#7F3A2B", "第 2 版", "交辦主管：林總", "報價重點", "12/16（三）14:00–15:00", LabelApprove, LabelReject, "改成下週四早上"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("card text misses %q:\n%s", want, text)
+		}
+	}
+	if msg.ReplyToken != "tok" || msg.Kind != MessageApprovalCard {
+		t.Errorf("unexpected message: %+v", msg)
+	}
+	if _, ok := card.Action(ActionReject); !ok {
+		t.Error("card.Action(reject) not found")
+	}
+	rep := ReportMessage(TaskReport{TaskID: id, Title: "大安科技報價與檢討會", Status: StatusCompleted, Assignee: "王小明",
+		Summary: "完成", Meeting: meeting, Outcomes: []string{"已建立會議"}}).PlainText()
+	for _, want := range []string{"【結案回報】", "已結案", "已排定會議", "已建立會議"} {
+		if !strings.Contains(rep, want) {
+			t.Errorf("report text misses %q:\n%s", want, rep)
+		}
+	}
+	if got := TextMessage("hi").PlainText(); got != "hi" {
+		t.Errorf("text message: %q", got)
+	}
+}
