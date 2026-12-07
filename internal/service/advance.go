@@ -332,7 +332,8 @@ func (o *Orchestrator) runActions(ctx context.Context, task *domain.Task) ([]dom
 
 // redraftRejectedAction sends an approved task back to its agent because
 // its first action cannot run as planned: APPROVED -> REVISING with the
-// tool's explanation as system feedback, so the normal loop produces a new
+// tool's explanation as system feedback (domain.FeedbackFromSystem, never
+// presented as the assignee's opinion), so the normal loop produces a new
 // card. The assignee is told in the chat.
 func (o *Orchestrator) redraftRejectedAction(ctx context.Context, log *slog.Logger, task *domain.Task, argErr *ports.ToolArgumentError) error {
 	log.Warn("approved action rejected its arguments; redrafting", slog.String("tool", argErr.Tool),
@@ -346,6 +347,7 @@ func (o *Orchestrator) redraftRejectedAction(ctx context.Context, log *slog.Logg
 		Patch: ports.TaskPatch{
 			AppendFeedback: &domain.Feedback{
 				Revision: task.Revision, Text: msgActionRejectedFeedback(argErr.Message), At: o.clock.Now(),
+				Source: domain.FeedbackFromSystem,
 			},
 			ResetAttempt: true,
 		},

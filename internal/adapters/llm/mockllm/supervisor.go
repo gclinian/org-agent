@@ -61,14 +61,29 @@ func (b *Brain) supervise(req ports.ChatRequest, system string) (domain.ChatMess
 	}
 
 	mentions := findMentions(text, roster)
-	if original, ok := pendingQuestion(req.Messages, cur); ok && isBareAnswer(text, mentions) {
-		return dispatchAnswer(original, mentions, roster)
+	bare := isBareAnswer(text, mentions)
+	if original, ok := pendingQuestion(req.Messages, cur); ok {
+		named := findMentions(original, roster)
+		originalBare := isBareAnswer(original, named)
+		switch {
+		case bare && !originalBare:
+			// "Who should do it?" answered with a name.
+			return dispatchAnswer(original, mentions, roster)
+		case len(mentions) == 0 && isCancellation(text):
+			return assistantText(cancelledReply), nil
+		case len(mentions) == 0 && originalBare && !isProgressQuestion(text):
+			// "What should 小明 do?" answered with the work.
+			return dispatchWork(text, named)
+		}
 	}
 	if isProgressQuestion(text) {
 		return assistantText(b.progressReply(system, mentions)), nil
 	}
 	if len(mentions) == 0 {
 		return assistantText(unknownAssigneeReply(roster)), nil
+	}
+	if bare {
+		return assistantText(askWhatReply(mentions)), nil
 	}
 
 	var cb callBuilder
@@ -143,6 +158,47 @@ func isBareAnswer(text string, mentions []mention) bool {
 	}
 	rest = answerFillers.Replace(rest)
 	return strings.TrimFunc(rest, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsPunct(r) }) == ""
+}
+
+// dispatchWork hands text, the answer to "what should they do?", to the
+// people the previous message named on its own.
+func dispatchWork(text string, people []mention) (domain.ChatMessage, error) {
+	title := deriveTitle(text, nil)
+	var cb callBuilder
+	for _, m := range people {
+		if err := cb.add(ports.FuncDispatchTask, dispatchArgs(m, title, text)); err != nil {
+			return domain.ChatMessage{}, err
+		}
+	}
+	return cb.message(), nil
+}
+
+// askWhatReply answers a message that only names people: it asks what to
+// hand them, as a question the next message can answer.
+func askWhatReply(people []mention) string {
+	names := make([]string, 0, len(people))
+	for _, m := range people {
+		name := m.entry.Name
+		if m.ambiguous() {
+			name = m.said
+		}
+		names = append(names, name)
+	}
+	return "好的，請問要交給" + strings.Join(names, "、") + "處理什麼事？"
+}
+
+// cancelledReply acknowledges that a pending request is dropped.
+const cancelledReply = "好的，這件事先不交辦。有需要時再告訴我要請誰處理什麼事。"
+
+// cancelAnswers are whole answers that drop the pending request.
+var cancelAnswers = []string{"不用", "不用了", "先不用", "先不用了", "取消", "沒事", "沒事了", "不必", "不必了", "先這樣"}
+
+// isCancellation reports whether an answer drops the pending request:
+// 「算了」, 「先不用了，謝謝」 and the like, but not a task such as
+// 「取消明天的會議」.
+func isCancellation(text string) bool {
+	t := strings.TrimFunc(strings.ReplaceAll(text, "謝謝", ""), func(r rune) bool { return unicode.IsSpace(r) || unicode.IsPunct(r) })
+	return strings.HasPrefix(t, "算了") || slices.Contains(cancelAnswers, t)
 }
 
 // dispatchAnswer plans the original request for the members named in the
@@ -341,6 +397,10 @@ func isASCIIAlnum(c byte) bool {
 	return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
+// titleLeadTrim is what may separate a name from the words addressed to
+// that person, e.g. the comma in 「小華，約宏遠電子開會」.
+const titleLeadTrim = "，,、：: \t\u3000"
+
 // deriveTitle builds a short task title from the request.
 func deriveTitle(text string, mentions []mention) string {
 	customer := extractCustomer(text)
@@ -360,7 +420,7 @@ func deriveTitle(text string, mentions []mention) string {
 	}
 	for _, m := range mentions {
 		if strings.HasPrefix(t, m.said) {
-			t = strings.TrimPrefix(t, m.said)
+			t = strings.TrimLeft(strings.TrimPrefix(t, m.said), titleLeadTrim)
 			for _, p := range []string{"幫忙", "幫我", "去", "來", "負責"} {
 				t = strings.TrimPrefix(t, p)
 			}
@@ -423,7 +483,9 @@ func employeeMatches(e ports.RosterEntry, assignee string) bool {
 	return domain.Employee{Name: e.Name, Aliases: e.Aliases}.MatchesName(assignee)
 }
 
-// unknownAssigneeReply explains that no assignee could be identified.
+// unknownAssigneeReply explains that no assignee could be identified and,
+// when somebody could be, ends with a question, so a reply that only names
+// a member is understood as the assignee of this request.
 func unknownAssigneeReply(roster []ports.RosterEntry) string {
 	if len(roster) == 0 {
 		return "抱歉，我無法判斷這件事要交給誰處理，而且目前沒有可以交辦的團隊成員。"
@@ -433,5 +495,5 @@ func unknownAssigneeReply(roster []ports.RosterEntry) string {
 		names = append(names, e.Name)
 	}
 	return "抱歉，我無法判斷這件事要交給誰處理。目前可以交辦的成員有：" +
-		strings.Join(names, "、") + "。請在訊息中指明承辦人，例如「請" + roster[0].Name + "…」。"
+		strings.Join(names, "、") + "。請在訊息中指明承辦人，例如「請" + roster[0].Name + "…」。\n請問要交給哪一位？"
 }

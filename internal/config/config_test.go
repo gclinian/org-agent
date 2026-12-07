@@ -19,7 +19,7 @@ const (
 )
 
 func TestDefaultsWithPostgres(t *testing.T) {
-	cfg, err := LoadFrom(env(map[string]string{"DATABASE_URL": "postgres://u:p@db:5432/x?sslmode=disable"}))
+	cfg, err := LoadFrom(env(map[string]string{"DATABASE_URL": "postgres://u:p@db:5432/x?sslmode=disable", "LLM_MODEL": "test-model"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +32,8 @@ func TestDefaultsWithPostgres(t *testing.T) {
 	if cfg.Storage.Driver != StoragePostgres || cfg.Storage.MaxConns != 10 {
 		t.Errorf("storage: %+v", cfg.Storage)
 	}
-	if cfg.LLM.Provider != LLMOpenAI || cfg.LLM.BaseURL != "https://api.openai.com/v1" || cfg.LLM.Temperature != nil || cfg.LLM.STTModel != "whisper-1" {
+	if cfg.LLM.Provider != LLMOpenAI || cfg.LLM.BaseURL != "https://api.openai.com/v1" || cfg.LLM.Temperature != nil ||
+		cfg.LLM.Model != "test-model" || cfg.LLM.STTModel != "" || cfg.LLM.ReasoningEffort != "" || cfg.LLM.STTMode != STTModeAuto {
 		t.Errorf("llm: %+v", cfg.LLM)
 	}
 	if cfg.LINE.Enabled() || !cfg.Mock.Enabled || !cfg.Seed.DemoData {
@@ -136,7 +137,7 @@ func TestAllErrorsAreReportedTogether(t *testing.T) {
 
 func TestLogValueHidesSecrets(t *testing.T) {
 	cfg, err := LoadFrom(env(map[string]string{
-		"DATABASE_URL": "postgres://user:dbpassword@db/x", "LLM_API_KEY": "sk-supersecret", "MOCK_CHANNEL_TOKEN": "mocktoken",
+		"DATABASE_URL": "postgres://user:dbpassword@db/x", "LLM_API_KEY": "sk-supersecret", "LLM_MODEL": "test-model", "MOCK_CHANNEL_TOKEN": "mocktoken",
 		"LINE_CHANNEL_SECRET": "linesecret", "LINE_CHANNEL_ACCESS_TOKEN": "linetoken", "SEED_BOSS_LINE_ID": bossID,
 	}))
 	if err != nil {
@@ -247,19 +248,51 @@ func TestMockChannelDefaultsAndToken(t *testing.T) {
 }
 
 func TestSTTMode(t *testing.T) {
-	base := map[string]string{"STORAGE_DRIVER": "memory"}
+	base := map[string]string{"STORAGE_DRIVER": "memory", "LLM_MODEL": "test-model"}
 	cfg, err := LoadFrom(env(base))
 	if err != nil || cfg.LLM.STTMode != STTModeAuto {
 		t.Fatalf("default: mode=%q err=%v", cfg.LLM.STTMode, err)
 	}
-	base["STT_MODE"] = "Chat"
-	cfg, err = LoadFrom(env(base))
-	if err != nil || cfg.LLM.STTMode != STTModeChat {
-		t.Fatalf("chat: mode=%q err=%v", cfg.LLM.STTMode, err)
+	for in, want := range map[string]string{
+		"Chat": STTModeChat, "gemini": STTModeGemini, "OFF": STTModeOff, "transcriptions": STTModeTranscriptions, "auto": STTModeAuto,
+	} {
+		base["STT_MODE"] = in
+		cfg, err = LoadFrom(env(base))
+		if err != nil || cfg.LLM.STTMode != want {
+			t.Fatalf("STT_MODE=%s: mode=%q err=%v", in, cfg.LLM.STTMode, err)
+		}
 	}
 	base["STT_MODE"] = "whisper"
 	if _, err = LoadFrom(env(base)); err == nil || !strings.Contains(err.Error(), "STT_MODE") {
 		t.Fatalf("invalid mode: err=%v", err)
+	}
+}
+
+// There is no built-in model name: line-ups change too fast for one to stay
+// valid, and a wrong default fails only when the first message arrives.
+func TestLLMModelIsRequired(t *testing.T) {
+	_, err := LoadFrom(env(map[string]string{"STORAGE_DRIVER": "memory"}))
+	if err == nil || !strings.Contains(err.Error(), "LLM_MODEL") {
+		t.Fatalf("openai provider without LLM_MODEL: err=%v", err)
+	}
+	// The offline mock needs no model.
+	if _, err := LoadFrom(env(map[string]string{"STORAGE_DRIVER": "memory", "LLM_PROVIDER": "mock"})); err != nil {
+		t.Fatalf("mock provider: %v", err)
+	}
+}
+
+func TestReasoningEffort(t *testing.T) {
+	base := map[string]string{"STORAGE_DRIVER": "memory", "LLM_MODEL": "test-model"}
+	for _, v := range []string{"none", "LOW", "medium", "high", "xhigh", "max", "minimal"} {
+		base["LLM_REASONING_EFFORT"] = v
+		cfg, err := LoadFrom(env(base))
+		if err != nil || cfg.LLM.ReasoningEffort != strings.ToLower(v) {
+			t.Fatalf("LLM_REASONING_EFFORT=%s: got %q err=%v", v, cfg.LLM.ReasoningEffort, err)
+		}
+	}
+	base["LLM_REASONING_EFFORT"] = "off"
+	if _, err := LoadFrom(env(base)); err == nil || !strings.Contains(err.Error(), "LLM_REASONING_EFFORT") {
+		t.Fatalf("invalid effort: err=%v", err)
 	}
 }
 
@@ -273,6 +306,15 @@ func TestDotEnvLineComments(t *testing.T) {
 		`K="a # b"`:                "a # b",
 		"K='# not a comment'":      "# not a comment",
 		"K=https://x.test/p?q=1#f": "https://x.test/p?q=1#f",
+		// A quoted value may be followed by a comment (as in Docker Compose);
+		// the quotes are never part of the value.
+		`K="s3cret"   # note`: "s3cret",
+		"K='s3cret'\t#note":   "s3cret",
+		`K="a # b" # c`:       "a # b",
+		`K="say "hi""`:        `say "hi"`,
+		`K=""`:                "",
+		`K="" # empty`:        "",
+		`K="unterminated`:     `"unterminated`,
 	} {
 		key, got, ok, err := parseDotEnvLine(line)
 		if err != nil || !ok || key != "K" || got != want {

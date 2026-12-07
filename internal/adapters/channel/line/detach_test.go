@@ -114,15 +114,18 @@ func TestNewDefaultsVoiceTimeout(t *testing.T) {
 // The reject button pre-fills the keyboard with a prompt; the core must see
 // only what the reviewer typed after it.
 func TestParseWebhookStripsFeedbackFillIn(t *testing.T) {
-	cases := []struct{ name, sent, want string }{
-		{"prompt then feedback", feedbackFillIn + "改成下週四早上", "改成下週四早上"},
-		{"with surrounding space", "  " + feedbackFillIn + "  改成下週四早上  ", "改成下週四早上"},
+	cases := []struct {
+		name, sent, want string
+		explicit         bool
+	}{
+		{"prompt then feedback", feedbackFillIn + "改成下週四早上", "改成下週四早上", true},
+		{"with surrounding space", "  " + feedbackFillIn + "  改成下週四早上  ", "改成下週四早上", true},
 		// The bare prompt is not feedback: the core receives an empty text
-		// event and asks again.
-		{"prompt only becomes empty", feedbackFillIn, ""},
-		{"prompt and spaces only becomes empty", " " + feedbackFillIn + " \n ", ""},
-		{"ordinary text is untouched", "幫我叫小明查報價", "幫我叫小明查報價"},
-		{"prompt in the middle is untouched", "我的" + feedbackFillIn + "沒有", "我的" + feedbackFillIn + "沒有"},
+		// event, still marked as explicit feedback, and asks again.
+		{"prompt only becomes empty", feedbackFillIn, "", true},
+		{"prompt and spaces only becomes empty", " " + feedbackFillIn + " \n ", "", true},
+		{"ordinary text is untouched", "幫我叫小明查報價", "幫我叫小明查報價", false},
+		{"prompt in the middle is untouched", "我的" + feedbackFillIn + "沒有", "我的" + feedbackFillIn + "沒有", false},
 	}
 	a := newTestAdapter(t, nil)
 	for i, tc := range cases {
@@ -135,6 +138,9 @@ func TestParseWebhookStripsFeedbackFillIn(t *testing.T) {
 			ev := parseOne(t, a, messageEvent(fmt.Sprintf("01FILLIN%d", i), message))
 			if ev.Kind != domain.EventText || ev.Text != tc.want {
 				t.Fatalf("text = %q (kind %s), want %q", ev.Text, ev.Kind, tc.want)
+			}
+			if ev.ExplicitFeedback != tc.explicit {
+				t.Fatalf("ExplicitFeedback = %v, want %v", ev.ExplicitFeedback, tc.explicit)
 			}
 		})
 	}

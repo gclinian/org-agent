@@ -55,7 +55,7 @@ type Options struct {
 }
 
 // App is the wired service. Create it with New, then Start it, serve
-// Handler, and finally call Shutdown.
+// Handler, and finally call Stop (or Shutdown when it serves no HTTP).
 type App struct {
 	// Handler is the HTTP surface: webhooks, probes and debug routes.
 	Handler *httpapi.Handler
@@ -163,11 +163,12 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		return nil, fmt.Errorf("employee agent: %w", err)
 	}
 
+	grace := incomingGrace(cfg.LLM)
 	eventBus := bus.NewInProcess(bus.Config{
 		Workers:        cfg.Bus.Workers,
 		QueueSize:      cfg.Bus.QueueSize,
 		MaxAttempts:    cfg.Bus.MaxAttempts,
-		HandlerTimeout: busHandlerTimeout(cfg.Workflow.TaskLease),
+		HandlerTimeout: busHandlerTimeout(cfg.Workflow.TaskLease, grace),
 		Logger:         log,
 	})
 	var publishTo ports.EventBus = eventBus
@@ -175,13 +176,21 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		publishTo = opts.WrapBus(eventBus)
 	}
 
-	// The remaining service.Config fields (incoming grace, delivery
-	// time-out, feedback and conversation windows, ...) keep the service
-	// defaults; none of them is configurable yet.
+	// IncomingGrace follows the LLM settings (see incomingGrace). The other
+	// service.Config fields (delivery time-out and minimum attempts,
+	// feedback and conversation windows, conversation retention, ...) keep
+	// the service defaults; none of them is configurable.
+	log.Info("workflow timing",
+		slog.Duration("task_lease", cfg.Workflow.TaskLease),
+		slog.Duration("incoming_grace", grace),
+		slog.Duration("bus_handler_timeout", busHandlerTimeout(cfg.Workflow.TaskLease, grace)),
+		slog.Duration("reconcile_interval", cfg.Workflow.ReconcileInterval),
+		slog.Duration("shutdown_timeout", cfg.ShutdownTimeout))
 	orchestrator, err := service.New(service.Config{
 		Lease:          cfg.Workflow.TaskLease,
 		MaxAttempts:    cfg.Workflow.TaskMaxAttempts,
 		ReconcileGrace: cfg.Workflow.ReconcileInterval,
+		IncomingGrace:  grace,
 	}, service.Deps{
 		Tasks: st.tasks, Employees: st.employees, Inbox: st.inbox, Conversations: st.convos,
 		Channels: channels, Bus: publishTo,
@@ -231,14 +240,50 @@ func New(ctx context.Context, opts Options) (*App, error) {
 // 30-second HTTP client time-out). One minute covers both with room to spare.
 const postDraftAllowance = time.Minute
 
-// busHandlerTimeout bounds one bus delivery: a full drafting lease plus
-// postDraftAllowance. A handler deadline equal to the lease would cut the
-// persistence and card delivery of a draft that used its whole budget, and
-// the attempt would be wasted. Running past the lease is safe: the draft is
-// stored under its attempt fence, and a card is delivered under an
-// idempotency key.
-func busHandlerTimeout(lease time.Duration) time.Duration {
-	return lease + postDraftAllowance
+// busHandlerTimeout bounds one bus delivery: the longer of a full drafting
+// lease plus postDraftAllowance and the incoming grace. A handler deadline
+// equal to the lease would cut the persistence and card delivery of a draft
+// that used its whole budget, and the attempt would be wasted. Running past
+// the lease is safe: the draft is stored under its attempt fence, and a card
+// is delivered under an idempotency key. The handling of an inbound event is
+// cut off by the orchestrator itself, safely inside the incoming grace; the
+// bus deadline only has to leave it that time.
+func busHandlerTimeout(lease, incomingGrace time.Duration) time.Duration {
+	return max(lease+postDraftAllowance, incomingGrace)
+}
+
+// Inputs of incomingGrace. One supervisor turn is one chat call, which the
+// LLM client tries up to LLM_MAX_RETRIES+1 times, each attempt bounded by
+// LLM_TIMEOUT, with a back-off of at most llmRetryWait in between (the
+// client caps its exponential back-off at 8s; a longer Retry-After from the
+// provider can exceed it, and the turn is then cut off and handled again).
+// incomingTurnOverhead covers the rest of the turn: loading the roster and
+// the conversation, creating tasks and sending the reply.
+// incomingSafetyMargin mirrors the part of the grace the orchestrator keeps
+// back from the handling (at most 30s).
+const (
+	llmRetryWait         = 10 * time.Second
+	incomingTurnOverhead = time.Minute
+	incomingSafetyMargin = 30 * time.Second
+)
+
+// incomingGrace is service.Config.IncomingGrace: how long an inbound event
+// may stay unprocessed after a worker started on it before the reconciler
+// hands it out again. It is the service default (5m) unless the configured
+// LLM timeouts need more: the orchestrator cuts the handling off a little
+// before the grace ends, and a cut-off turn answers nothing and is retried,
+// so the grace must outlast one complete supervisor turn.
+func incomingGrace(cfg config.LLMConfig) time.Duration {
+	if cfg.Provider != config.LLMOpenAI {
+		return service.DefaultIncomingGrace
+	}
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = llm.DefaultTimeout
+	}
+	retries := max(cfg.MaxRetries, 0)
+	turn := time.Duration(retries+1)*timeout + time.Duration(retries)*llmRetryWait + incomingTurnOverhead
+	return max(service.DefaultIncomingGrace, turn+incomingSafetyMargin)
 }
 
 // Start launches the event bus, the reconciler and (when demo data is
@@ -273,20 +318,69 @@ func (a *App) RefreshDemoData(ctx context.Context) (bool, error) {
 }
 
 // BeginShutdown makes GET /readyz fail so load balancers stop sending
-// traffic. Call it before closing the HTTP listener.
-func (a *App) BeginShutdown() { a.Handler.SetReady(false) }
+// traffic, and ends the mock channel's pending outbox long-polls (and makes
+// later ones answer at once), so an idle GET /mock/outbox?wait=30 does not
+// hold the HTTP drain. Call it before closing the HTTP listener. It is
+// idempotent.
+func (a *App) BeginShutdown() {
+	a.Handler.SetReady(false)
+	if a.MockChannel != nil {
+		a.MockChannel.Shutdown()
+	}
+}
 
-// Shutdown stops background work gracefully: queued and in-flight bus
-// messages are given until shutdownCleanupReserve before ctx's deadline to
-// finish; then the handlers still running are cancelled and get the reserve
-// for their bookkeeping (releasing a lease, storing a finished draft), and
-// storage is released. So with a deadline the whole shutdown fits in ctx.
-// Unfinished work is not lost — it is state in the database, and the next
-// replica's reconciler picks it up.
-func (a *App) Shutdown(ctx context.Context) error {
+// HTTPServer is the part of *http.Server that Stop drives.
+type HTTPServer interface {
+	// Shutdown stops accepting connections and waits for active requests
+	// until ctx ends.
+	Shutdown(ctx context.Context) error
+	// Close closes every connection at once.
+	Close() error
+}
+
+// Stop shuts the whole service down gracefully inside ctx's deadline
+// (SHUTDOWN_TIMEOUT): it fails readiness, drains the HTTP server, drains
+// the event bus, and releases storage. The deadline is split up front by
+// planShutdown, so a slow HTTP request cannot take the bus's drain time or
+// the cleanup reserve. HTTP requests still running when the HTTP drain ends
+// are cut off. server may be nil (no HTTP server to drain). Unfinished work
+// is not lost: it is state in the database, and the next replica's
+// reconciler picks it up.
+func (a *App) Stop(ctx context.Context, server HTTPServer) error {
+	plan := planShutdown(ctx, time.Now())
 	a.BeginShutdown()
 	var errs []error
-	drainCtx, cancel := drainContext(ctx)
+	if server != nil {
+		httpCtx, cancel := plan.httpContext(ctx)
+		err := server.Shutdown(httpCtx)
+		cancel()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("drain http server: %w", err))
+			a.log.Warn("http requests still running at the end of the http drain are cut off", "error", err)
+			if cerr := server.Close(); cerr != nil {
+				errs = append(errs, fmt.Errorf("close http server: %w", cerr))
+			}
+		}
+	}
+	if err := a.stopBackground(ctx, plan); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// Shutdown is Stop without an HTTP server: the bus gets the time the HTTP
+// drain would have had.
+func (a *App) Shutdown(ctx context.Context) error {
+	a.BeginShutdown()
+	return a.stopBackground(ctx, planShutdown(ctx, time.Now()))
+}
+
+// stopBackground drains the bus until plan.drainUntil (then the handlers
+// still running are cancelled and the bus waits for their bookkeeping),
+// stops the reconciler and the demo refresher, and releases storage.
+func (a *App) stopBackground(ctx context.Context, plan shutdownPlan) error {
+	var errs []error
+	drainCtx, cancel := plan.drainContext(ctx)
 	defer cancel()
 	if err := a.bus.Close(drainCtx); err != nil {
 		errs = append(errs, fmt.Errorf("drain event bus: %w", err))
@@ -301,25 +395,69 @@ func (a *App) Shutdown(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// shutdownCleanupReserve is the part of the shutdown deadline kept back
-// from draining the bus. Once draining stops, the handlers still running are
-// cancelled, and the orchestrator gives each of them up to 10 seconds of
-// detached bookkeeping (service cleanupTimeout) before it returns; the bus
-// waits for that. Reserving it keeps Shutdown inside its deadline, so
-// SHUTDOWN_TIMEOUT stays the real upper bound that the container's grace
-// period is sized against.
-const shutdownCleanupReserve = 10 * time.Second
+// The shutdown budget. Stop splits the time T left until its deadline
+// (SHUTDOWN_TIMEOUT, 25s by default) into three consecutive phases:
+//
+//	HTTP drain   T - R - B   in-flight requests finish (10s by default)
+//	bus drain    >= B        queued and running handlers finish; it also
+//	                         gets whatever the HTTP drain left unused
+//	cleanup      R           the handlers still running are cancelled and
+//	                         get up to the service's 10s cleanup time-out
+//	                         to release their leases and store finished
+//	                         drafts; then storage is released
+//
+// with R = min(shutdownCleanupReserve, 2T/5) and B = min(minBusDrain, T/5),
+// so a short test deadline is split in the same proportions. Every phase
+// ends at a fixed point measured from the start, never from what an earlier
+// phase left over, so the process exits within T. The container's grace
+// period must cover the preStop hook plus SHUTDOWN_TIMEOUT plus slack:
+// docker-compose.yml (no preStop) waits 40s, deploy/k8s (5s preStop) 45s.
+const (
+	// shutdownCleanupReserve is the part of the budget kept back for the
+	// detached bookkeeping of cancelled handlers (service cleanupTimeout).
+	shutdownCleanupReserve = 10 * time.Second
+	// minBusDrain is the drain time the bus gets however long the HTTP
+	// drain takes.
+	minBusDrain = 5 * time.Second
+)
 
-// drainContext derives the deadline for draining the bus from ctx's:
-// shutdownCleanupReserve earlier, or halfway when less than twice the
-// reserve is left. Without a deadline it only follows ctx.
-func drainContext(ctx context.Context) (context.Context, context.CancelFunc) {
+// shutdownPlan holds the absolute end of each phase; zero times mean the
+// caller set no deadline and the phases only follow ctx.
+type shutdownPlan struct {
+	httpUntil  time.Time
+	drainUntil time.Time
+}
+
+// planShutdown splits the time from now until ctx's deadline as described
+// above.
+func planShutdown(ctx context.Context, now time.Time) shutdownPlan {
 	deadline, ok := ctx.Deadline()
 	if !ok {
+		return shutdownPlan{}
+	}
+	total := max(deadline.Sub(now), 0)
+	reserve := min(shutdownCleanupReserve, total*2/5)
+	bus := min(minBusDrain, total/5)
+	return shutdownPlan{
+		httpUntil:  deadline.Add(-reserve - bus),
+		drainUntil: deadline.Add(-reserve),
+	}
+}
+
+// httpContext bounds the HTTP drain.
+func (p shutdownPlan) httpContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if p.httpUntil.IsZero() {
 		return context.WithCancel(ctx)
 	}
-	reserve := min(shutdownCleanupReserve, time.Until(deadline)/2)
-	return context.WithDeadline(ctx, deadline.Add(-max(reserve, 0)))
+	return context.WithDeadline(ctx, p.httpUntil)
+}
+
+// drainContext bounds the bus drain.
+func (p shutdownPlan) drainContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if p.drainUntil.IsZero() {
+		return context.WithCancel(ctx)
+	}
+	return context.WithDeadline(ctx, p.drainUntil)
 }
 
 func openStorage(ctx context.Context, cfg config.Config, clock ports.Clock, log *slog.Logger) (storage, error) {
@@ -405,18 +543,31 @@ func newLLM(cfg config.LLMConfig, log *slog.Logger) (ports.LLMProvider, error) {
 		if cfg.APIKey == "" {
 			log.Warn("LLM_API_KEY is empty: requests are sent without an Authorization header")
 		}
-		client, err := llm.New(llm.Config{
-			BaseURL: cfg.BaseURL, APIKey: cfg.APIKey, Model: cfg.Model,
-			STTBaseURL: cfg.STTBaseURL, STTAPIKey: cfg.STTAPIKey, STTModel: cfg.STTModel, STTMode: cfg.STTMode,
-			DefaultTemperature: cfg.Temperature, Timeout: cfg.Timeout, MaxRetries: cfg.MaxRetries,
-			Logger: log,
-		})
+		client, err := llm.New(LLMClientConfig(cfg, log))
 		if err != nil {
 			return nil, fmt.Errorf("llm client: %w", err)
 		}
 		return client, nil
 	default:
 		return nil, fmt.Errorf("unsupported LLM provider %q", cfg.Provider)
+	}
+}
+
+// LLMClientConfig maps the LLM configuration onto the client's. It is
+// exported so the preflight check builds exactly the client the server
+// uses.
+func LLMClientConfig(cfg config.LLMConfig, log *slog.Logger) llm.Config {
+	// LLM_MAX_RETRIES=0 means no retries; the client reads 0 as "default".
+	retries := cfg.MaxRetries
+	if retries == 0 {
+		retries = -1
+	}
+	return llm.Config{
+		BaseURL: cfg.BaseURL, APIKey: cfg.APIKey, Model: cfg.Model,
+		ReasoningEffort:    cfg.ReasoningEffort,
+		DefaultTemperature: cfg.Temperature, Timeout: cfg.Timeout, MaxRetries: retries,
+		STTBaseURL: cfg.STTBaseURL, STTAPIKey: cfg.STTAPIKey, STTModel: cfg.STTModel, STTMode: cfg.STTMode,
+		Logger: log,
 	}
 }
 

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
+	"time"
 
 	"github.com/gclinian/org-agent/internal/domain"
 	"github.com/gclinian/org-agent/internal/ports"
@@ -76,8 +78,9 @@ func noticeKey(t *domain.Task) string { return t.ID + ":closing-notice" }
 // deliverCard sends the approval card of the task's current revision to the
 // assignee. A failure is recorded and returned, and the card stays marked
 // undelivered, so the redelivery (or the reconciler) sends it again; once
-// deliveries have failed for Config.DeliveryTimeout the task FAILS instead
-// and the assigner is told through the closing report. An assignee nobody
+// deliveries have failed for Config.DeliveryTimeout and at least
+// Config.MinDeliveryAttempts times, the task FAILS instead and the assigner
+// is told through the closing report. An assignee nobody
 // can reach is treated the same way, not failed at once: their account may
 // be bound in the meantime.
 func (o *Orchestrator) deliverCard(ctx context.Context, task *domain.Task) error {
@@ -103,8 +106,8 @@ func (o *Orchestrator) deliverCard(ctx context.Context, task *domain.Task) error
 }
 
 // cardUndelivered handles a failed card delivery: it returns cause for a
-// retry, or, past the delivery time-out, abandons the card and FAILS the
-// task (nil).
+// retry, or, once the run of failures is given up (see
+// noteDeliveryFailure), abandons the card and FAILS the task (nil).
 func (o *Orchestrator) cardUndelivered(ctx context.Context, task *domain.Task, assignee domain.Employee, cause error) error {
 	failing, expired, err := o.noteDeliveryFailure(ctx, task.ID)
 	if err != nil {
@@ -125,16 +128,29 @@ func (o *Orchestrator) cardUndelivered(ctx context.Context, task *domain.Task, a
 	})
 }
 
-// noteDeliveryFailure records a failed delivery and reports whether
-// deliveries have now been failing for at least Config.DeliveryTimeout.
+// noteDeliveryFailure records a failed delivery and reports whether the
+// current run of failures is to be given up: it has lasted at least
+// Config.DeliveryTimeout AND counts at least Config.MinDeliveryAttempts
+// failures.
 func (o *Orchestrator) noteDeliveryFailure(ctx context.Context, taskID string) (*domain.Task, bool, error) {
 	now := o.clock.Now()
 	t, err := o.tasks.RecordDeliveryFailure(ctx, taskID, now)
 	if err != nil {
 		return nil, false, fmt.Errorf("record delivery failure of task %s: %w", taskID, err)
 	}
-	expired := t.DeliveryFailedSince != nil && now.Sub(*t.DeliveryFailedSince) >= o.cfg.DeliveryTimeout
-	return t, expired, nil
+	return t, o.deliveryExpired(t, now), nil
+}
+
+// deliveryExpired reports whether the task's current run of failed
+// deliveries is long and frequent enough to be given up. A run is never
+// counted as fewer than one failure: a row last written by an older replica
+// may carry DeliveryFailedSince without a count.
+func (o *Orchestrator) deliveryExpired(t *domain.Task, now time.Time) bool {
+	if t.DeliveryFailedSince == nil {
+		return false
+	}
+	failures := max(t.DeliveryFailures, 1)
+	return now.Sub(*t.DeliveryFailedSince) >= o.cfg.DeliveryTimeout && failures >= o.cfg.MinDeliveryAttempts
 }
 
 // recordAbandoned writes the audit entry of a delivery that is given up:
@@ -182,7 +198,11 @@ func buildCard(task *domain.Task, assigner, assignee domain.Employee) domain.App
 		card.Notes = d.Notes
 	}
 	if fb, ok := task.LatestFeedback(); ok && task.Revision > 1 {
-		card.RevisionNote = fb.Text
+		// A notice the service wrote itself is flagged, so the card does not
+		// present it as feedback: the assignee approved the previous revision
+		// and asked for nothing.
+		card.RevisionNote = strings.TrimSpace(fb.Text)
+		card.RevisionNoteFromSystem = fb.FromSystem()
 	}
 	return card
 }
@@ -195,18 +215,45 @@ func displayName(e domain.Employee) string {
 	return e.Name + " " + e.Title
 }
 
+// closureHold is how long one worker holds the right to send a task's
+// closing messages (TaskRepository.ClaimClosure). It covers the worst case
+// of what it guards: BuildReport is deterministic, and each of the two
+// channel sends is bounded by its adapter's HTTP time-out. A failed delivery
+// releases the claim at once; a worker that dies holding it delays the
+// closing messages until the claim expires.
+const closureHold = 2 * time.Minute
+
 // notifyClosure tells both parties how a terminal task ended: the assigner
 // gets the structured report, the assignee a short notice, in that order.
+//
+// Only one worker sends them at a time: it first claims the closure, and a
+// task another worker is closing (or that was closed already) is left alone
+// (nil). The task the claim returns is the snapshot used from then on, so
+// what another worker delivered before (ReportDeliveredAt) is never sent
+// again.
 //
 // Each delivery is tracked on its own. The report is sent only while
 // ReportDeliveredAt is unset and is marked delivered right after it went
 // out, so retrying a failing notice never re-sends it. A failed delivery is
-// recorded and returned for a retry until deliveries have failed for
-// Config.DeliveryTimeout; then the outstanding messages are abandoned (an
-// audit entry says what did not reach whom). A notice to an assignee no
+// recorded (which releases the claim) and returned for a retry until the
+// run of failures is given up (see Config.DeliveryTimeout and
+// Config.MinDeliveryAttempts); then the outstanding messages are abandoned
+// (an audit entry says what did not reach whom). A notice to an assignee no
 // channel reaches is abandoned at once. In every case ClosureNotifiedAt is
 // set at the end, so nothing more is sent about the task.
-func (o *Orchestrator) notifyClosure(ctx context.Context, task *domain.Task) error {
+func (o *Orchestrator) notifyClosure(ctx context.Context, snapshot *domain.Task) error {
+	task, err := o.tasks.ClaimClosure(ctx, snapshot.ID, o.clock.Now(), closureHold)
+	if errors.Is(err, ports.ErrConflict) {
+		o.log.Debug("closure already sent or being sent by another worker", slog.String("task_id", snapshot.ID))
+		return nil
+	}
+	if errors.Is(err, ports.ErrNotFound) {
+		o.log.Warn("closure of an unknown task ignored", slog.String("task_id", snapshot.ID))
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("claim closure of task %s: %w", snapshot.ID, err)
+	}
 	assigner, assignee, err := o.parties(ctx, task)
 	if err != nil {
 		return err
@@ -257,7 +304,7 @@ func (o *Orchestrator) notifyClosure(ctx context.Context, task *domain.Task) err
 
 // sendReport sends the closing report to the assigner and marks it
 // delivered. It reports whether the report was delivered and whether it was
-// given up (past the delivery time-out). An error means "retry later".
+// given up (see noteDeliveryFailure). An error means "retry later".
 func (o *Orchestrator) sendReport(ctx context.Context, task *domain.Task, assigner, assignee domain.Employee) (delivered, gaveUp bool, err error) {
 	report, err := o.supervisor.BuildReport(ctx, ports.ReportInput{
 		Task: *task, Assigner: assigner, Assignee: assignee, Now: o.clock.Now(),

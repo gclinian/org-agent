@@ -198,12 +198,14 @@ func msgReasonCardUndeliverable(assignee domain.Employee) string {
 	return fmt.Sprintf("審批卡片一直無法送達承辦人%s，已停止處理。請確認對方的聊天帳號可以收到訊息後，再重新交辦。", assignee.Name)
 }
 
-// msgActionRejectedFeedback is the feedback entry the system appends when
-// an approved action turned out to be impossible as planned; the redraft
-// addresses it and the new card quotes it.
+// msgActionRejectedFeedback is the text of the system feedback entry the
+// service appends when an approved action turned out to be impossible as
+// planned. The employee agent receives it as a system notice (it is stored
+// with domain.FeedbackFromSystem) and the new card quotes it under a
+// "system notice" heading, so it reads as a plain statement of what
+// happened and what the redraft has to do.
 func msgActionRejectedFeedback(problem string) string {
-	return fmt.Sprintf("（系統通知，非承辦人意見）核准後執行時發現原方案無法執行：%s請重新查詢，提出可行的新方案。",
-		sentence(problem))
+	return fmt.Sprintf("核准後執行時發現原方案無法執行：%s請重新查詢，提出可行的新方案。", sentence(problem))
 }
 
 // msgActionRejected tells the assignee that their approval could not be

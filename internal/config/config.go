@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -63,21 +64,38 @@ type StorageConfig struct {
 
 // LLMConfig configures the chat model and speech-to-text.
 type LLMConfig struct {
-	Provider    string
-	BaseURL     string
-	APIKey      string
+	Provider string
+	BaseURL  string
+	APIKey   string
+	// Model is the chat model. There is no default: model line-ups change
+	// too quickly for a built-in name to stay valid (see .env.example for
+	// the presets that were current when it was written).
 	Model       string
 	Temperature *float64
-	Timeout     time.Duration
-	MaxRetries  int
+	// ReasoningEffort, when set, is sent as reasoning_effort with every chat
+	// request. OpenAI's GPT-6 family only does function calling over Chat
+	// Completions with "none"; other providers map or ignore the value.
+	// Empty omits the field.
+	ReasoningEffort string
+	Timeout         time.Duration
+	MaxRetries      int
 
 	STTBaseURL string
 	STTAPIKey  string
-	STTModel   string
-	// STTMode is how speech is transcribed: STTModeTranscriptions posts the
-	// audio to /audio/transcriptions (OpenAI, LiteLLM), STTModeChat sends it
-	// to the chat model as an audio input (Gemini's OpenAI-compatible API has
-	// no transcription endpoint), STTModeAuto picks by the endpoint's host.
+	// STTModel is the speech-to-text model. Empty means voice messages are
+	// not transcribed: senders are asked to type instead.
+	STTModel string
+	// STTMode is how speech is transcribed:
+	//   - STTModeTranscriptions posts the audio to /audio/transcriptions
+	//     (OpenAI, LiteLLM and most OpenAI-compatible servers);
+	//   - STTModeGemini sends it to Google's native generateContent API,
+	//     which accepts the M4A audio LINE voice messages are made of;
+	//   - STTModeChat sends it to /chat/completions as an input_audio part
+	//     (providers whose chat model hears audio; only wav and mp3 are
+	//     widely accepted there);
+	//   - STTModeOff disables speech-to-text;
+	//   - STTModeAuto picks STTModeGemini when the speech-to-text endpoint is
+	//     Google's Generative Language API and STTModeTranscriptions otherwise.
 	STTMode     string
 	STTLanguage string
 	STTPrompt   string
@@ -87,8 +105,14 @@ type LLMConfig struct {
 const (
 	STTModeAuto           = "auto"
 	STTModeTranscriptions = "transcriptions"
+	STTModeGemini         = "gemini"
 	STTModeChat           = "chat"
+	STTModeOff            = "off"
 )
+
+// reasoningEfforts are the values LLM_REASONING_EFFORT accepts (the union of
+// what the OpenAI-compatible providers document).
+var reasoningEfforts = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 
 // LINEConfig holds the LINE Messaging API credentials. The LINE channel is
 // enabled when both values are set.
@@ -153,6 +177,7 @@ func (c Config) LogValue() slog.Value {
 		slog.String("llm_base_url", c.LLM.BaseURL),
 		slog.String("llm_model", c.LLM.Model),
 		slog.Bool("llm_api_key_set", c.LLM.APIKey != ""),
+		slog.String("llm_reasoning_effort", c.LLM.ReasoningEffort),
 		slog.String("stt_model", c.LLM.STTModel),
 		slog.String("stt_mode", c.LLM.STTMode),
 		slog.Bool("line_enabled", c.LINE.Enabled()),
@@ -195,19 +220,20 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 			ConnectTimeout: r.duration("DB_CONNECT_TIMEOUT", 30*time.Second),
 		},
 		LLM: LLMConfig{
-			Provider:    strings.ToLower(r.str("LLM_PROVIDER", LLMOpenAI)),
-			BaseURL:     r.str("LLM_BASE_URL", "https://api.openai.com/v1"),
-			APIKey:      r.str("LLM_API_KEY", ""),
-			Model:       r.str("LLM_MODEL", "gpt-4o-mini"),
-			Temperature: r.optionalFloat("LLM_TEMPERATURE", 0, 2),
-			Timeout:     r.duration("LLM_TIMEOUT", 60*time.Second),
-			MaxRetries:  r.integer("LLM_MAX_RETRIES", 2, 0, 10),
-			STTBaseURL:  r.str("STT_BASE_URL", ""),
-			STTAPIKey:   r.str("STT_API_KEY", ""),
-			STTModel:    r.str("STT_MODEL", "whisper-1"),
-			STTMode:     strings.ToLower(r.str("STT_MODE", STTModeAuto)),
-			STTLanguage: r.str("STT_LANGUAGE", "zh"),
-			STTPrompt:   r.str("STT_PROMPT", "以下是繁體中文（台灣）的語音訊息。"),
+			Provider:        strings.ToLower(r.str("LLM_PROVIDER", LLMOpenAI)),
+			BaseURL:         r.str("LLM_BASE_URL", "https://api.openai.com/v1"),
+			APIKey:          r.str("LLM_API_KEY", ""),
+			Model:           r.str("LLM_MODEL", ""),
+			Temperature:     r.optionalFloat("LLM_TEMPERATURE", 0, 2),
+			ReasoningEffort: strings.ToLower(r.str("LLM_REASONING_EFFORT", "")),
+			Timeout:         r.duration("LLM_TIMEOUT", 60*time.Second),
+			MaxRetries:      r.integer("LLM_MAX_RETRIES", 2, 0, 10),
+			STTBaseURL:      r.str("STT_BASE_URL", ""),
+			STTAPIKey:       r.str("STT_API_KEY", ""),
+			STTModel:        r.str("STT_MODEL", ""),
+			STTMode:         strings.ToLower(r.str("STT_MODE", STTModeAuto)),
+			STTLanguage:     r.str("STT_LANGUAGE", "zh"),
+			STTPrompt:       r.str("STT_PROMPT", "以下是繁體中文（台灣）的語音訊息。"),
 		},
 		LINE: LINEConfig{
 			ChannelSecret:      r.str("LINE_CHANNEL_SECRET", ""),
@@ -265,7 +291,10 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 			r.fail("LLM_BASE_URL", "must be an http(s) URL such as https://api.openai.com/v1")
 		}
 		if cfg.LLM.Model == "" {
-			r.fail("LLM_MODEL", "is required when LLM_PROVIDER=%s", LLMOpenAI)
+			r.fail("LLM_MODEL", "is required when LLM_PROVIDER=%s (there is no default model; see .env.example for current presets)", LLMOpenAI)
+		}
+		if e := cfg.LLM.ReasoningEffort; e != "" && !slices.Contains(reasoningEfforts, e) {
+			r.fail("LLM_REASONING_EFFORT", "must be empty or one of %s", strings.Join(reasoningEfforts, ", "))
 		}
 		if cfg.LLM.STTBaseURL != "" {
 			if u, err := url.Parse(cfg.LLM.STTBaseURL); err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
@@ -273,9 +302,10 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 			}
 		}
 		switch cfg.LLM.STTMode {
-		case STTModeAuto, STTModeTranscriptions, STTModeChat:
+		case STTModeAuto, STTModeTranscriptions, STTModeGemini, STTModeChat, STTModeOff:
 		default:
-			r.fail("STT_MODE", "must be %q, %q or %q", STTModeAuto, STTModeTranscriptions, STTModeChat)
+			r.fail("STT_MODE", "must be %q, %q, %q, %q or %q",
+				STTModeAuto, STTModeTranscriptions, STTModeGemini, STTModeChat, STTModeOff)
 		}
 	case LLMMock:
 	default:

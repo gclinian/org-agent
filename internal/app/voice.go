@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"log/slog"
 	"net/url"
 	"strings"
@@ -9,20 +10,31 @@ import (
 	"github.com/gclinian/org-agent/internal/ports"
 )
 
-// geminiHost is the host of Gemini's OpenAI-compatible API. Its
-// documentation (https://aistudio.google.com/docs/openai) shows audio only
-// as an input_audio part of a chat completion and lists no
-// /audio/transcriptions endpoint.
+// geminiHost is the host of Google's Generative Language API. Its
+// OpenAI-compatible layer has no /audio/transcriptions endpoint and accepts
+// audio in a chat completion only as wav or mp3; the native generateContent
+// API (STT_MODE=gemini) accepts M4A, the format of LINE voice messages.
 const geminiHost = "generativelanguage.googleapis.com"
 
-// sttModeReporter is implemented by the real LLM client: it reports the
-// resolved speech-to-text mode (never "auto").
-type sttModeReporter interface{ STTMode() string }
+// sttReporter is implemented by the real LLM client: it reports the
+// resolved speech-to-text mode (never "auto"; "off" when STT_MODE=off or
+// STT_MODEL is empty).
+type sttReporter interface{ STTMode() string }
+
+// retiredSTTModels are speech-to-text models whose provider has announced a
+// shutdown date; requests fail after it.
+var retiredSTTModels = map[string]string{
+	"whisper-1":              "2027-02-26",
+	"gpt-4o-transcribe":      "2027-02-26",
+	"gpt-4o-mini-transcribe": "2027-02-26",
+	"gemini-2.5-flash":       "2026-12-01",
+}
 
 // logVoiceSetup logs once at startup how voice messages will be transcribed,
-// and warns about configurations under which every voice message would fail:
-// the operator otherwise learns it only when the boss's first voice message
-// is answered with an error notice.
+// and warns about configurations under which voice messages would fail: the
+// operator otherwise learns it only when the boss's first voice message is
+// answered with an error notice. `org-agent preflight` proves the setup with
+// a real request.
 func logVoiceSetup(log *slog.Logger, cfg config.LLMConfig, model ports.LLMProvider) {
 	if cfg.Provider == config.LLMMock {
 		log.Info("speech-to-text: the offline mock LLM does not transcribe audio; voice messages are answered with a please-type notice",
@@ -30,30 +42,88 @@ func logVoiceSetup(log *slog.Logger, cfg config.LLMConfig, model ports.LLMProvid
 		return
 	}
 	mode := cfg.STTMode
-	if r, ok := model.(sttModeReporter); ok {
+	if r, ok := model.(sttReporter); ok {
 		mode = r.STTMode()
 	}
-	base := cfg.STTBaseURL
-	if base == "" {
-		base = cfg.BaseURL
-	}
-	host := ""
-	if u, err := url.Parse(base); err == nil {
-		host = strings.ToLower(u.Hostname())
-	}
+	host := sttHost(cfg)
 	sttModel := strings.TrimSpace(cfg.STTModel)
 	log.Info("speech-to-text configured",
 		slog.String("stt_mode", mode), slog.String("stt_model", sttModel), slog.String("stt_host", host),
 		slog.String("stt_language", cfg.STTLanguage))
-
-	switch {
-	case sttModel == "":
-		log.Warn("voice messages cannot be transcribed: STT_MODEL is empty; senders are asked to type instead")
-	case mode == config.STTModeChat && strings.HasPrefix(strings.ToLower(sttModel), "whisper"):
-		log.Warn("voice messages will fail: in STT_MODE=chat the audio goes to a chat model, but STT_MODEL is a transcription-only model; set STT_MODEL to an audio-capable chat model such as gemini-2.5-flash",
-			slog.String("stt_model", sttModel))
-	case mode == config.STTModeTranscriptions && host == geminiHost:
-		log.Warn("voice messages will fail: Gemini's OpenAI-compatible API has no /audio/transcriptions endpoint; set STT_MODE=chat (or auto), or point STT_BASE_URL at a provider that has one",
-			slog.String("stt_host", host))
+	for _, w := range voiceSetupWarnings(cfg, mode, host) {
+		log.Log(context.Background(), w.level, w.msg, w.attrs...)
 	}
+}
+
+// voiceWarning is one finding of voiceSetupWarnings.
+type voiceWarning struct {
+	level slog.Level
+	msg   string
+	attrs []any
+}
+
+// sttHost is the lower-case host speech-to-text requests go to.
+func sttHost(cfg config.LLMConfig) string {
+	base := cfg.STTBaseURL
+	if base == "" {
+		base = cfg.BaseURL
+	}
+	if u, err := url.Parse(base); err == nil {
+		return strings.ToLower(u.Hostname())
+	}
+	return ""
+}
+
+// voiceSetupWarnings lists what is wrong or doubtful about a speech-to-text
+// setup whose resolved mode is mode and whose endpoint is host.
+func voiceSetupWarnings(cfg config.LLMConfig, mode, host string) []voiceWarning {
+	sttModel := strings.TrimSpace(cfg.STTModel)
+	lower := strings.ToLower(sttModel)
+	model := slog.String("stt_model", sttModel)
+	var out []voiceWarning
+	warn := func(msg string, attrs ...any) { out = append(out, voiceWarning{slog.LevelWarn, msg, attrs}) }
+	info := func(msg string, attrs ...any) { out = append(out, voiceWarning{slog.LevelInfo, msg, attrs}) }
+
+	if mode == config.STTModeOff {
+		if strings.EqualFold(cfg.STTMode, config.STTModeOff) {
+			info("speech-to-text is off (STT_MODE=off): voice messages are answered with a please-type notice")
+		} else {
+			warn("voice messages cannot be transcribed: STT_MODEL is empty; senders are asked to type instead")
+		}
+		return out
+	}
+	if date, ok := retiredSTTModels[lower]; ok {
+		warn("STT_MODEL is retired or scheduled for shutdown by its provider; voice messages fail after that date: switch to a current model (see .env.example)",
+			model, slog.String("shutdown", date))
+	}
+	switch mode {
+	case config.STTModeGemini:
+		if strings.HasPrefix(lower, "whisper") || strings.HasPrefix(lower, "gpt-") {
+			warn("voice messages will fail: STT_MODE=gemini sends the audio to Google's native API, but STT_MODEL is an OpenAI model; use a Gemini model such as gemini-3.5-flash-lite or gemini-3.5-transcribe", model)
+		}
+		if host != geminiHost {
+			info("STT_MODE=gemini on a host other than Google's: this works only if it speaks Google's native generateContent API", slog.String("stt_host", host))
+		}
+	case config.STTModeTranscriptions:
+		switch {
+		case host == geminiHost:
+			warn("voice messages will fail: Gemini has no /audio/transcriptions endpoint; set STT_MODE=gemini (or auto), or point STT_BASE_URL at a provider that has one",
+				slog.String("stt_host", host))
+		case strings.HasPrefix(lower, "gemini"):
+			warn("STT_MODEL is a Gemini model but STT_MODE=transcriptions posts to /audio/transcriptions: this works only through a proxy such as LiteLLM that maps it; otherwise set STT_MODE=gemini with Google's endpoint",
+				model, slog.String("stt_host", host))
+		}
+	case config.STTModeChat:
+		switch {
+		case strings.HasPrefix(lower, "whisper") || strings.Contains(lower, "transcribe"):
+			warn("voice messages will fail: in STT_MODE=chat the audio goes to a chat model, but STT_MODEL is a transcription-only model", model)
+		case host == geminiHost:
+			warn("voice messages will likely fail: Gemini's OpenAI-compatible chat accepts audio only as wav or mp3, and LINE voice messages are M4A; set STT_MODE=gemini (or auto)",
+				slog.String("stt_host", host))
+		default:
+			warn("STT_MODE=chat: most OpenAI-compatible chat endpoints accept audio only as wav or mp3, and LINE voice messages are M4A; run `org-agent preflight` to check that this provider accepts M4A",
+				slog.String("stt_host", host))
+		}
+	}
+	return out
 }

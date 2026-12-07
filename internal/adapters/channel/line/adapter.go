@@ -187,7 +187,8 @@ func (a *Adapter) blob(ctx context.Context) (*messaging_api.MessagingApiBlobAPI,
 // APIError is a failed LINE platform call. StatusCode is the HTTP status
 // LINE answered with, or 0 when no response was received.
 type APIError struct {
-	// Op names the call: "reply", "push", "content" or "transcoding".
+	// Op names the call: "reply", "push", "content", "transcoding",
+	// "bot info", "webhook info" or "profile".
 	Op         string
 	StatusCode int
 	Err        error

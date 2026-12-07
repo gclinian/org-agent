@@ -431,6 +431,9 @@ func (failingConversations) AppendTurns(context.Context, ...domain.ConversationT
 func (failingConversations) RecentTurns(context.Context, string, time.Time, int) ([]domain.ConversationTurn, error) {
 	return nil, errTest
 }
+func (failingConversations) Purge(context.Context, time.Time) (int64, error) {
+	return 0, errTest
+}
 
 func TestHistoryFailureDoesNotBlockDispatch(t *testing.T) {
 	h := newHarness(t)

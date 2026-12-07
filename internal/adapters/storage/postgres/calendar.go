@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/gclinian/org-agent/internal/adapters/storage/sanitize"
 	"github.com/gclinian/org-agent/internal/domain"
 	"github.com/gclinian/org-agent/internal/ports"
 )
@@ -70,8 +71,9 @@ func (c *Calendar) ListMeetings(ctx context.Context, ownerID string, from, to ti
 	return out, nil
 }
 
-// CreateMeeting implements ports.CalendarGateway. An empty Source becomes
-// agent. A meeting without an owner, or whose End is not after its Start,
+// CreateMeeting implements ports.CalendarGateway. Text a model chose is
+// cleaned first (sanitize.Meeting), since PostgreSQL rejects NUL and invalid
+// UTF-8. An empty Source becomes agent. A meeting without an owner, or whose End is not after its Start,
 // is rejected; so is an explicit ID that already exists (ErrConflict).
 // Concurrent creates with one idempotency key are arbitrated by a unique
 // index: exactly one of them reports created.
@@ -82,6 +84,7 @@ func (c *Calendar) CreateMeeting(ctx context.Context, m domain.Meeting) (domain.
 	if !m.End.After(m.Start) {
 		return domain.Meeting{}, false, fmt.Errorf("postgres: create meeting: end %v is not after start %v", m.End, m.Start)
 	}
+	m = sanitize.Meeting(m)
 	if m.Source == "" {
 		m.Source = domain.MeetingSourceAgent
 	}

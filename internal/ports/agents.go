@@ -126,6 +126,13 @@ const (
 	// message that asks the employee agent's model for a redraft. It keeps
 	// the reviewer's words apart from the instructions around them.
 	TagFeedback = "reviewer_feedback"
+	// TagSystemNotice wraps, in the user message that asks for a redraft, a
+	// notice the service wrote itself (domain.FeedbackFromSystem): the
+	// assignee APPROVED the draft, but its planned action could not be
+	// carried out any more (for example the slot was taken meanwhile). It is
+	// used instead of TagFeedback, so a model never mistakes the notice for
+	// the assignee's opinion.
+	TagSystemNotice = "system_notice"
 )
 
 // TaskBrief is how a task is presented to the supervisor model.

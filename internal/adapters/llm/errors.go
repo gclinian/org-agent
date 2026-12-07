@@ -44,14 +44,14 @@ func (e *APIError) Error() string {
 }
 
 // Retryable reports whether the request that produced e may succeed if sent
-// again: HTTP 408, 409, 429 and 5xx.
+// again: HTTP 408, 409, 425, 429 and 5xx.
 func (e *APIError) Retryable() bool {
 	return retryableStatus(e.StatusCode)
 }
 
 func retryableStatus(code int) bool {
 	switch {
-	case code == 408, code == 409, code == 429:
+	case code == 408, code == 409, code == 425, code == 429:
 		return true
 	case code >= 500 && code <= 599:
 		return true

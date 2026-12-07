@@ -64,6 +64,12 @@ type WebhookEvent struct {
 	Comment string `json:"comment,omitempty"`
 	// ReplyToken is passed through to domain.IncomingEvent.ReplyToken.
 	ReplyToken string `json:"reply_token,omitempty"`
+	// ExplicitFeedback simulates text typed through the platform's "give
+	// revision feedback" affordance (on LINE, the keyboard the reject button
+	// opens): it sets domain.IncomingEvent.ExplicitFeedback. Optional,
+	// default false. It applies to text and voice events (for voice, to the
+	// transcribed text) and is rejected on action and follow events.
+	ExplicitFeedback bool `json:"explicit_feedback,omitempty"`
 }
 
 // WebhookAction is the explicit form of a card-button click.
@@ -169,6 +175,10 @@ func (a *Adapter) convert(ctx context.Context, we WebhookEvent, now time.Time) (
 		}
 	}
 
+	if we.ExplicitFeedback && typ != TypeText && typ != TypeVoice {
+		return domain.IncomingEvent{}, fmt.Errorf("explicit_feedback applies only to text and voice events, not %q", typ)
+	}
+
 	switch typ {
 	case TypeText:
 		text := strings.TrimSpace(we.Text)
@@ -177,6 +187,7 @@ func (a *Adapter) convert(ctx context.Context, we WebhookEvent, now time.Time) (
 		}
 		ev.Kind = domain.EventText
 		ev.Text = text
+		ev.ExplicitFeedback = we.ExplicitFeedback
 
 	case TypeVoice:
 		return a.convertVoice(ctx, ev, we)
@@ -210,6 +221,7 @@ func (a *Adapter) convertVoice(ctx context.Context, ev domain.IncomingEvent, we 
 		ev.Kind = domain.EventText
 		ev.Text = text
 		ev.Transcribed = true
+		ev.ExplicitFeedback = we.ExplicitFeedback
 		return ev, nil
 	}
 
@@ -255,6 +267,7 @@ func (a *Adapter) convertVoice(ctx context.Context, ev domain.IncomingEvent, we 
 	ev.Kind = domain.EventText
 	ev.Text = text
 	ev.Transcribed = true
+	ev.ExplicitFeedback = we.ExplicitFeedback
 	return ev, nil
 }
 

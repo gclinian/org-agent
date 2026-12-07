@@ -20,8 +20,12 @@ spec:
       labels:
         app.kubernetes.io/name: org-agent
     spec:
-      # SIGTERM → /readyz 轉 503 → 停止接收新請求 → 排空 in-flight 任務 → 結束。
-      terminationGracePeriodSeconds: 40
+      # preStop（5s）→ SIGTERM → /readyz 轉 503 → 排空 HTTP 請求 → 排空 in-flight 任務 →
+      # 釋放租約 → 結束；SIGTERM 之後全部在 SHUTDOWN_TIMEOUT（configmap，25s）內完成
+      # （分配方式見 internal/app 的 planShutdown）。Kubernetes 把 preStop 的時間也算在
+      # 這段寬限期內，所以必須 ≥ preStop + SHUTDOWN_TIMEOUT + 餘裕：5 + 25 + 15 = 45。
+      # 調整 SHUTDOWN_TIMEOUT 或 preStop 時請一併調整。
+      terminationGracePeriodSeconds: 45
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532

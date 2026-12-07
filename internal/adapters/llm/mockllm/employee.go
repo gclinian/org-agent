@@ -31,23 +31,30 @@ const (
 type conversation struct {
 	// brief is this assignee's work description from the first user
 	// message; instruction is the last user message (on a redraft reduced
-	// to the reviewer's words).
+	// to the reviewer's words; empty for a system notice).
 	brief       string
 	instruction string
 	redraft     bool
+	// notice is the service's own notice (ports.TagSystemNotice) that asked
+	// for this redraft: the approved action could not be carried out. It is
+	// not the reviewer's opinion.
+	notice string
 	// needsPlan is true when no tool result follows the last user message.
 	needsPlan bool
 	// latestArgs and latestResults hold, per tool name, the arguments of the
 	// latest call and the content of the latest result anywhere in the
-	// transcript.
+	// transcript; freshResults marks the tools whose latest result follows
+	// the last user message.
 	latestArgs    map[string]string
 	latestResults map[string]string
+	freshResults  map[string]bool
 }
 
 func newConversation(msgs []domain.ChatMessage) conversation {
 	c := conversation{
 		latestArgs:    map[string]string{},
 		latestResults: map[string]string{},
+		freshResults:  map[string]bool{},
 	}
 	first, last := firstUserIndex(msgs), lastUserIndex(msgs)
 	if first >= 0 {
@@ -55,7 +62,7 @@ func newConversation(msgs []domain.ChatMessage) conversation {
 		c.instruction = c.brief
 		c.redraft = last != first
 		if c.redraft {
-			c.instruction = extractFeedback(msgs[last].Content)
+			c.notice, c.instruction = redraftRequest(msgs[last].Content)
 		}
 	}
 	c.needsPlan = true
@@ -74,6 +81,7 @@ func newConversation(msgs []domain.ChatMessage) conversation {
 			}
 			if name != "" {
 				c.latestResults[name] = m.Content
+				c.freshResults[name] = i > last
 			}
 			if i > last {
 				c.needsPlan = false
@@ -81,6 +89,18 @@ func newConversation(msgs []domain.ChatMessage) conversation {
 		}
 	}
 	return c
+}
+
+// redraftRequest splits a redraft user message into the service's notice
+// (inside ports.TagSystemNotice) or the reviewer's words. A message with
+// reviewer feedback is always read as feedback.
+func redraftRequest(text string) (notice, feedback string) {
+	if _, ok := ports.ExtractTag(text, ports.TagFeedback); !ok {
+		if n, ok := ports.ExtractTag(text, ports.TagSystemNotice); ok && n != "" {
+			return n, ""
+		}
+	}
+	return "", extractFeedback(text)
 }
 
 // taskInstructions returns the work description of a task brief: the text
@@ -154,6 +174,17 @@ func (b *Brain) plan(conv conversation, tools []ports.ToolSpec, now time.Time) (
 		return cb, nil
 	}
 
+	// The approved meeting could not be created: look for another slot in
+	// the range that was asked for. The quotation stays as it was.
+	if conv.notice != "" {
+		if cal {
+			if err := cb.add(ports.ToolCalendarFindFreeSlots, conv.previousSlotArgs(now)); err != nil {
+				return cb, err
+			}
+		}
+		return cb, nil
+	}
+
 	// Redraft: re-run only what the feedback changes.
 	fb := conv.instruction
 	if crm {
@@ -208,6 +239,9 @@ func (c conversation) previousQuoteArgs() ports.QuoteSearchArgs {
 func (c conversation) previousSlotArgs(now time.Time) ports.FreeSlotsArgs {
 	var a ports.FreeSlotsArgs
 	if raw, ok := c.latestArgs[ports.ToolCalendarFindFreeSlots]; ok && json.Unmarshal([]byte(raw), &a) == nil && a.DateFrom != "" {
+		if a.DurationMinutes == 0 {
+			a.DurationMinutes = meetingMinutes
+		}
 		return a
 	}
 	te := ParseTimeExpression(c.brief, now)
@@ -259,6 +293,11 @@ func (b *Brain) compose(conv conversation, system string, now time.Time) ports.S
 	quoteContent, quoteRan := conv.latestResults[ports.ToolCRMSearchQuotes]
 	slotContent, slotRan := conv.latestResults[ports.ToolCalendarFindFreeSlots]
 	quotes, quoteErr := decodeResult[ports.QuoteSearchResult](quoteContent, quoteRan)
+	if conv.notice != "" && !conv.freshResults[ports.ToolCalendarFindFreeSlots] {
+		// The only slots known are the ones from before the notice, which
+		// include the slot that just failed.
+		slotContent, slotRan = "", false
+	}
 	slots, slotErr := decodeResult[ports.FreeSlotsResult](slotContent, slotRan)
 
 	qargs := conv.previousQuoteArgs()
@@ -291,6 +330,9 @@ func (b *Brain) compose(conv conversation, system string, now time.Time) ports.S
 	}
 
 	asked := ParseTimeExpression(conv.instruction, now)
+	if conv.notice != "" {
+		asked = TimeExpression{} // the earliest viable slot of the range
+	}
 	if asked.Past {
 		day := dateRangeLabel(asked.DateFromString(), asked.DateToString())
 		if conv.redraft {
@@ -306,10 +348,17 @@ func (b *Brain) compose(conv conversation, system string, now time.Time) ports.S
 		title := meetingTitle(customer, quotes != nil, conv.brief)
 		te := asked
 		chosen, hourMissed := chooseSlot(slots.FreeSlots, te)
-		if chosen < 0 {
+		rangeLabel := dateRangeLabel(slots.DateFrom, slots.DateTo) + partOfDayLabel(slots.PartOfDay)
+		switch {
+		case chosen < 0 && conv.notice != "":
+			summary = append(summary, fmt.Sprintf("%s的行事曆在原定的 %s 已沒有可行的時段，這次不安排會議",
+				assigneeLabel(assignee), rangeLabel))
+			notes = append(notes, fmt.Sprintf("核准後發現原定的會議無法建立：%s。重新查詢原定的 %s 後已沒有可行的時段，因此不安排會議；如仍需開會，請向主管確認新的日期。",
+				noticeReason(conv.notice), rangeLabel))
+		case chosen < 0:
 			summary = append(summary, fmt.Sprintf("%s的行事曆在 %s 沒有可用的空檔，暫未安排會議",
 				assigneeLabel(assignee), dateRangeLabel(slots.DateFrom, slots.DateTo)))
-		} else {
+		default:
 			slot := slots.FreeSlots[chosen]
 			out.Meeting = &ports.MeetingArgs{
 				Title:     title,
@@ -318,8 +367,12 @@ func (b *Brain) compose(conv conversation, system string, now time.Time) ports.S
 				Attendees: attendees(assignee, quotes, customer),
 				Agenda:    agenda(customer, period, quotes != nil, title),
 			}
-			summary = append(summary, fmt.Sprintf("建議於 %s 召開「%s」",
-				domain.FormatTimeRange(slot.Start, slot.End), title))
+			when := domain.FormatTimeRange(slot.Start, slot.End)
+			summary = append(summary, fmt.Sprintf("會議「%s」：%s", title, when))
+			if conv.notice != "" {
+				notes = append(notes, fmt.Sprintf("核准後發現原定的會議無法建立：%s。已重新查詢原定的 %s，改為目前最早的可行時段 %s。",
+					noticeReason(conv.notice), rangeLabel, when))
+			}
 			if hourMissed {
 				notes = append(notes, fmt.Sprintf("指定的 %02d:%02d 沒有空檔，改提該範圍內最早的可行時段。", te.Hour, te.Minute))
 			}
@@ -328,20 +381,25 @@ func (b *Brain) compose(conv conversation, system string, now time.Time) ports.S
 	} else if slotErr != "" {
 		summary = append(summary, "行事曆查詢失敗，暫未安排會議")
 		notes = append(notes, "行事曆查詢失敗："+slotErr)
+	} else if conv.notice != "" {
+		summary = append(summary, "原定的會議無法建立，這次不安排會議")
+		notes = append(notes, fmt.Sprintf("核准後發現原定的會議無法建立：%s。目前無法重新查詢行事曆，因此不安排會議。", noticeReason(conv.notice)))
 	}
 
 	body := strings.Join(summary, "，")
 	switch {
-	case conv.redraft && body != "":
+	case conv.notice != "" && body != "":
+		out.Summary = body + "。"
+	case conv.redraft && conv.notice == "" && body != "":
 		out.Summary = fmt.Sprintf("已依回饋「%s」調整草稿：%s。", truncateRunes(conv.instruction, 40), body)
-	case conv.redraft:
+	case conv.redraft && conv.notice == "":
 		out.Summary = fmt.Sprintf("已依回饋「%s」調整草稿，請確認。", truncateRunes(conv.instruction, 40))
 	case body != "":
 		out.Summary = body + "。"
 	default:
 		out.Summary = "已閱讀交辦內容，這項工作不需要查詢系統資料，請確認後回覆主管。"
 	}
-	if conv.redraft && !ParseTimeExpression(conv.instruction, now).Found() &&
+	if conv.redraft && conv.notice == "" && !ParseTimeExpression(conv.instruction, now).Found() &&
 		extractCustomer(conv.instruction) == "" {
 		if _, ok := detectPeriod(conv.instruction); !ok {
 			notes = append(notes, "回饋中沒有可辨識的新時間或查詢條件，沿用上一版的查詢結果。")
@@ -349,6 +407,48 @@ func (b *Brain) compose(conv conversation, system string, now time.Time) ports.S
 	}
 	out.Notes = strings.Join(notes, "\n")
 	return out
+}
+
+// noticeLead is how the service's notice introduces the problem; the
+// noticeCutMarkers end the problem where the notice turns to instructions.
+const noticeLead = "無法執行："
+
+var noticeCutMarkers = []string{"請重新查詢", "請改選", "，無法建立會議", "，無法建立"}
+
+// noticeReason is the problem a system notice reports, e.g. 「會議時段
+// 12/16（三）14:00–15:00 已經開始或已過（現在是 12/16（三）17:31）」, without
+// the notice's label and the instructions addressed to the model.
+func noticeReason(notice string) string {
+	r := collapseSpace(notice)
+	if _, after, ok := strings.Cut(r, noticeLead); ok {
+		r = after
+	} else if strings.HasPrefix(r, "（") {
+		if _, after, ok := strings.Cut(r, "）"); ok {
+			r = after
+		}
+	}
+	for _, m := range noticeCutMarkers {
+		if i := strings.Index(r, m); i > 0 {
+			r = r[:i]
+		}
+	}
+	r = strings.TrimSpace(strings.TrimRight(strings.TrimSpace(r), "，。,.；;"))
+	if r == "" {
+		return "原定方案已無法執行"
+	}
+	return truncateRunes(r, 120)
+}
+
+// partOfDayLabel renders a part_of_day value for summaries.
+func partOfDayLabel(part string) string {
+	switch part {
+	case ports.PartOfDayMorning:
+		return "上午"
+	case ports.PartOfDayAfternoon:
+		return "下午"
+	default:
+		return ""
+	}
 }
 
 // quoteSection renders the 報價重點 section.

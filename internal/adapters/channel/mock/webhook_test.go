@@ -353,3 +353,40 @@ func TestParseWebhookExplicitEmptyText(t *testing.T) {
 		}
 	}
 }
+
+// "explicit_feedback" marks text typed through the platform's feedback
+// affordance; it defaults to false and applies to text and voice only.
+func TestParseWebhookExplicitFeedback(t *testing.T) {
+	audio := base64.StdEncoding.EncodeToString([]byte("fake m4a bytes"))
+	a := newTestAdapter(t, Config{Transcriber: &fakeTranscriber{text: "改成週四"}})
+	cases := []struct {
+		name, body string
+		want       bool
+		text       string
+	}{
+		{"text", `{"user_id":"u","type":"text","text":"改成週四","explicit_feedback":true}`, true, "改成週四"},
+		{"empty explicit text", `{"user_id":"u","type":"text","explicit_feedback":true}`, true, ""},
+		{"untyped text", `{"user_id":"u","text":"改成週四","explicit_feedback":true}`, true, "改成週四"},
+		{"text without the field", `{"user_id":"u","text":"改成週四"}`, false, "改成週四"},
+		{"text with false", `{"user_id":"u","text":"改成週四","explicit_feedback":false}`, false, "改成週四"},
+		{"voice as text", `{"user_id":"u","type":"voice","text":"改成週四","explicit_feedback":true}`, true, "改成週四"},
+		{"voice with audio", `{"user_id":"u","type":"voice","audio_base64":"` + audio + `","explicit_feedback":true}`, true, "改成週四"},
+		{"voice without the field", `{"user_id":"u","type":"voice","audio_base64":"` + audio + `"}`, false, "改成週四"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := parseOne(t, a, tc.body)
+			if ev.Kind != domain.EventText || ev.Text != tc.text || ev.ExplicitFeedback != tc.want {
+				t.Fatalf("event = %+v, want text %q with ExplicitFeedback %v", ev, tc.text, tc.want)
+			}
+		})
+	}
+	for _, body := range []string{
+		`{"user_id":"u","type":"follow","explicit_feedback":true}`,
+		`{"user_id":"u","action_data":"v=1&a=approve&t=T1&r=1","explicit_feedback":true}`,
+	} {
+		if _, err := a.ParseWebhook(webhookRequest(body)); !errors.Is(err, ports.ErrBadWebhook) || !strings.Contains(err.Error(), "explicit_feedback") {
+			t.Fatalf("%s: err = %v, want a validation error about explicit_feedback", body, err)
+		}
+	}
+}

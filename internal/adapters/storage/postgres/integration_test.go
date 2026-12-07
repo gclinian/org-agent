@@ -378,8 +378,8 @@ func TestMigrateIsIdempotent(t *testing.T) {
 	pool := newSchemaPool(t)
 	ctx := context.Background()
 	n, err := migrateFS(ctx, pool, migrations.FS, quietLogger())
-	if err != nil || n != 3 {
-		t.Fatalf("first migrate applied %d, %v; want 3", n, err)
+	if err != nil || n != 4 {
+		t.Fatalf("first migrate applied %d, %v; want 4", n, err)
 	}
 	n, err = migrateFS(ctx, pool, migrations.FS, quietLogger())
 	if err != nil || n != 0 {
@@ -444,11 +444,11 @@ func TestMigrateConcurrently(t *testing.T) {
 		}
 		total += applied[i]
 	}
-	if total != 3 {
-		t.Fatalf("replicas applied %d migrations in total, want 3", total)
+	if total != 4 {
+		t.Fatalf("replicas applied %d migrations in total, want 4", total)
 	}
 	var n int
-	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM schema_migrations`).Scan(&n); err != nil || n != 3 {
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM schema_migrations`).Scan(&n); err != nil || n != 4 {
 		t.Fatalf("schema_migrations rows = %d, %v", n, err)
 	}
 }

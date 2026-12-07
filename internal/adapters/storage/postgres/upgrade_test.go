@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -15,12 +16,13 @@ import (
 	"github.com/gclinian/org-agent/internal/adapters/storage/demodata"
 	"github.com/gclinian/org-agent/internal/adapters/storage/storagetest"
 	"github.com/gclinian/org-agent/internal/domain"
+	"github.com/gclinian/org-agent/internal/ports"
 	"github.com/gclinian/org-agent/migrations"
 )
 
-// TestUpgradeFromVersion2 migrates a database that the previous release
+// TestUpgradeFromVersion2 migrates a database that the first release
 // (migrations 0001-0002) has been using: its tasks and inbound_events rows
-// must keep working under migration 0003.
+// must keep working under migration 0003 and every later one.
 func TestUpgradeFromVersion2(t *testing.T) {
 	t.Parallel()
 	pool := newSchemaPool(t)
@@ -49,8 +51,8 @@ func TestUpgradeFromVersion2(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if n, err := migrateFS(ctx, pool, migrations.FS, quietLogger()); err != nil || n != 1 {
-		t.Fatalf("upgrade applied %d, %v; want 1", n, err)
+	if n, err := migrateFS(ctx, pool, migrations.FS, quietLogger()); err != nil || n != 2 {
+		t.Fatalf("upgrade applied %d, %v; want 2", n, err)
 	}
 
 	// Tasks: the closing report of a notified task counts as delivered.
@@ -107,6 +109,121 @@ func TestUpgradeFromVersion2(t *testing.T) {
 		EmployeeID: demodata.EmpBoss, Role: domain.ChatRoleUser, Content: "升級後的第一句", At: now,
 	}); err != nil {
 		t.Fatalf("AppendTurns after upgrade: %v", err)
+	}
+}
+
+// TestUpgradeFromVersion3 migrates a database that the previous release
+// (migrations 0001-0003) has been using: its tasks, inbox and conversation
+// rows must keep working under migration 0004, and a replica still on that
+// release (during a rolling deploy) must keep working on the new schema.
+func TestUpgradeFromVersion3(t *testing.T) {
+	t.Parallel()
+	pool := newSchemaPool(t)
+	ctx := context.Background()
+	old := fstest.MapFS{}
+	for _, f := range []string{"0001_init.sql", "0002_seed_org.sql", "0003_durable_inbox_and_conversations.sql"} {
+		old[f] = &fstest.MapFile{Data: mustRead(t, migrations.FS, f)}
+	}
+	if n, err := migrateFS(ctx, pool, old, quietLogger()); err != nil || n != 3 {
+		t.Fatalf("migrate to version 3 = %d, %v", n, err)
+	}
+	if err := SeedDemoData(ctx, pool, storagetest.Today); err != nil {
+		t.Fatalf("SeedDemoData on version 3: %v", err)
+	}
+
+	// Rows exactly as the previous release wrote them.
+	now := storagetest.Today
+	failing := now.Add(-30 * time.Minute)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO tasks (id, title, assigner_id, assignee_id, status, revision, card_delivered_revision,
+			report_delivered_at, closure_notified_at, delivery_failed_since, created_at, updated_at, closed_at)
+		VALUES ('task-failing',  '送達失敗中', 'emp-boss', 'emp-xiaoming', 'WAITING_APPROVAL', 1, 0, NULL, NULL, $1, $2, $1, NULL),
+		       ('task-closing',  '待通知',     'emp-boss', 'emp-xiaoming', 'COMPLETED',        1, 1, $1, NULL, NULL, $2, $2, $2),
+		       ('task-notified', '已結案',     'emp-boss', 'emp-xiaoming', 'FAILED',           0, 0, $1, $1, NULL, $2, $2, $2)`,
+		failing, now.Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO inbound_events (channel_type, event_id, received_at, payload, handed_out_at, deliveries)
+		VALUES ('line', 'evt-pending', $1, '{"id":"evt-pending","channel":"line","kind":"text","text":"在途"}', $1, 2)`,
+		now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO conversation_turns (employee_id, role, content, created_at) VALUES ('emp-boss', 'user', '升級前', $1)`,
+		now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	if n, err := migrateFS(ctx, pool, migrations.FS, quietLogger()); err != nil || n != 1 {
+		t.Fatalf("upgrade applied %d, %v; want 1", n, err)
+	}
+
+	// Existing failure runs count one failure; nothing is claimed.
+	tasks := NewTaskRepository(pool)
+	for id, want := range map[string]int{"task-failing": 1, "task-closing": 0, "task-notified": 0} {
+		got, err := tasks.Get(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.DeliveryFailures != want || (got.DeliveryFailures == 0) != (got.DeliveryFailedSince == nil) || got.ClosureClaimedUntil != nil {
+			t.Errorf("%s after upgrade: %d failures since %v, claimed until %v; want %d failures",
+				id, got.DeliveryFailures, got.DeliveryFailedSince, got.ClosureClaimedUntil, want)
+		}
+	}
+	got, err := tasks.RecordDeliveryFailure(ctx, "task-failing", now)
+	if err != nil || got.DeliveryFailures != 2 || !got.DeliveryFailedSince.Equal(failing) {
+		t.Fatalf("RecordDeliveryFailure after upgrade = %+v, %v; want the run of %v at 2 failures", got, err, failing)
+	}
+	claimed, err := tasks.ClaimClosure(ctx, "task-closing", now, time.Minute)
+	if err != nil || claimed.ClosureClaimedUntil == nil || claimed.ReportDeliveredAt == nil {
+		t.Fatalf("ClaimClosure after upgrade = %+v, %v", claimed, err)
+	}
+	if _, err := tasks.ClaimClosure(ctx, "task-notified", now, time.Minute); !errors.Is(err, ports.ErrConflict) {
+		t.Fatalf("ClaimClosure(notified) after upgrade = %v, want ErrConflict", err)
+	}
+
+	// A replica of the previous release sets and clears the failure run
+	// alone; the new code repairs the count on the next failure.
+	if _, err := pool.Exec(ctx, `UPDATE tasks SET delivery_failed_since = NULL WHERE id = 'task-failing'`); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := tasks.RecordDeliveryFailure(ctx, "task-failing", now.Add(time.Minute)); err != nil || got.DeliveryFailures != 1 {
+		t.Fatalf("RecordDeliveryFailure after an old replica cleared the run = %+v, %v; want 1 failure", got, err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO tasks (id, title, assigner_id, assignee_id, status, revision, card_delivered_revision,
+			delivery_failed_since, created_at, updated_at)
+		VALUES ('task-old-replica', '舊版建立', 'emp-boss', 'emp-xiaoming', 'WAITING_APPROVAL', 1, 0, $1, $1, $1)`, now); err != nil {
+		t.Fatalf("insert of the previous release fails after the upgrade: %v", err)
+	}
+	if got, err := tasks.RecordDeliveryFailure(ctx, "task-old-replica", now.Add(time.Minute)); err != nil || got.DeliveryFailures != 1 {
+		t.Fatalf("RecordDeliveryFailure on a row of the previous release = %+v, %v; want 1 failure", got, err)
+	}
+
+	// The inbox and the conversation log keep their rows and gain the new
+	// operations.
+	inbox := NewEventInbox(pool)
+	if proceed, err := inbox.StartProcessing(ctx, domain.ChannelLINE, "evt-pending", now); err != nil || !proceed {
+		t.Fatalf("StartProcessing after upgrade = %v, %v", proceed, err)
+	}
+	entries, err := inbox.ClaimStale(ctx, now.Add(time.Hour), time.Minute, 0)
+	if err != nil || len(entries) != 1 || entries[0].Deliveries != 3 || entries[0].Event.Text != "在途" {
+		t.Fatalf("ClaimStale after upgrade = %+v, %v", entries, err)
+	}
+	if err := inbox.Release(ctx, domain.ChannelLINE, "evt-pending"); err != nil {
+		t.Fatalf("Release after upgrade: %v", err)
+	}
+	conversations := NewConversationRepository(pool)
+	if n, err := conversations.Purge(ctx, now); err != nil || n != 1 {
+		t.Fatalf("Purge of conversation turns after upgrade = %d, %v; want 1", n, err)
+	}
+
+	// The demo reseed leaves tasks alone and still works on the new schema.
+	if err := SeedDemoData(ctx, pool, storagetest.Today.AddDate(0, 0, 1)); err != nil {
+		t.Fatalf("SeedDemoData after upgrade: %v", err)
+	}
+	if got, err := tasks.Get(ctx, "task-closing"); err != nil || got.ClosureClaimedUntil == nil {
+		t.Fatalf("reseeding touched the tasks: %+v, %v", got, err)
 	}
 }
 

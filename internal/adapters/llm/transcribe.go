@@ -16,6 +16,7 @@ import (
 	"path"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gclinian/org-agent/internal/ports"
 )
@@ -31,18 +32,21 @@ var ErrAudioTooLarge = fmt.Errorf("llm: audio exceeds the %d MB upload limit", M
 var errEmptyAudio = errors.New("llm: transcribe: audio is empty")
 
 // Transcribe implements ports.Transcriber. Depending on the resolved
-// STTMode it posts the audio to {STTBaseURL}/audio/transcriptions or sends
-// it to {STTBaseURL}/chat/completions as an input_audio part, and returns
-// the trimmed text.
+// STTMode it posts the audio to {STTBaseURL}/audio/transcriptions, to
+// Gemini's native generateContent, or to {STTBaseURL}/chat/completions as
+// an input_audio part, and returns the trimmed text.
 //
 // The request body is built while the audio is read, so the clip is held in
-// memory once (base64 in chat mode) and can still be re-sent on a retry.
+// memory once (base64 in the JSON modes) and can still be re-sent on a
+// retry.
 //
-// When no STT model is configured, or the provider answers 404/405 (the
-// route or model does not exist there), the error wraps
-// ports.ErrTranscriptionUnavailable and the request is not retried.
+// When speech-to-text is off or has no model, the error is
+// ErrSTTNotConfigured. When the provider rejects the request with a client
+// error that sending it again cannot fix (see rejectedSTTStatus), the error
+// wraps ports.ErrTranscriptionUnavailable as well as the *APIError, and the
+// request is not retried.
 func (c *Client) Transcribe(ctx context.Context, req ports.TranscribeRequest) (string, error) {
-	if c.sttModel == "" {
+	if !c.sttEnabled() {
 		return "", ErrSTTNotConfigured
 	}
 	if req.Audio == nil {
@@ -51,14 +55,18 @@ func (c *Client) Transcribe(ctx context.Context, req ports.TranscribeRequest) (s
 
 	var (
 		body        []byte
-		contentType string
+		contentType = "application/json"
+		keyHeader   string
 		audioBytes  int64
 		err         error
 	)
-	if c.sttMode == STTModeChat {
+	switch c.sttMode {
+	case STTModeChat:
 		body, audioBytes, err = c.buildChatTranscribeBody(req)
-		contentType = "application/json"
-	} else {
+	case STTModeGemini:
+		body, audioBytes, err = c.buildGeminiTranscribeBody(req)
+		keyHeader = geminiKeyHeader
+	default:
 		body, contentType, audioBytes, err = c.buildTranscribeBody(req)
 	}
 	if err != nil {
@@ -70,16 +78,20 @@ func (c *Client) Transcribe(ctx context.Context, req ports.TranscribeRequest) (s
 		op:          "transcribe",
 		url:         c.sttURL,
 		apiKey:      c.sttAPIKey,
+		keyHeader:   keyHeader,
 		contentType: contentType,
 		body:        body,
 	})
 	if err != nil {
-		return "", unavailableIfMissing(err, c.sttMode, c.sttModel)
+		return "", c.unavailableIfRejected(ctx, err)
 	}
 	var text string
-	if c.sttMode == STTModeChat {
+	switch c.sttMode {
+	case STTModeChat:
 		text, err = parseChatTranscription(resp, c.sttModel)
-	} else {
+	case STTModeGemini:
+		text, err = parseGeminiTranscription(resp)
+	default:
 		text, err = parseTranscription(resp)
 	}
 	if err != nil {
@@ -94,20 +106,59 @@ func (c *Client) Transcribe(ctx context.Context, req ports.TranscribeRequest) (s
 	return text, nil
 }
 
-// unavailableIfMissing marks a 404 or 405 from the speech-to-text route as
-// ports.ErrTranscriptionUnavailable: the provider has no such endpoint (or
-// no such model), which retrying or asking the user to try again cannot fix.
-// The provider's error stays in the chain for logs and errors.As.
-func unavailableIfMissing(err error, mode, model string) error {
+// rejectedSTTStatus reports whether a speech-to-text answer with this HTTP
+// status means the setup or the request is wrong in a way that retrying,
+// or asking the user to try again later, cannot fix: a bad request or
+// unsupported audio (400, 413, 415, 422), a bad or unauthorised key (401,
+// 403), or no such route or model (404, 405). 408, 425, 429 and 5xx stay
+// temporary.
+func rejectedSTTStatus(code int) bool {
+	switch code {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound,
+		http.StatusMethodNotAllowed, http.StatusRequestEntityTooLarge, http.StatusUnsupportedMediaType,
+		http.StatusUnprocessableEntity:
+		return true
+	}
+	return false
+}
+
+// maxLoggedProviderMessage caps the provider's error message in the log.
+const maxLoggedProviderMessage = 300
+
+// unavailableIfRejected marks a non-retryable client error of the
+// speech-to-text provider (see rejectedSTTStatus) as
+// ports.ErrTranscriptionUnavailable, so the user is told that voice does not
+// work rather than to try again, and logs it once at error level for the
+// operator. The provider's error stays in the chain for errors.As.
+func (c *Client) unavailableIfRejected(ctx context.Context, err error) error {
 	var apiErr *APIError
-	if !errors.As(err, &apiErr) {
+	if !errors.As(err, &apiErr) || !rejectedSTTStatus(apiErr.StatusCode) {
 		return err
 	}
-	if apiErr.StatusCode != http.StatusNotFound && apiErr.StatusCode != http.StatusMethodNotAllowed {
-		return err
+	msg := apiErr.Message
+	if msg == "" {
+		msg = apiErr.Body
 	}
-	return fmt.Errorf("llm: transcribe: the provider has no %s speech-to-text for model %q (HTTP %d): %w: %w",
-		mode, model, apiErr.StatusCode, ports.ErrTranscriptionUnavailable, err)
+	c.log.ErrorContext(ctx, "speech-to-text request rejected by the provider; voice messages cannot be transcribed until the setup is fixed",
+		slog.String("mode", c.sttMode),
+		slog.String("model", c.sttModel),
+		slog.Int("status", apiErr.StatusCode),
+		slog.String("provider_status", apiErr.Type),
+		slog.String("provider_message", truncateText(collapseWhitespace(msg), maxLoggedProviderMessage)))
+	return fmt.Errorf("llm: transcribe: the provider rejected %s speech-to-text with model %q (HTTP %d): %w: %w",
+		c.sttMode, c.sttModel, apiErr.StatusCode, ports.ErrTranscriptionUnavailable, err)
+}
+
+// collapseWhitespace joins whitespace runs into single spaces, keeping a
+// provider message on one log line.
+func collapseWhitespace(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// truncateText shortens s to at most n runes, marking the cut.
+func truncateText(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	return string([]rune(s)[:n]) + "…"
 }
 
 // countingReader counts the bytes read through it.
@@ -181,7 +232,7 @@ func (c *Client) buildTranscribeBody(req ports.TranscribeRequest) ([]byte, strin
 
 	fields := [][2]string{
 		{"model", c.sttModel},
-		{"language", strings.TrimSpace(req.Language)},
+		{languageField(c.sttModel), strings.TrimSpace(req.Language)},
 		{"prompt", req.Prompt},
 		{"response_format", "json"},
 	}
@@ -197,6 +248,16 @@ func (c *Client) buildTranscribeBody(req ports.TranscribeRequest) ([]byte, strin
 		return nil, "", n, fmt.Errorf("llm: transcribe: build form: %w", err)
 	}
 	return buf.Bytes(), mw.FormDataContentType(), n, nil
+}
+
+// languageField is the multipart field of the language hint: gpt-transcribe
+// replaces the singular "language" with the list "languages[]" and rejects
+// a request that sends both; every other model takes "language".
+func languageField(model string) string {
+	if strings.HasPrefix(strings.ToLower(model), "gpt-transcribe") {
+		return "languages[]"
+	}
+	return "language"
 }
 
 func audioFilename(req ports.TranscribeRequest) string {
@@ -247,10 +308,21 @@ func (c *Client) buildChatTranscribeBody(req ports.TranscribeRequest) ([]byte, i
 			Role: "user",
 			Content: []audioPartWire{
 				{Type: "text", Text: transcriptionInstruction(req)},
-				{Type: "input_audio", InputAudio: &inputAudioArg{Data: "\x00org-agent-audio\x00", Format: audioFormat(req)}},
+				{Type: "input_audio", InputAudio: &inputAudioArg{Data: audioDataMarker, Format: audioFormat(req)}},
 			},
 		}},
 	}
+	return encodeWithAudio(envelope, req.Audio)
+}
+
+// audioDataMarker is the Go value whose JSON encoding is
+// audioDataPlaceholder.
+const audioDataMarker = "\x00org-agent-audio\x00"
+
+// encodeWithAudio JSON-encodes envelope, which holds audioDataMarker where
+// the audio goes, and replaces the marker with the base64 of audio while
+// reading it, so the clip is buffered once.
+func encodeWithAudio(envelope any, audio io.Reader) ([]byte, int64, error) {
 	raw, err := json.Marshal(envelope)
 	if err != nil {
 		return nil, 0, fmt.Errorf("llm: transcribe: encode request: %w", err)
@@ -261,11 +333,11 @@ func (c *Client) buildChatTranscribeBody(req ports.TranscribeRequest) ([]byte, i
 	}
 
 	var buf bytes.Buffer
-	buf.Grow(base64.StdEncoding.EncodedLen(audioSizeHint(req.Audio)) + len(raw))
+	buf.Grow(base64.StdEncoding.EncodedLen(audioSizeHint(audio)) + len(raw))
 	buf.Write(raw[:at])
 	buf.WriteByte('"')
 	enc := base64.NewEncoder(base64.StdEncoding, &buf)
-	n, err := copyAudio(enc, req.Audio)
+	n, err := copyAudio(enc, audio)
 	if err != nil {
 		return nil, n, err
 	}

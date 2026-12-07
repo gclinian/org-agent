@@ -30,7 +30,7 @@ func TestEmbeddedFiles(t *testing.T) {
 			t.Errorf("%s is empty or unreadable: %v", f, err)
 		}
 	}
-	if want := []string{"0001", "0002", "0003"}; strings.Join(versions, ",") != strings.Join(want, ",") {
+	if want := []string{"0001", "0002", "0003", "0004"}; strings.Join(versions, ",") != strings.Join(want, ",") {
 		t.Errorf("versions = %v, want %v", versions, want)
 	}
 	if _, err := fs.Stat(FS, DemoSeedFile); err != nil {
@@ -57,8 +57,9 @@ func TestInitDeclaresEveryTaskStatus(t *testing.T) {
 // instead of editing one of these.
 func TestReleasedMigrationsAreFrozen(t *testing.T) {
 	for file, want := range map[string]string{
-		"0001_init.sql":     "897e9ab3d6f88df2de64e71df7d933ea242bc87844f8bb1bc316007c000d70fd",
-		"0002_seed_org.sql": "c8604bacdfd53d573a1fe4368576bf9cedab9fd95dbc5d6bdf17f6aec629d2ab",
+		"0001_init.sql":                            "897e9ab3d6f88df2de64e71df7d933ea242bc87844f8bb1bc316007c000d70fd",
+		"0002_seed_org.sql":                        "c8604bacdfd53d573a1fe4368576bf9cedab9fd95dbc5d6bdf17f6aec629d2ab",
+		"0003_durable_inbox_and_conversations.sql": "ca5c0d1990eafd3b9c8aa0aea6c1a0396e7f57e3aef463d25ef03da277523485",
 	} {
 		data, err := fs.ReadFile(FS, file)
 		if err != nil {

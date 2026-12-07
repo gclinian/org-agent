@@ -56,7 +56,12 @@ services:
     read_only: true
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
-    stop_grace_period: 35s
+    # docker stop sends SIGTERM, waits this long, then SIGKILLs. The app
+    # finishes its graceful shutdown within SHUTDOWN_TIMEOUT (default 25s:
+    # HTTP drain, bus drain, lease clean-up; see planShutdown in
+    # internal/app). There is no preStop here, so 40s leaves 15s of slack.
+    # Raise it together with SHUTDOWN_TIMEOUT.
+    stop_grace_period: 40s
     restart: unless-stopped
 
 volumes:

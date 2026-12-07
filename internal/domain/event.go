@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -35,7 +36,14 @@ type IncomingEvent struct {
 	Kind           EventKind   `json:"kind"`
 	Text           string      `json:"text,omitempty"`
 	Transcribed    bool        `json:"transcribed,omitempty"`
-	Action         *CardAction `json:"action,omitempty"`
+	// ExplicitFeedback is set by a channel adapter when the user entered
+	// Text through the platform's "give revision feedback" affordance (on
+	// LINE: the keyboard the reject button opens, pre-filled with a prompt
+	// the adapter strips again). Such text is revision feedback even when the
+	// sender could also dispatch work. Adapters without such an affordance
+	// leave it false, and the core decides from context.
+	ExplicitFeedback bool        `json:"explicit_feedback,omitempty"`
+	Action           *CardAction `json:"action,omitempty"`
 	// Notice is a user-facing explanation for EventUnsupported events.
 	Notice string `json:"notice,omitempty"`
 	// ReplyToken is an opaque, short-lived token some platforms hand out for
@@ -48,6 +56,30 @@ type IncomingEvent struct {
 // UnifiedEvent is the name the architecture documents use for the unified
 // inbound event model; it is the same type as IncomingEvent.
 type UnifiedEvent = IncomingEvent
+
+// CleanText removes from user-supplied text what stores and chat platforms
+// refuse: NUL characters (PostgreSQL rejects them in text and jsonb) and
+// invalid UTF-8 sequences. Everything else, including line breaks, is kept.
+func CleanText(s string) string {
+	if strings.IndexByte(s, 0) >= 0 {
+		s = strings.ReplaceAll(s, "\x00", "")
+	}
+	return strings.ToValidUTF8(s, "")
+}
+
+// Sanitized returns the event with CleanText applied to everything a user
+// typed or an adapter wrote for a user: Text, Notice and Action.Comment.
+// The receiver is not modified.
+func (e IncomingEvent) Sanitized() IncomingEvent {
+	e.Text = CleanText(e.Text)
+	e.Notice = CleanText(e.Notice)
+	if e.Action != nil {
+		a := *e.Action
+		a.Comment = CleanText(a.Comment)
+		e.Action = &a
+	}
+	return e
+}
 
 // ActionType is what a card button does.
 type ActionType string

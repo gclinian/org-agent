@@ -63,6 +63,10 @@ type Adapter struct {
 	failLeft int
 	failErr  error
 
+	// stopping is closed by Shutdown; outbox long-polls stop waiting once it is.
+	stopping     chan struct{}
+	shutdownOnce sync.Once
+
 	// waitHook, when non-nil, is called by WaitFor each time it is about to
 	// block. Tests set it before any concurrent use to synchronise with a
 	// waiter without sleeping.
@@ -79,6 +83,7 @@ func New(cfg Config) *Adapter {
 		log:         cfg.Logger,
 		capacity:    cfg.Capacity,
 		changed:     make(chan struct{}),
+		stopping:    make(chan struct{}),
 	}
 	if cfg.Token != "" {
 		a.token = []byte(cfg.Token)
@@ -106,4 +111,14 @@ func (a *Adapter) authorized(r *http.Request) bool {
 		return true
 	}
 	return subtle.ConstantTimeCompare([]byte(r.Header.Get(TokenHeader)), a.token) == 1
+}
+
+// Shutdown ends outbox long-polls so that a graceful HTTP server shutdown is
+// not held open by an idle GET /mock/outbox?wait=N: every pending long-poll
+// answers at once with what it has, and later ones answer without waiting.
+// The adapter keeps working otherwise (webhooks are parsed and messages are
+// recorded). It is idempotent and safe for concurrent use; call it right
+// before (or together with) http.Server.Shutdown.
+func (a *Adapter) Shutdown() {
+	a.shutdownOnce.Do(func() { close(a.stopping) })
 }

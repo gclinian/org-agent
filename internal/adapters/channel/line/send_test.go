@@ -141,14 +141,14 @@ func TestSendMessageAPIError(t *testing.T) {
 	if err == nil {
 		t.Fatal("SendMessage succeeded, want error")
 	}
-	// A 5xx reply may still have been delivered, so it is not followed by a
-	// push: the caller gets the reply error and decides whether to retry.
+	// The reply was answered with an error, so it was not delivered and a
+	// push was tried; that push failed too and its error is returned.
 	var apiErr *APIError
-	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusInternalServerError || apiErr.Op != "reply" {
-		t.Fatalf("err = %v (%#v), want reply APIError with HTTP 500", err, apiErr)
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusInternalServerError || apiErr.Op != "push" {
+		t.Fatalf("err = %v (%#v), want push APIError with HTTP 500", err, apiErr)
 	}
-	if reqs := rec.Requests(); len(reqs) != 1 || reqs[0].Path != replyPath {
-		t.Fatalf("requests = %+v, want the reply only", reqs)
+	if reqs := rec.Requests(); len(reqs) != 2 || reqs[0].Path != replyPath || reqs[1].Path != pushPath {
+		t.Fatalf("requests = %+v, want the reply then a push", reqs)
 	}
 	err = a.SendMessage(context.Background(), testUserID, domain.TextMessage("hi"))
 	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusInternalServerError || apiErr.Op != "push" {
@@ -156,6 +156,50 @@ func TestSendMessageAPIError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "500") {
 		t.Fatalf("error text lacks status: %v", err)
+	}
+}
+
+// LINE does not send the messages of a reply it answers with an error
+// status, so every 4xx or 5xx reply falls back to a push.
+func TestSendMessageReplyErrorStatusFallsBackToPush(t *testing.T) {
+	for _, status := range []int{
+		http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden,
+		http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusServiceUnavailable,
+	} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			a, rec := newAPIServer(t, func(path string) (int, string) {
+				if path == replyPath {
+					return status, `{"message":"refused"}`
+				}
+				return http.StatusOK, `{"sentMessages":[{"id":"1","quoteToken":"q"}]}`
+			})
+			if err := a.SendMessage(context.Background(), testUserID, domain.TextMessage("收到").WithReplyToken("tok")); err != nil {
+				t.Fatalf("SendMessage: %v", err)
+			}
+			reqs := rec.Requests()
+			if len(reqs) != 2 || reqs[0].Path != replyPath {
+				t.Fatalf("requests = %+v, want the reply then a push", reqs)
+			}
+			assertPush(t, reqs[1], "收到")
+		})
+	}
+}
+
+// A reply LINE accepted with 200 but whose body the SDK could not decode
+// was delivered; it must not be followed by a push.
+func TestSendMessageReplyUndecodableSuccessDoesNotPush(t *testing.T) {
+	a, rec := newAPIServer(t, func(path string) (int, string) {
+		if path == replyPath {
+			return http.StatusOK, `not json`
+		}
+		return http.StatusOK, `{"sentMessages":[]}`
+	})
+	err := a.SendMessage(context.Background(), testUserID, domain.TextMessage("收到").WithReplyToken("tok"))
+	if err == nil {
+		t.Fatal("SendMessage succeeded, want the decode error")
+	}
+	if reqs := rec.Requests(); len(reqs) != 1 || reqs[0].Path != replyPath {
+		t.Fatalf("requests = %+v, want the reply only", reqs)
 	}
 }
 

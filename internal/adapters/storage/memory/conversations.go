@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gclinian/org-agent/internal/adapters/storage/sanitize"
 	"github.com/gclinian/org-agent/internal/domain"
 	"github.com/gclinian/org-agent/internal/ports"
 )
@@ -36,7 +37,9 @@ func NewConversationRepository(employees *EmployeeRepository, clock ports.Clock)
 }
 
 // AppendTurns implements ports.ConversationRepository. Only user and
-// assistant turns are accepted. Either every turn is stored or none.
+// assistant turns are accepted. Content is stored cleaned by
+// domain.CleanText, as PostgreSQL would have to. Either every turn is
+// stored or none.
 func (r *ConversationRepository) AppendTurns(ctx context.Context, turns ...domain.ConversationTurn) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -53,6 +56,7 @@ func (r *ConversationRepository) AppendTurns(ctx context.Context, turns ...domai
 		if t.At.IsZero() {
 			t.At = now
 		}
+		t.Content = sanitize.Text(t.Content)
 		r.nextID++
 		t.ID = r.nextID
 		r.turns[t.EmployeeID] = append(r.turns[t.EmployeeID], t)
@@ -97,4 +101,25 @@ func (r *ConversationRepository) RecentTurns(ctx context.Context, employeeID str
 		out = out[len(out)-limit:]
 	}
 	return out, nil
+}
+
+// Purge implements ports.ConversationRepository: turns whose At is before
+// cutoff are removed.
+func (r *ConversationRepository) Purge(ctx context.Context, cutoff time.Time) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var n int64
+	for id, turns := range r.turns {
+		kept := slices.DeleteFunc(turns, func(t domain.ConversationTurn) bool { return t.At.Before(cutoff) })
+		n += int64(len(turns) - len(kept))
+		if len(kept) == 0 {
+			delete(r.turns, id)
+		} else {
+			r.turns[id] = kept
+		}
+	}
+	return n, nil
 }

@@ -103,10 +103,29 @@ type ApprovalCard struct {
 	AlternativeSlots []TimeSlot `json:"alternative_slots,omitempty"`
 	// Notes are the agent's caveats for the reviewer.
 	Notes string `json:"notes,omitempty"`
-	// RevisionNote quotes the feedback this revision responds to (revision > 1).
-	RevisionNote string       `json:"revision_note,omitempty"`
-	Actions      []CardAction `json:"actions"`
-	CreatedAt    time.Time    `json:"created_at"`
+	// RevisionNote quotes what this revision responds to (revision > 1): the
+	// assignee's feedback, or a notice the system wrote itself.
+	RevisionNote string `json:"revision_note,omitempty"`
+	// RevisionNoteFromSystem reports that RevisionNote is a system notice (the
+	// approved plan could not be carried out), not something the assignee
+	// asked for. Renderers title the note accordingly.
+	RevisionNoteFromSystem bool         `json:"revision_note_from_system,omitempty"`
+	Actions                []CardAction `json:"actions"`
+	CreatedAt              time.Time    `json:"created_at"`
+}
+
+// Headings of the revision note on an approval card.
+const (
+	RevisionNoteHeadingFeedback = "依回饋修改"
+	RevisionNoteHeadingSystem   = "系統通知"
+)
+
+// RevisionNoteHeading is the heading that fits the card's revision note.
+func (c ApprovalCard) RevisionNoteHeading() string {
+	if c.RevisionNoteFromSystem {
+		return RevisionNoteHeadingSystem
+	}
+	return RevisionNoteHeadingFeedback
 }
 
 // Action returns the card's action of the given type.
@@ -128,7 +147,7 @@ func (c ApprovalCard) PlainText() string {
 		fmt.Fprintf(&b, "交辦內容：%s\n", c.Request)
 	}
 	if c.RevisionNote != "" {
-		fmt.Fprintf(&b, "依回饋修改：%s\n", c.RevisionNote)
+		fmt.Fprintf(&b, "%s：%s\n", c.RevisionNoteHeading(), c.RevisionNote)
 	}
 	fmt.Fprintf(&b, "任務摘要：%s\n", c.Summary)
 	writeSections(&b, c.Sections)

@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/gclinian/org-agent/internal/adapters/storage/sanitize"
 	"github.com/gclinian/org-agent/internal/domain"
 	"github.com/gclinian/org-agent/internal/ports"
 )
@@ -30,7 +31,9 @@ func NewConversationRepository(pool *pgxpool.Pool, opts ...Option) *Conversation
 }
 
 // AppendTurns implements ports.ConversationRepository. The turns are stored
-// in one transaction, in order, so their IDs follow the given order. Only
+// in one transaction, in order, so their IDs follow the given order.
+// Content is stored cleaned by domain.CleanText, since PostgreSQL rejects
+// NUL and invalid UTF-8. Only
 // user and assistant turns are accepted; a turn of an unknown employee is
 // ErrNotFound. Either every turn is stored or none.
 func (r *ConversationRepository) AppendTurns(ctx context.Context, turns ...domain.ConversationTurn) error {
@@ -51,7 +54,7 @@ func (r *ConversationRepository) AppendTurns(ctx context.Context, turns ...domai
 				at = now
 			}
 			batch.Queue(`INSERT INTO conversation_turns (employee_id, role, content, created_at) VALUES ($1, $2, $3, $4)`,
-				t.EmployeeID, string(t.Role), t.Content, at)
+				t.EmployeeID, string(t.Role), sanitize.Text(t.Content), at)
 		}
 		return tx.SendBatch(ctx, batch).Close()
 	})
@@ -112,4 +115,14 @@ func (r *ConversationRepository) RecentTurns(ctx context.Context, employeeID str
 		return nil, fmt.Errorf("postgres: recent conversation turns of %s: %w", employeeID, err)
 	}
 	return turns, nil
+}
+
+// Purge implements ports.ConversationRepository: turns created before
+// cutoff are deleted.
+func (r *ConversationRepository) Purge(ctx context.Context, cutoff time.Time) (int64, error) {
+	tag, err := r.pool.Exec(ctx, `DELETE FROM conversation_turns WHERE created_at < $1`, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("postgres: purge conversation turns: %w", err)
+	}
+	return tag.RowsAffected(), nil
 }

@@ -11,11 +11,16 @@ data:
   STORAGE_DRIVER: postgres
   LLM_PROVIDER: openai
   LLM_BASE_URL: https://api.openai.com/v1
-  LLM_MODEL: gpt-4o-mini
-  STT_MODEL: whisper-1
+  # 模型名稱沒有內建預設值；以下取自 2026-12 的官方文件（其他供應商的組合見 .env.example）
+  LLM_MODEL: gpt-6-luna
+  # GPT-6 系列在 Chat Completions 上要設為 none 才能呼叫工具；其他模型請依文件調整或移除
+  LLM_REASONING_EFFORT: none
+  STT_MODEL: gpt-transcribe
   STT_LANGUAGE: zh
   MOCK_CHANNEL_ENABLED: "false"
   # 正式環境接上真實 CRM / 行事曆後請改為 "false"
   SEED_DEMO_DATA: "true"
-  # 必須小於 Deployment 的 terminationGracePeriodSeconds
+  # 收到 SIGTERM 後優雅關機的總時限（HTTP 排空 → 任務排空 → 釋放租約）。
+  # Deployment 的 terminationGracePeriodSeconds（45）必須 ≥ preStop 5s + 這個值 + 餘裕，
+  # 修改時請一併調整。
   SHUTDOWN_TIMEOUT: 25s

@@ -53,7 +53,8 @@ type OutboxAction struct {
 // CLI in another process can read what the bot "sent". It accepts GET only,
 // with optional query parameters user_id (recipient filter), after (only
 // records with a larger sequence number; default 0) and wait (0..30 seconds:
-// long-poll until a matching record exists or the time is up). When a token
+// long-poll until a matching record exists or the time is up; after
+// Shutdown it no longer waits). When a token
 // is configured the request must carry it in X-Mock-Token.
 func (a *Adapter) OutboxHandler() http.Handler {
 	return http.HandlerFunc(a.serveOutbox)
@@ -93,13 +94,15 @@ func (a *Adapter) serveOutbox(w http.ResponseWriter, r *http.Request) {
 
 	if wait > 0 {
 		ctx, cancel := context.WithTimeout(r.Context(), wait)
-		_, err := a.WaitFor(ctx, recipient, after, nil)
+		_, err := a.waitFor(ctx, recipient, after, nil, a.stopping)
 		cancel()
 		if err != nil && r.Context().Err() != nil {
 			// The client went away; nobody is left to answer.
 			return
 		}
-		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		// Running out of time and a server shutdown (see Shutdown) both
+		// end the wait with whatever has arrived so far.
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, errStopped) {
 			a.log.Error("mock outbox wait failed", slog.Any("error", err))
 			a.writeError(w, http.StatusInternalServerError, "讀取訊息失敗")
 			return

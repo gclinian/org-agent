@@ -25,6 +25,11 @@ const (
 	MaxMeetingMinutes = 480
 	// SlotAlignment is the granularity of candidate start times.
 	SlotAlignment = 30 * time.Minute
+	// MinSlotLeadTime is how far after now an offered slot must start. A
+	// slot starting now, or a few minutes from now, is refused by the draft
+	// validator or has passed by the time the assignee approves the card,
+	// so it is never offered.
+	MinSlotLeadTime = 15 * time.Minute
 )
 
 // MaxMeetingDuration is the longest meeting calendar_create_meeting accepts.
@@ -61,7 +66,7 @@ func windowsFor(partOfDay string) []workWindow {
 // spans the lunch break; candidate starts are aligned to 30 minutes from the
 // window start; a candidate [start, start+duration) qualifies when it lies
 // entirely inside one window, overlaps no busy interval (intervals are
-// half-open, so back-to-back meetings are fine) and starts at or after
+// half-open, so back-to-back meetings are fine) and starts strictly after
 // notBefore (ignored when zero). Slots are chronological, carry loc, and at
 // most MaxFreeSlots are returned. An unknown partOfDay or a non-positive
 // duration yields no slots. The result is never nil. loc nil means UTC.
@@ -90,7 +95,7 @@ func FindFreeSlots(busy []domain.TimeSlot, from, to time.Time, partOfDay string,
 			wStart := time.Date(y, m, d, 0, 0, 0, 0, loc).Add(w.start)
 			wEnd := time.Date(y, m, d, 0, 0, 0, 0, loc).Add(w.end)
 			for start := wStart; !start.Add(duration).After(wEnd); start = start.Add(SlotAlignment) {
-				if !notBefore.IsZero() && start.Before(notBefore) {
+				if !notBefore.IsZero() && !start.After(notBefore) {
 					continue
 				}
 				cand := domain.TimeSlot{Start: start, End: start.Add(duration)}
@@ -121,7 +126,7 @@ func overlapsAny(s domain.TimeSlot, busy []domain.TimeSlot) bool {
 const freeSlotsArgHint = `正確範例：{"date_from":"2026-12-16","date_to":"2026-12-18","part_of_day":"afternoon","duration_minutes":60}。`
 
 const freeSlotsDescription = `查詢「目前承辦人本人」行事曆在指定日期範圍內的空檔，用於安排或建議會議時間；只能讀取，不會建立會議。` +
-	`只會回傳週一至週五、上班時段內的時段：上午 09:00–12:00、下午 13:00–18:00（不跨午休），開始時間以 30 分鐘為單位，且不早於現在時間，最多 24 筆。` +
+	`只會回傳週一至週五、上班時段內的時段：上午 09:00–12:00、下午 13:00–18:00（不跨午休），開始時間以 30 分鐘為單位，且至少在現在時間 15 分鐘之後，最多 24 筆。` +
 	`date_from 為必填的起始日期（YYYY-MM-DD）；date_to 為結束日期（含當日，預設等於 date_from，範圍最多 31 天）；` +
 	`part_of_day 為 morning（上午）、afternoon（下午）或 any（全天，預設）；duration_minutes 為會議長度（分鐘，15–480，預設 60）。` +
 	`回傳的 busy 是範圍內既有的會議，free_slots 是可用時段，時間皆含公司時區的 UTC 偏移。`
@@ -158,8 +163,9 @@ type calendarFindFreeSlots struct {
 
 // NewCalendarFindFreeSlots returns the calendar_find_free_slots tool. It
 // always searches the acting employee's own calendar, interprets dates in loc
-// (UTC when nil) and never offers slots before clock.Now(). cal and clock
-// must not be nil.
+// (UTC when nil) and only offers slots that start more than MinSlotLeadTime
+// after clock.Now(), so every offered slot is still bookable when a human
+// approves it. cal and clock must not be nil.
 func NewCalendarFindFreeSlots(cal ports.CalendarGateway, clock ports.Clock, loc *time.Location) ports.Tool {
 	requireNonNil(ports.ToolCalendarFindFreeSlots, "CalendarGateway", cal == nil)
 	requireNonNil(ports.ToolCalendarFindFreeSlots, "Clock", clock == nil)
@@ -206,7 +212,7 @@ func (t *calendarFindFreeSlots) Execute(ctx context.Context, in ports.ToolInput)
 		busyOut = append(busyOut, ports.BusySlot{Title: m.Title, Slot: slot})
 	}
 
-	free := FindFreeSlots(busy, from, to, part, time.Duration(minutes)*time.Minute, t.clock.Now(), t.loc)
+	free := FindFreeSlots(busy, from, to, part, time.Duration(minutes)*time.Minute, t.clock.Now().Add(MinSlotLeadTime), t.loc)
 
 	owner := in.Actor.Name
 	if owner == "" {

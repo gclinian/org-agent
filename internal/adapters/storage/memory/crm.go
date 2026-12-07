@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/gclinian/org-agent/internal/adapters/storage/sanitize"
 	"github.com/gclinian/org-agent/internal/domain"
 	"github.com/gclinian/org-agent/internal/ports"
 )
@@ -47,14 +48,15 @@ func (c *CRM) AddQuotes(quotes ...domain.Quote) {
 	}
 }
 
-// SearchQuotes implements ports.CRMGateway. An empty Customer matches every
-// quotation; a Limit of zero or less means no limit. Ties on QuoteDate are
+// SearchQuotes implements ports.CRMGateway. The customer filter is cleaned
+// by domain.CleanText first, like the PostgreSQL CRM's; an empty Customer
+// matches every quotation; a Limit of zero or less means no limit. Ties on QuoteDate are
 // broken by ascending ID.
 func (c *CRM) SearchQuotes(ctx context.Context, q domain.QuoteQuery) ([]domain.Quote, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	needle := strings.ToLower(q.Customer)
+	needle := strings.ToLower(sanitize.Text(q.Customer))
 
 	c.mu.RLock()
 	out := make([]domain.Quote, 0)

@@ -125,6 +125,14 @@ func TestPlainTextRenderings(t *testing.T) {
 			t.Errorf("card text misses %q:\n%s", want, text)
 		}
 	}
+	if !strings.Contains(text, "依回饋修改：改成下週四早上") {
+		t.Errorf("card text does not present the note as feedback:\n%s", text)
+	}
+	notice := card
+	notice.RevisionNote, notice.RevisionNoteFromSystem = "原時段已被占用", true
+	if got := notice.PlainText(); !strings.Contains(got, "系統通知：原時段已被占用") || strings.Contains(got, "依回饋修改") {
+		t.Errorf("card text presents a system notice as feedback:\n%s", got)
+	}
 	if msg.ReplyToken != "tok" || msg.Kind != MessageApprovalCard {
 		t.Errorf("unexpected message: %+v", msg)
 	}
@@ -198,5 +206,46 @@ func TestCardAndReportShowNotesAndAlternatives(t *testing.T) {
 	msg := CardMessage(card).WithIdempotencyKey("task:card:r1")
 	if msg.IdempotencyKey != "task:card:r1" || msg.Card == nil {
 		t.Errorf("WithIdempotencyKey: %+v", msg)
+	}
+}
+
+func TestCleanText(t *testing.T) {
+	cases := map[string]string{
+		"":                "",
+		"改成下週四早上":         "改成下週四早上",
+		"請小明\x00準備報價":     "請小明準備報價",
+		"第一行\n第二行\t結尾":    "第一行\n第二行\t結尾",
+		"bad\xff\xfeutf8": "badutf8",
+		"\x00\x00":        "",
+		"emoji 👍 stays":   "emoji 👍 stays",
+	}
+	for in, want := range cases {
+		if got := CleanText(in); got != want {
+			t.Errorf("CleanText(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestIncomingEventSanitized(t *testing.T) {
+	action := &CardAction{Type: ActionReject, TaskID: "t1", Revision: 1, Comment: "改\x00期"}
+	ev := IncomingEvent{ID: "e1", Kind: EventAction, Text: "a\x00b", Notice: "n\x00", Action: action}
+	got := ev.Sanitized()
+	if got.Text != "ab" || got.Notice != "n" || got.Action.Comment != "改期" {
+		t.Fatalf("Sanitized() = %+v (action %+v)", got, got.Action)
+	}
+	if action.Comment != "改\x00期" || ev.Text != "a\x00b" {
+		t.Fatalf("Sanitized modified its receiver: %+v / %+v", ev, action)
+	}
+	if got.ID != "e1" || got.Kind != EventAction || got.Action.TaskID != "t1" {
+		t.Fatalf("Sanitized changed unrelated fields: %+v", got)
+	}
+}
+
+func TestFeedbackSource(t *testing.T) {
+	if (Feedback{Text: "改成下週四"}).FromSystem() {
+		t.Fatal("feedback without a source must read as the assignee's")
+	}
+	if !(Feedback{Text: "時段已被占用", Source: FeedbackFromSystem}).FromSystem() {
+		t.Fatal("system feedback not recognised")
 	}
 }

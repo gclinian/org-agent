@@ -10,7 +10,8 @@ import (
 )
 
 // runDelivery specifies the per-recipient delivery tracking of tasks:
-// ReportDeliveredAt, DeliveryFailedSince and the methods that maintain them.
+// ReportDeliveredAt, DeliveryFailedSince, DeliveryFailures and the methods
+// that maintain them.
 func runDelivery(t *testing.T, factory Factory) {
 	created := Today.Add(-time.Hour)
 	now := Today
@@ -28,16 +29,19 @@ func runDelivery(t *testing.T, factory Factory) {
 		}
 		want := *task
 		want.DeliveryFailedSince = ptr(now)
+		want.DeliveryFailures = 1
 		want.UpdatedAt = now
 		assertTask(t, &want, got)
 		assertTask(t, &want, mustGet(t, b, task.ID))
 
-		// A later failure keeps the start of the run but moves UpdatedAt.
+		// A later failure keeps the start of the run, counts one more and
+		// moves UpdatedAt.
 		later := now.Add(5 * time.Minute)
 		got, err = b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, later)
 		if err != nil {
 			t.Fatalf("second RecordDeliveryFailure: %v", err)
 		}
+		want.DeliveryFailures = 2
 		want.UpdatedAt = later
 		assertTask(t, &want, got)
 		assertTask(t, &want, mustGet(t, b, task.ID))
@@ -58,6 +62,7 @@ func runDelivery(t *testing.T, factory Factory) {
 		}
 		want := *task
 		want.DeliveryFailedSince = ptr(now)
+		want.DeliveryFailures = 1
 		want.UpdatedAt = now
 		assertTask(t, &want, got)
 	})
@@ -102,8 +107,12 @@ func runDelivery(t *testing.T, factory Factory) {
 			t.Fatalf("MarkReportDelivered: %v", err)
 		}
 		want := *task
+		if want.DeliveryFailures != 1 {
+			t.Fatalf("Create stored DeliveryFailures %d for a failure run, want it counted as 1", want.DeliveryFailures)
+		}
 		want.ReportDeliveredAt = ptr(first)
 		want.DeliveryFailedSince = nil
+		want.DeliveryFailures = 0
 		assertTask(t, &want, mustGet(t, b, task.ID))
 
 		// Already set: the first time stays, a new failure run is cleared.
@@ -157,15 +166,17 @@ func runDelivery(t *testing.T, factory Factory) {
 				task := newTask(domain.StatusWaitingApproval, created)
 				task.Revision = 1
 				mustCreate(t, b, task)
-				if _, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, now); err != nil {
-					t.Fatal(err)
+				for _, at := range []time.Time{now.Add(-time.Minute), now} {
+					if _, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, at); err != nil {
+						t.Fatal(err)
+					}
 				}
 				if err := mark(b, task.ID); err != nil {
 					t.Fatalf("%s: %v", name, err)
 				}
 				got := mustGet(t, b, task.ID)
-				if got.DeliveryFailedSince != nil {
-					t.Fatalf("%s left DeliveryFailedSince = %v", name, got.DeliveryFailedSince)
+				if got.DeliveryFailedSince != nil || got.DeliveryFailures != 0 {
+					t.Fatalf("%s left DeliveryFailedSince = %v, DeliveryFailures = %d", name, got.DeliveryFailedSince, got.DeliveryFailures)
 				}
 				if !sameTime(got.UpdatedAt, now) {
 					t.Fatalf("%s changed UpdatedAt to %v", name, got.UpdatedAt)
@@ -192,8 +203,8 @@ func runDelivery(t *testing.T, factory Factory) {
 		if err != nil {
 			t.Fatalf("self transition: %v", err)
 		}
-		if !sameTimePtr(got.DeliveryFailedSince, ptr(now)) {
-			t.Fatalf("self transition changed DeliveryFailedSince to %v", got.DeliveryFailedSince)
+		if !sameTimePtr(got.DeliveryFailedSince, ptr(now)) || got.DeliveryFailures != 1 {
+			t.Fatalf("self transition changed the failure run to %v / %d", got.DeliveryFailedSince, got.DeliveryFailures)
 		}
 
 		// A real status change ends it.
@@ -204,8 +215,8 @@ func runDelivery(t *testing.T, factory Factory) {
 		if err != nil {
 			t.Fatalf("fail transition: %v", err)
 		}
-		if got.DeliveryFailedSince != nil {
-			t.Fatalf("status change kept DeliveryFailedSince = %v", got.DeliveryFailedSince)
+		if got.DeliveryFailedSince != nil || got.DeliveryFailures != 0 {
+			t.Fatalf("status change kept the failure run %v / %d", got.DeliveryFailedSince, got.DeliveryFailures)
 		}
 		assertTask(t, got, mustGet(t, b, task.ID))
 	})
@@ -229,11 +240,101 @@ func runDelivery(t *testing.T, factory Factory) {
 			got.DeliveryFailedSince.After(now.Add(raceWorkers*time.Second)) {
 			t.Fatalf("DeliveryFailedSince = %v, want one of the recorded times", got.DeliveryFailedSince)
 		}
+		if got.DeliveryFailures != raceWorkers {
+			t.Fatalf("DeliveryFailures = %d after %d concurrent failures; a failure was lost", got.DeliveryFailures, raceWorkers)
+		}
 		// Every later failure leaves the start of the run alone.
 		since := *got.DeliveryFailedSince
 		again, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, now.Add(time.Hour))
-		if err != nil || !sameTimePtr(again.DeliveryFailedSince, &since) {
-			t.Fatalf("RecordDeliveryFailure after the race = %v, %v; want since %v", again, err, since)
+		if err != nil || !sameTimePtr(again.DeliveryFailedSince, &since) || again.DeliveryFailures != raceWorkers+1 {
+			t.Fatalf("RecordDeliveryFailure after the race = %v, %v; want since %v and %d failures", again, err, since, raceWorkers+1)
 		}
+	})
+
+	t.Run("CreateKeepsTheFailureCountConsistent", func(t *testing.T) {
+		b := factory(t)
+		running := newTask(domain.StatusWaitingApproval, created)
+		running.DeliveryFailedSince = ptr(created)
+		mustCreate(t, b, running)
+		if running.DeliveryFailures != 1 || mustGet(t, b, running.ID).DeliveryFailures != 1 {
+			t.Fatalf("a failure run without a count must be stored with one failure, got %d / %d",
+				running.DeliveryFailures, mustGet(t, b, running.ID).DeliveryFailures)
+		}
+		counted := newTask(domain.StatusWaitingApproval, created)
+		counted.DeliveryFailures = 4
+		mustCreate(t, b, counted)
+		if counted.DeliveryFailures != 0 || mustGet(t, b, counted.ID).DeliveryFailures != 0 {
+			t.Fatalf("a count without a failure run must be stored as 0, got %d / %d",
+				counted.DeliveryFailures, mustGet(t, b, counted.ID).DeliveryFailures)
+		}
+	})
+
+	// FailureCountInvariant walks a task through every operation that
+	// touches the failure run and checks after each one that DeliveryFailures
+	// is zero exactly when DeliveryFailedSince is nil.
+	t.Run("FailureCountInvariant", func(t *testing.T) {
+		b := factory(t)
+		task := newTask(domain.StatusWaitingApproval, created)
+		task.Revision, task.Attempt = 1, 1
+		mustCreate(t, b, task)
+		at := now
+		step := 0
+		check := func(what string, wantFailures int) {
+			t.Helper()
+			step++
+			got := mustGet(t, b, task.ID)
+			if (got.DeliveryFailures == 0) != (got.DeliveryFailedSince == nil) || got.DeliveryFailures != wantFailures {
+				t.Fatalf("step %d (%s): DeliveryFailures = %d, DeliveryFailedSince = %v; want %d failures",
+					step, what, got.DeliveryFailures, got.DeliveryFailedSince, wantFailures)
+			}
+		}
+		fail := func() {
+			t.Helper()
+			at = at.Add(time.Minute)
+			if _, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, at); err != nil {
+				t.Fatalf("RecordDeliveryFailure: %v", err)
+			}
+		}
+		move := func(from, to domain.TaskStatus) {
+			t.Helper()
+			at = at.Add(time.Minute)
+			if _, err := b.Tasks.Transition(t.Context(), ports.TaskTransition{
+				TaskID: task.ID, From: []domain.TaskStatus{from}, To: to, Now: at,
+			}); err != nil {
+				t.Fatalf("Transition %s -> %s: %v", from, to, err)
+			}
+		}
+		check("created", 0)
+		fail()
+		fail()
+		check("two failures", 2)
+		move(domain.StatusWaitingApproval, domain.StatusWaitingApproval)
+		check("self transition", 2)
+		if err := b.Tasks.MarkCardDelivered(t.Context(), task.ID, 1); err != nil {
+			t.Fatal(err)
+		}
+		check("card delivered", 0)
+		fail()
+		check("new run", 1)
+		move(domain.StatusWaitingApproval, domain.StatusApproved)
+		check("approved", 0)
+		fail()
+		fail()
+		move(domain.StatusApproved, domain.StatusCompleted)
+		check("completed", 0)
+		fail()
+		fail()
+		fail()
+		check("closing failures", 3)
+		if err := b.Tasks.MarkReportDelivered(t.Context(), task.ID, at); err != nil {
+			t.Fatal(err)
+		}
+		check("report delivered", 0)
+		fail()
+		check("notice failure", 1)
+		if err := b.Tasks.MarkClosureNotified(t.Context(), task.ID, at); err != nil {
+			t.Fatal(err)
+		}
+		check("closure notified", 0)
 	})
 }

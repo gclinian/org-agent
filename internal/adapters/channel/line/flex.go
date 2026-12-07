@@ -93,6 +93,15 @@ func fitBubble(build func(flexLimits) *mapi.FlexBubble) *mapi.FlexBubble {
 	return build(ladder[len(ladder)-1])
 }
 
+// revisionNoteTitle titles the callout that quotes what a revision responds
+// to: the assignee's feedback, or a notice from the system.
+func revisionNoteTitle(card domain.ApprovalCard) string {
+	if card.RevisionNoteFromSystem {
+		return domain.RevisionNoteHeadingSystem
+	}
+	return "本次" + domain.RevisionNoteHeadingFeedback
+}
+
 func approvalBubble(card domain.ApprovalCard, l flexLimits) *mapi.FlexBubble {
 	label := fmt.Sprintf("待審批 ・ 第 %d 版 ・ #%s", card.Revision, domain.ShortID(card.TaskID))
 
@@ -102,7 +111,7 @@ func approvalBubble(card domain.ApprovalCard, l flexLimits) *mapi.FlexBubble {
 		kv{key: "承辦人", value: card.Assignee},
 	))
 	top = appendIf(top, quoteBlock("交辦內容", card.Request, l))
-	top = appendIf(top, calloutBlock("本次依回饋修改", card.RevisionNote, colorAmberBg, colorAmberBorder, colorAmberTitle, colorAmberText, l))
+	top = appendIf(top, calloutBlock(revisionNoteTitle(card), card.RevisionNote, colorAmberBg, colorAmberBorder, colorAmberTitle, colorAmberText, l))
 
 	var main []mapi.FlexComponentInterface
 	main = appendIf(main, paragraphBlock("任務摘要", card.Summary, l))

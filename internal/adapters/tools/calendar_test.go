@@ -72,10 +72,10 @@ func TestFindFreeSlots(t *testing.T) {
 			want:      []string{"12-16 14:30-15:30", "12-16 15:00-16:00", "12-16 17:00-18:00"},
 		},
 		{
-			name: "notBefore exactly on a candidate keeps it",
+			name: "notBefore exactly on a candidate skips it",
 			from: wed, to: wed, part: ports.PartOfDayAfternoon, duration: 4 * time.Hour,
 			notBefore: at(2026, 12, 16, 13, 30),
-			want:      []string{"12-16 13:30-17:30", "12-16 14:00-18:00"},
+			want:      []string{"12-16 14:00-18:00"},
 		},
 		{
 			name: "weekend is skipped",

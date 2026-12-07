@@ -3,8 +3,11 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +19,7 @@ import (
 	"github.com/gclinian/org-agent/internal/config"
 	"github.com/gclinian/org-agent/internal/domain"
 	"github.com/gclinian/org-agent/internal/ports"
+	"github.com/gclinian/org-agent/internal/service"
 )
 
 func discard() *slog.Logger { return slog.New(slog.DiscardHandler) }
@@ -23,44 +27,92 @@ func discard() *slog.Logger { return slog.New(slog.DiscardHandler) }
 // TestBusHandlerTimeoutOutlastsTheLease: a draft may use the lease minus the
 // orchestrator's safety margin; storing it (up to 10s detached) and one LINE
 // call for the card (30s HTTP time-out) come after. A handler deadline at
-// the lease itself would cut those off.
+// the lease itself would cut those off. Nor may the bus cut an inbound
+// event's handling before the orchestrator's own incoming deadline.
 func TestBusHandlerTimeoutOutlastsTheLease(t *testing.T) {
 	for _, lease := range []time.Duration{30 * time.Second, 3 * time.Minute, 10 * time.Minute} {
-		got := busHandlerTimeout(lease)
+		got := busHandlerTimeout(lease, service.DefaultIncomingGrace)
 		if got < lease+10*time.Second+30*time.Second {
 			t.Errorf("busHandlerTimeout(%s) = %s, want at least the lease plus 40s for storing the draft and delivering the card", lease, got)
+		}
+		if got < service.DefaultIncomingGrace {
+			t.Errorf("busHandlerTimeout(%s) = %s, shorter than the incoming grace", lease, got)
+		}
+	}
+	if got := busHandlerTimeout(time.Minute, 9*time.Minute); got != 9*time.Minute {
+		t.Errorf("busHandlerTimeout with a 9m incoming grace = %s, want 9m", got)
+	}
+}
+
+// TestIncomingGraceCoversOneSupervisorTurn: with slower LLM settings the
+// grace grows, so the orchestrator's cut-off (a little before the grace)
+// still leaves room for every retry of the one chat call a turn makes.
+func TestIncomingGraceCoversOneSupervisorTurn(t *testing.T) {
+	cases := []struct {
+		cfg  config.LLMConfig
+		want time.Duration
+	}{
+		{config.LLMConfig{Provider: config.LLMMock}, service.DefaultIncomingGrace},
+		// 3 x 60s + 2 x 10s + 1m + 30s = 4m50s: the 5m default is enough.
+		{config.LLMConfig{Provider: config.LLMOpenAI, Timeout: time.Minute, MaxRetries: 2}, service.DefaultIncomingGrace},
+		// 3 x 120s + 2 x 10s + 1m + 30s = 7m50s.
+		{config.LLMConfig{Provider: config.LLMOpenAI, Timeout: 2 * time.Minute, MaxRetries: 2}, 7*time.Minute + 50*time.Second},
+		// 6 x 60s + 5 x 10s + 1m + 30s = 8m20s.
+		{config.LLMConfig{Provider: config.LLMOpenAI, Timeout: time.Minute, MaxRetries: 5}, 8*time.Minute + 20*time.Second},
+	}
+	for _, c := range cases {
+		if got := incomingGrace(c.cfg); got != c.want {
+			t.Errorf("incomingGrace(timeout %s, retries %d) = %s, want %s", c.cfg.Timeout, c.cfg.MaxRetries, got, c.want)
+		}
+		grace := incomingGrace(c.cfg)
+		turn := time.Duration(c.cfg.MaxRetries+1) * c.cfg.Timeout
+		if cutoff := grace - min(grace/6, 30*time.Second); c.cfg.Provider == config.LLMOpenAI && cutoff < turn+time.Minute {
+			t.Errorf("grace %s cuts a turn off at %s, before %d attempts of %s and the turn overhead", grace, cutoff, c.cfg.MaxRetries+1, c.cfg.Timeout)
 		}
 	}
 }
 
-// TestDrainContextKeepsTheCleanupReserve: Shutdown stops draining early
-// enough that the cancelled handlers' detached bookkeeping still fits in the
-// caller's deadline.
-func TestDrainContextKeepsTheCleanupReserve(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-	defer cancel()
-	outer, _ := ctx.Deadline()
-	drain, stop := drainContext(ctx)
-	defer stop()
-	inner, ok := drain.Deadline()
-	if !ok || outer.Sub(inner) < shutdownCleanupReserve-time.Millisecond || outer.Sub(inner) > shutdownCleanupReserve {
-		t.Fatalf("drain deadline %v before the shutdown deadline, want %s", outer.Sub(inner), shutdownCleanupReserve)
+// TestShutdownPlanSplitsTheBudget: the HTTP drain cannot eat the bus's
+// minimum drain time or the cleanup reserve, whatever it does.
+func TestShutdownPlanSplitsTheBudget(t *testing.T) {
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	plan := func(total time.Duration) (deadline time.Time, p shutdownPlan) {
+		deadline = now.Add(total)
+		ctx, cancel := context.WithDeadline(context.Background(), deadline)
+		t.Cleanup(cancel)
+		return deadline, planShutdown(ctx, now)
 	}
 
-	short, cancelShort := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancelShort()
-	outer, _ = short.Deadline()
-	drain, stop = drainContext(short)
-	defer stop()
-	inner, _ = drain.Deadline()
-	if left := time.Until(inner); left <= 0 || outer.Sub(inner) < time.Second {
-		t.Fatalf("short deadline: drain ends %v before it with %v left; want about half each", outer.Sub(inner), left)
+	deadline, p := plan(25 * time.Second)
+	if got := p.httpUntil.Sub(now); got != 10*time.Second {
+		t.Errorf("default budget: HTTP drain %s, want 10s", got)
+	}
+	if got := p.drainUntil.Sub(p.httpUntil); got != minBusDrain {
+		t.Errorf("default budget: bus minimum %s, want %s", got, minBusDrain)
+	}
+	if got := deadline.Sub(p.drainUntil); got != shutdownCleanupReserve {
+		t.Errorf("default budget: cleanup reserve %s, want %s", got, shutdownCleanupReserve)
 	}
 
-	drain, stop = drainContext(context.Background())
+	// A short deadline keeps the proportions: 2/5 reserve, 1/5 bus, 2/5 HTTP.
+	deadline, p = plan(5 * time.Second)
+	if p.httpUntil.Sub(now) != 2*time.Second || p.drainUntil.Sub(p.httpUntil) != time.Second || deadline.Sub(p.drainUntil) != 2*time.Second {
+		t.Errorf("5s budget: http until +%s, drain until +%s", p.httpUntil.Sub(now), p.drainUntil.Sub(now))
+	}
+
+	// A long one gives the HTTP drain everything above the fixed parts.
+	_, p = plan(2 * time.Minute)
+	if got := p.httpUntil.Sub(now); got != 2*time.Minute-shutdownCleanupReserve-minBusDrain {
+		t.Errorf("2m budget: HTTP drain %s", got)
+	}
+
+	if p := planShutdown(context.Background(), now); !p.httpUntil.IsZero() || !p.drainUntil.IsZero() {
+		t.Errorf("no deadline: plan %+v, want none", p)
+	}
+	ctx, stop := shutdownPlan{}.drainContext(context.Background())
 	defer stop()
-	if _, ok := drain.Deadline(); ok {
-		t.Fatal("drain context got a deadline the caller did not set")
+	if _, ok := ctx.Deadline(); ok {
+		t.Error("drain context got a deadline the caller did not set")
 	}
 }
 
@@ -227,25 +279,36 @@ func llmConfig(base, sttBase, mode, model string) config.LLMConfig {
 }
 
 // TestVoiceSetupIsLoggedAndBadSetupsWarned: the effective speech-to-text
-// mode is logged at startup, and setups under which every voice message
-// fails are warned about.
+// mode is logged at startup, and setups under which voice messages fail
+// are warned about.
 func TestVoiceSetupIsLoggedAndBadSetupsWarned(t *testing.T) {
 	const (
-		openai = "https://api.openai.com/v1"
-		gemini = "https://generativelanguage.googleapis.com/v1beta/openai"
+		openai  = "https://api.openai.com/v1"
+		gemini  = "https://generativelanguage.googleapis.com/v1beta/openai"
+		litellm = "http://litellm:4000/v1"
 	)
 	cases := []struct {
 		name     string
 		cfg      config.LLMConfig
 		mode     string
-		wantWarn string
+		wantWarn []string
+		wantInfo string
 	}{
-		{"openai whisper", llmConfig(openai, "", config.STTModeAuto, "whisper-1"), "transcriptions", ""},
-		{"gemini auto with gemini model", llmConfig(gemini, "", config.STTModeAuto, "gemini-2.5-flash"), "chat", ""},
-		{"gemini auto with the whisper default", llmConfig(gemini, "", config.STTModeAuto, "whisper-1"), "chat", "transcription-only model"},
-		{"gemini forced to transcriptions", llmConfig(gemini, "", config.STTModeTranscriptions, "gemini-2.5-flash"), "transcriptions", "no /audio/transcriptions"},
-		{"gemini chat, openai speech", llmConfig(gemini, openai, config.STTModeAuto, "whisper-1"), "transcriptions", ""},
-		{"no speech model", llmConfig(openai, "", config.STTModeAuto, ""), "transcriptions", "STT_MODEL is empty"},
+		{"openai gpt-transcribe", llmConfig(openai, "", config.STTModeAuto, "gpt-transcribe"), "transcriptions", nil, ""},
+		{"openai retired whisper", llmConfig(openai, "", config.STTModeAuto, "whisper-1"), "transcriptions", []string{"retired"}, ""},
+		{"gemini auto with a gemini model", llmConfig(gemini, "", config.STTModeAuto, "gemini-3.5-flash-lite"), "gemini", nil, ""},
+		{"gemini auto with the dedicated model", llmConfig(gemini, "", config.STTModeAuto, "gemini-3.5-transcribe"), "gemini", nil, ""},
+		{"gemini auto with an openai model", llmConfig(gemini, "", config.STTModeAuto, "gpt-transcribe"), "gemini", []string{"OpenAI model"}, ""},
+		{"gemini shut-down model", llmConfig(gemini, "", config.STTModeAuto, "gemini-2.5-flash"), "gemini", []string{"retired"}, ""},
+		{"gemini forced to transcriptions", llmConfig(gemini, "", config.STTModeTranscriptions, "gemini-3.5-flash-lite"), "transcriptions", []string{"no /audio/transcriptions"}, ""},
+		{"gemini forced to chat", llmConfig(gemini, "", config.STTModeChat, "gemini-3.5-flash-lite"), "chat", []string{"M4A"}, ""},
+		{"chat elsewhere", llmConfig(litellm, "", config.STTModeChat, "some-audio-model"), "chat", []string{"M4A"}, ""},
+		{"chat with a transcription model", llmConfig(gemini, "", config.STTModeChat, "gpt-transcribe"), "chat", []string{"transcription-only model"}, ""},
+		{"gemini model through a proxy's transcriptions", llmConfig(litellm, "", config.STTModeTranscriptions, "gemini-3.5-flash-lite"), "transcriptions", []string{"LiteLLM"}, ""},
+		{"native gemini through a proxy", llmConfig(litellm, "", config.STTModeGemini, "gemini-3.5-flash-lite"), "gemini", nil, "native generateContent"},
+		{"gemini chat, openai speech", llmConfig(gemini, openai, config.STTModeAuto, "gpt-transcribe"), "transcriptions", nil, ""},
+		{"no speech model", llmConfig(openai, "", config.STTModeAuto, ""), "off", []string{"STT_MODEL is empty"}, ""},
+		{"speech switched off", llmConfig(openai, "", config.STTModeOff, "gpt-transcribe"), "off", nil, "STT_MODE=off"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -256,14 +319,19 @@ func TestVoiceSetupIsLoggedAndBadSetupsWarned(t *testing.T) {
 				t.Fatal(err)
 			}
 			warns, all := logged(t, c.cfg, client)
-			if !strings.Contains(all, "stt_mode="+c.mode) {
+			if !strings.Contains(all, "stt_mode="+c.mode+" ") {
 				t.Errorf("effective mode %q not logged:\n%s", c.mode, all)
 			}
-			switch {
-			case c.wantWarn == "" && len(warns) > 0:
-				t.Errorf("unexpected warning: %q", warns)
-			case c.wantWarn != "" && (len(warns) != 1 || !strings.Contains(warns[0], c.wantWarn)):
-				t.Errorf("warnings = %q, want one about %q", warns, c.wantWarn)
+			if len(warns) != len(c.wantWarn) {
+				t.Fatalf("warnings = %q, want %d about %q", warns, len(c.wantWarn), c.wantWarn)
+			}
+			for i, w := range c.wantWarn {
+				if !strings.Contains(warns[i], w) {
+					t.Errorf("warning %d = %q, want one about %q", i, warns[i], w)
+				}
+			}
+			if c.wantInfo != "" && !strings.Contains(all, c.wantInfo) {
+				t.Errorf("log lacks the note about %q:\n%s", c.wantInfo, all)
 			}
 		})
 	}
@@ -278,7 +346,7 @@ func TestVoiceSetupIsLoggedAndBadSetupsWarned(t *testing.T) {
 // endpoint can be told to transcribe through chat completions (Vertex AI's
 // endpoint is not auto-detected).
 func TestNewLLMPassesSTTMode(t *testing.T) {
-	cfg := llmConfig("https://example.com/v1", "", config.STTModeChat, "gemini-2.5-flash")
+	cfg := llmConfig("https://example.com/v1", "", config.STTModeChat, "gemini-3.5-flash-lite")
 	model, err := newLLM(cfg, discard())
 	if err != nil {
 		t.Fatal(err)
@@ -289,5 +357,59 @@ func TestNewLLMPassesSTTMode(t *testing.T) {
 	}
 	if got := client.STTMode(); got != llm.STTModeChat {
 		t.Fatalf("STTMode() = %q, want %q", got, llm.STTModeChat)
+	}
+}
+
+// TestLLMClientConfigPassesEverySetting: reasoning effort reaches the chat
+// requests, and LLM_MAX_RETRIES=0 really disables retries (the client
+// reads 0 as its default of 2).
+func TestLLMClientConfigPassesEverySetting(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	temp := 0.3
+	cfg := config.LLMConfig{
+		Provider: config.LLMOpenAI, BaseURL: srv.URL, APIKey: "k", Model: "gpt-6-luna", Temperature: &temp,
+		ReasoningEffort: "none", Timeout: 5 * time.Second, MaxRetries: 0,
+		STTBaseURL: "https://stt.example.com/v1", STTAPIKey: "sk", STTModel: "gpt-transcribe", STTMode: config.STTModeTranscriptions,
+	}
+	got := LLMClientConfig(cfg, discard())
+	if got.ReasoningEffort != "none" || got.Model != "gpt-6-luna" || got.Timeout != 5*time.Second || got.DefaultTemperature != &temp ||
+		got.STTBaseURL != cfg.STTBaseURL || got.STTAPIKey != "sk" || got.STTModel != "gpt-transcribe" || got.STTMode != config.STTModeTranscriptions {
+		t.Fatalf("LLMClientConfig = %+v", got)
+	}
+	if got.MaxRetries >= 0 {
+		t.Fatalf("LLM_MAX_RETRIES=0 maps to MaxRetries %d, which the client reads as its default", got.MaxRetries)
+	}
+	cfg.MaxRetries = 3
+	if got := LLMClientConfig(cfg, discard()); got.MaxRetries != 3 {
+		t.Fatalf("LLM_MAX_RETRIES=3 maps to %d", got.MaxRetries)
+	}
+
+	cfg.MaxRetries = 0
+	model, err := newLLM(cfg, discard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = model.Chat(context.Background(), ports.ChatRequest{Messages: []domain.ChatMessage{{Role: domain.ChatRoleUser, Content: "hi"}}})
+	if err == nil {
+		t.Fatal("chat against a failing server succeeded")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 1 {
+		t.Fatalf("server saw %d requests with LLM_MAX_RETRIES=0, want 1", len(bodies))
+	}
+	if bodies[0]["reasoning_effort"] != "none" {
+		t.Fatalf("chat body reasoning_effort = %v, want none", bodies[0]["reasoning_effort"])
 	}
 }

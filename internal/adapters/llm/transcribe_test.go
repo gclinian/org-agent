@@ -355,8 +355,12 @@ func TestSTTModeResolution(t *testing.T) {
 		want, path                string
 	}{
 		{"auto on OpenAI", "https://api.openai.com/v1", "", "", STTModeTranscriptions, "/audio/transcriptions"},
-		{"auto on Gemini", "https://generativelanguage.googleapis.com/v1beta/openai/", "", STTModeAuto, STTModeChat, "/chat/completions"},
-		{"auto on Gemini host in upper case", "https://GenerativeLanguage.googleapis.com/v1beta/openai", "", "auto", STTModeChat, "/chat/completions"},
+		{"auto on Gemini", "https://generativelanguage.googleapis.com/v1beta/openai/", "", STTModeAuto, STTModeGemini, "/v1beta/models/s:generateContent"},
+		{"auto on Gemini host in upper case", "https://GenerativeLanguage.googleapis.com/v1beta/openai", "", "auto", STTModeGemini, "/v1beta/models/s:generateContent"},
+		{"auto on the native Gemini root", "https://generativelanguage.googleapis.com/v1beta", "", "", STTModeGemini, "/v1beta/models/s:generateContent"},
+		{"auto follows the STT base to Gemini", "https://api.openai.com/v1", "https://generativelanguage.googleapis.com/v1beta/openai", "", STTModeGemini, "/v1beta/models/s:generateContent"},
+		{"forced chat on Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "", "chat", STTModeChat, "/v1beta/openai/chat/completions"},
+		{"forced gemini", "http://proxy.local/v1beta", "", "GEMINI", STTModeGemini, "/v1beta/models/s:generateContent"},
 		{"auto follows the STT base, not the chat base", "https://generativelanguage.googleapis.com/v1beta/openai", "https://api.openai.com/v1", "", STTModeTranscriptions, "/audio/transcriptions"},
 		{"auto on LiteLLM", "http://litellm:4000", "", "auto", STTModeTranscriptions, "/audio/transcriptions"},
 		{"forced transcriptions on Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "", " Transcriptions ", STTModeTranscriptions, "/audio/transcriptions"},
@@ -376,14 +380,28 @@ func TestSTTModeResolution(t *testing.T) {
 	if _, err := New(Config{BaseURL: "https://api.openai.com/v1", Model: "m", STTMode: "whisper"}); err == nil {
 		t.Fatal("an unknown STTMode must be rejected")
 	}
+	for _, tc := range []struct{ mode, model, want string }{
+		{"off", "gpt-transcribe", STTModeOff},
+		{"", "", STTModeOff},
+		{"chat", " ", STTModeOff},
+		{"transcriptions", " gpt-transcribe ", STTModeTranscriptions},
+	} {
+		c, err := New(Config{BaseURL: "https://api.openai.com/v1", Model: "m", STTModel: tc.model, STTMode: tc.mode})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.STTMode() != tc.want || c.STTModel() != strings.TrimSpace(tc.model) {
+			t.Errorf("mode %q model %q: STTMode() = %q STTModel() = %q, want %q", tc.mode, tc.model, c.STTMode(), c.STTModel(), tc.want)
+		}
+	}
 }
 
 func TestTranscribeUnavailable(t *testing.T) {
 	if !errors.Is(ErrSTTNotConfigured, ports.ErrTranscriptionUnavailable) {
 		t.Fatal("ErrSTTNotConfigured must wrap ports.ErrTranscriptionUnavailable")
 	}
-	for _, mode := range []string{STTModeTranscriptions, STTModeChat} {
-		for _, status := range []int{404, 405} {
+	for _, mode := range []string{STTModeTranscriptions, STTModeChat, STTModeGemini} {
+		for _, status := range []int{400, 401, 403, 404, 405, 413, 415, 422} {
 			t.Run(fmt.Sprintf("%s %d", mode, status), func(t *testing.T) {
 				srv := newScriptedServer(t, respondJSON(status, `{"error":{"message":"Not Found","status":"NOT_FOUND"}}`))
 				c, rec := newTestClient(t, Config{BaseURL: srv.URL, STTModel: "whisper-1", STTMode: mode})
@@ -401,13 +419,18 @@ func TestTranscribeUnavailable(t *testing.T) {
 			})
 		}
 	}
-	t.Run("other failures stay as they are", func(t *testing.T) {
-		for _, status := range []int{400, 401, 500} {
-			srv := newScriptedServer(t, respondJSON(status, `{"error":{"message":"x"}}`))
-			c, _ := newTestClient(t, Config{BaseURL: srv.URL, STTModel: "whisper-1", MaxRetries: -1})
-			_, err := c.Transcribe(context.Background(), ports.TranscribeRequest{Audio: strings.NewReader("a")})
-			if err == nil || errors.Is(err, ports.ErrTranscriptionUnavailable) {
-				t.Fatalf("HTTP %d: err = %v", status, err)
+	t.Run("temporary failures stay temporary and are retried", func(t *testing.T) {
+		for _, mode := range []string{STTModeTranscriptions, STTModeChat, STTModeGemini} {
+			for _, status := range []int{408, 425, 429, 500, 503} {
+				srv := newScriptedServer(t, respondJSON(status, `{"error":{"message":"x"}}`))
+				c, _ := newTestClient(t, Config{BaseURL: srv.URL, STTModel: "whisper-1", STTMode: mode, MaxRetries: 1})
+				_, err := c.Transcribe(context.Background(), ports.TranscribeRequest{Audio: strings.NewReader("a")})
+				if err == nil || errors.Is(err, ports.ErrTranscriptionUnavailable) {
+					t.Fatalf("%s HTTP %d: err = %v", mode, status, err)
+				}
+				if srv.hits.Load() != 2 {
+					t.Fatalf("%s HTTP %d: attempts = %d, want a retry", mode, status, srv.hits.Load())
+				}
 			}
 		}
 	})
@@ -469,5 +492,14 @@ func TestTranscribeBodyBuffersAudioOnce(t *testing.T) {
 	})
 	if limit := uint64(base64.StdEncoding.EncodedLen(size) + size/4); got > limit {
 		t.Errorf("chat body allocated %d bytes for %d bytes of audio (limit %d)", got, size, limit)
+	}
+
+	got = allocated(func() {
+		if _, _, err := c.buildGeminiTranscribeBody(ports.TranscribeRequest{Audio: bytes.NewReader(audio)}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if limit := uint64(base64.StdEncoding.EncodedLen(size) + size/4); got > limit {
+		t.Errorf("gemini body allocated %d bytes for %d bytes of audio (limit %d)", got, size, limit)
 	}
 }

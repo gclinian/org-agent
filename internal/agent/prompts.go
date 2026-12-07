@@ -44,7 +44,7 @@ const submitDraftSchema = `{
   "properties": {
     "summary": {
       "type": "string",
-      "description": "一到三句話說明查到了什麼、建議怎麼做。"
+      "description": "一到三句話，以中性的陳述說明查到了什麼、安排怎麼處理；核准前後都會顯示，不要寫「建議…」「待您核准」「擬於…」。"
     },
     "sections": {
       "type": "array",
@@ -199,7 +199,9 @@ func employeeSystemPrompt(in ports.DraftInput, loc *time.Location) string {
 	b.WriteString("5. 你無法直接建立會議：請把會議提案放在 submit_draft 的 meeting 欄位，承辦人核准後系統才會建立。\n")
 	b.WriteString("6. 看完所有工具結果後，最後呼叫 submit_draft 一次完成草稿；不要在同一輪同時呼叫 submit_draft 與其他工具。\n")
 	b.WriteString("7. sections 用簡短條列，每個區塊最多 6 點；報價資料請列出報價單號、日期、金額、狀態、主要條件與值得注意的備註。\n")
-	b.WriteString("8. 一律使用台灣繁體中文。\n\n")
+	b.WriteString("8. summary 會顯示在審核卡片上，核准並執行後也會原文出現在結案回報中：請用中性的陳述寫出查到了什麼、安排怎麼處理，不要用只適合核准前的字眼（例如「建議…」「待您核准」「擬於…」）；會議時間由 meeting 欄位另行呈現。\n")
+	fmt.Fprintf(&b, "9. 要求重擬草稿的訊息有兩種：<%s> 內是承辦人退回草稿時寫的修改意見，請照意見修改；<%s> 內是系統通知，代表承辦人已核准該版草稿，但系統執行時發現原方案無法執行（例如時段已被占用或已經過了），這不是承辦人的意見，請重新查詢並改提可行的替代方案，在 notes 說明更動原因，不要寫成是承辦人的要求或意見。\n", ports.TagFeedback, ports.TagSystemNotice)
+	b.WriteString("10. 一律使用台灣繁體中文。\n\n")
 
 	b.WriteString("目前時間：" + dateLine(now) + "\n")
 	b.WriteString(ports.WrapTag(ports.TagCurrentTime, now.Format(time.RFC3339)) + "\n\n")
@@ -228,12 +230,30 @@ func taskBriefMessage(in ports.DraftInput) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// feedbackMessage asks for a complete new draft that addresses fb.
+// feedbackMessage asks for a complete new draft that addresses fb. A notice
+// from the service (fb.FromSystem) gets its own request: the assignee
+// approved that revision, so the notice must never read as the assignee's
+// rejection or opinion.
 func feedbackMessage(fb domain.Feedback, reviewer string) string {
+	if fb.FromSystem() {
+		return systemNoticeMessage(fb, reviewer)
+	}
 	return fmt.Sprintf("%s看過第 %d 版草稿後退回修改，回饋如下：\n%s\n\n"+
 		"請依這個回饋修改，需要時重新呼叫工具查詢（例如改了日期就重新查空檔），"+
 		"最後用 submit_draft 提交一份完整的新草稿（不是只寫修改的部分）。",
 		reviewer, fb.Revision, ports.WrapTag(ports.TagFeedback, strings.TrimSpace(fb.Text)))
+}
+
+// systemNoticeMessage asks for a complete new draft after the approved
+// revision fb.Revision could not be carried out, quoting the service's
+// notice in a system_notice tag.
+func systemNoticeMessage(fb domain.Feedback, assignee string) string {
+	return fmt.Sprintf("第 %d 版草稿已由%s核准，但系統執行核准的動作時發現無法照原方案進行，系統通知如下：\n%s\n\n"+
+		"這是系統通知，不是%s的修改意見，%s並沒有退回草稿。"+
+		"請重新呼叫工具查詢（例如重新查空檔），改提一個可行的替代方案，"+
+		"最後用 submit_draft 提交一份完整的新草稿（不是只寫修改的部分），"+
+		"並在 notes 說明為何更動；說明時不要寫成是%s的意見或要求。",
+		fb.Revision, assignee, ports.WrapTag(ports.TagSystemNotice, strings.TrimSpace(fb.Text)), assignee, assignee, assignee)
 }
 
 // maxEarlierFeedback caps the earlier feedback quoted in a compact redraft.
@@ -260,6 +280,10 @@ func compactRedraftMessage(in ports.DraftInput, loc *time.Location) string {
 	if len(earlier) > 0 {
 		b.WriteString("\n\n先前各版的回饋（由舊到新）：")
 		for _, f := range earlier {
+			if f.FromSystem() {
+				fmt.Fprintf(&b, "\n・第 %d 版（已核准，但執行時無法照原方案進行；以下為系統通知，不是承辦人的意見）：%s", f.Revision, strings.TrimSpace(f.Text))
+				continue
+			}
 			fmt.Fprintf(&b, "\n・第 %d 版：%s", f.Revision, strings.TrimSpace(f.Text))
 		}
 	}

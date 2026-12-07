@@ -214,7 +214,7 @@ func (a *Adapter) convertMessage(ctx context.Context, ev *domain.IncomingEvent, 
 	switch m := msg.(type) {
 	case webhook.TextMessageContent:
 		ev.Kind = domain.EventText
-		ev.Text = stripFeedbackFillIn(m.Text)
+		ev.Text, ev.ExplicitFeedback = stripFeedbackFillIn(m.Text)
 	case webhook.AudioMessageContent:
 		a.convertAudio(ctx, ev, meta, m)
 	default:
@@ -245,20 +245,47 @@ func (a *Adapter) convertAudio(ctx context.Context, ev *domain.IncomingEvent, me
 		return
 	}
 
-	entry, owner := a.voices.claim(ev.ID)
-	if !owner {
-		r, ok := a.voices.wait(ctx, entry)
-		if !ok {
+	for {
+		entry, owner := a.voices.claim(ev.ID)
+		if owner {
+			a.transcribeOwned(ctx, ev, m, entry)
+			return
+		}
+		r, outcome := a.voices.wait(ctx, entry)
+		switch outcome {
+		case waitDone:
+			applyVoiceResult(ev, r)
+			a.log.InfoContext(ctx, "voice message already transcribed by this process, reusing the result",
+				"event_id", ev.ID, "message_id", m.Id, "redelivery", meta.redelivery)
+			return
+		case waitReleased:
+			// The first delivery gave up without a result; try again
+			// (this call may now become the owner).
+			a.log.InfoContext(ctx, "first delivery's transcription was abandoned, transcribing again",
+				"event_id", ev.ID, "message_id", m.Id, "redelivery", meta.redelivery)
+			continue
+		default:
 			a.unsupported(ctx, ev, slog.LevelWarn, NoticeVoiceFailed, "timed out waiting for the first delivery's transcription", "message_id", m.Id, "redelivery", meta.redelivery)
 			return
 		}
-		applyVoiceResult(ev, r)
-		a.log.InfoContext(ctx, "voice message already transcribed by this process, reusing the result",
-			"event_id", ev.ID, "message_id", m.Id, "redelivery", meta.redelivery)
-		return
 	}
+}
+
+// transcribeOwned transcribes m for the cache entry this call owns and
+// publishes the result. If transcription panics (or otherwise never gets to
+// publish), the entry is released instead, so that waiters and later
+// deliveries of the same event transcribe for themselves rather than wait
+// for a result that will never come; the panic then continues.
+func (a *Adapter) transcribeOwned(ctx context.Context, ev *domain.IncomingEvent, m webhook.AudioMessageContent, entry *voiceEntry) {
+	finished := false
+	defer func() {
+		if !finished {
+			a.voices.release(entry)
+		}
+	}()
 	a.transcribeVoice(ctx, ev, m)
 	a.voices.finish(entry, voiceResult{kind: ev.Kind, text: ev.Text, transcribed: ev.Transcribed, notice: ev.Notice})
+	finished = true
 }
 
 // senderMayUseVoice consults Config.KnownSender. It fails open: without the
@@ -454,13 +481,15 @@ func (a *Adapter) unsupported(ctx context.Context, ev *domain.IncomingEvent, lev
 
 // stripFeedbackFillIn removes the prompt this adapter pre-fills into the
 // keyboard when the reviewer taps the reject button (see feedbackFillIn), so
-// the core receives only what the reviewer typed. A message that consists of
-// nothing but the prompt carries no feedback and becomes "": the core then
-// asks for the feedback again instead of taking the prompt for it.
-func stripFeedbackFillIn(text string) string {
+// the core receives only what the reviewer typed. explicit reports that the
+// text began with the prompt, i.e. that it was typed as revision feedback.
+// A message that consists of nothing but the prompt carries no feedback and
+// becomes "" (still explicit): the core then asks for the feedback again
+// instead of taking the prompt for it.
+func stripFeedbackFillIn(text string) (stripped string, explicit bool) {
 	trimmed := strings.TrimSpace(text)
 	if rest, ok := strings.CutPrefix(trimmed, feedbackFillIn); ok {
-		return strings.TrimSpace(rest)
+		return strings.TrimSpace(rest), true
 	}
-	return text
+	return text, false
 }

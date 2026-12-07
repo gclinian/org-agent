@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/gclinian/org-agent/internal/adapters/storage/sanitize"
 	"github.com/gclinian/org-agent/internal/domain"
 	"github.com/gclinian/org-agent/internal/ports"
 )
@@ -24,8 +25,9 @@ func NewCRM(pool *pgxpool.Pool) *CRM {
 	return &CRM{pool: pool}
 }
 
-// SearchQuotes implements ports.CRMGateway. The customer filter is a
-// case-insensitive substring match (no wildcards); an empty Customer
+// SearchQuotes implements ports.CRMGateway. The customer filter, cleaned by
+// domain.CleanText first, is a case-insensitive substring match (no
+// wildcards); an empty Customer
 // matches every quotation. A Limit of zero or less means no limit. Ties on
 // QuoteDate are broken by ascending ID.
 func (c *CRM) SearchQuotes(ctx context.Context, q domain.QuoteQuery) ([]domain.Quote, error) {
@@ -41,7 +43,7 @@ func (c *CRM) SearchQuotes(ctx context.Context, q domain.QuoteQuery) ([]domain.Q
 		  AND ($2::timestamptz IS NULL OR quote_date >= $2)
 		  AND ($3::timestamptz IS NULL OR quote_date <= $3)
 		ORDER BY quote_date DESC, id COLLATE "C"
-		LIMIT $4`, q.Customer, nullTime(q.From), nullTime(q.To), limit)
+		LIMIT $4`, sanitize.Text(q.Customer), nullTime(q.From), nullTime(q.To), limit)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: search quotes: %w", err)
 	}

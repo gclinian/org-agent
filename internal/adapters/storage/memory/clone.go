@@ -110,6 +110,7 @@ func cloneTask(t *domain.Task) *domain.Task {
 	v.ReportDeliveredAt = cloneTimePtr(t.ReportDeliveredAt)
 	v.ClosureNotifiedAt = cloneTimePtr(t.ClosureNotifiedAt)
 	v.DeliveryFailedSince = cloneTimePtr(t.DeliveryFailedSince)
+	v.ClosureClaimedUntil = cloneTimePtr(t.ClosureClaimedUntil)
 	v.ClosedAt = cloneTimePtr(t.ClosedAt)
 	return &v
 }

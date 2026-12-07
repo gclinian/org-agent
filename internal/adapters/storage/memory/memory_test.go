@@ -75,7 +75,7 @@ func richTask() *domain.Task {
 			{ID: "c1", Name: "n", Extra: json.RawMessage(`{"sig":"s"}`)},
 		}}},
 		Result:            &domain.TaskResult{Actions: []domain.ActionResult{{Tool: "t", Output: json.RawMessage(`{"ok":true}`)}}},
-		ReportDeliveredAt: &now, DeliveryFailedSince: &now,
+		ReportDeliveredAt: &now, DeliveryFailedSince: &now, DeliveryFailures: 2, ClosureClaimedUntil: &lease,
 		CreatedAt: now, UpdatedAt: now,
 	}
 }
@@ -97,6 +97,9 @@ func scribble(t *domain.Task) {
 	if t.DeliveryFailedSince != nil {
 		*t.DeliveryFailedSince = time.Time{}
 	}
+	if t.ClosureClaimedUntil != nil {
+		*t.ClosureClaimedUntil = time.Time{}
+	}
 	t.Result.Actions[0].Output[1] = 'X'
 	if t.LeaseExpiresAt != nil {
 		*t.LeaseExpiresAt = time.Time{}
@@ -113,6 +116,7 @@ func assertPristine(t *testing.T, got *domain.Task) {
 		got.Draft.AlternativeSlots[0].Start.Equal(want.Draft.AlternativeSlots[0].Start) &&
 		got.ReportDeliveredAt.Equal(*want.ReportDeliveredAt) && got.DeliveryFailedSince.Equal(*want.DeliveryFailedSince) &&
 		string(got.Result.Actions[0].Output) == `{"ok":true}` &&
+		(got.ClosureClaimedUntil == nil || got.ClosureClaimedUntil.Equal(*want.ClosureClaimedUntil)) &&
 		(got.LeaseExpiresAt == nil || got.LeaseExpiresAt.Equal(*want.LeaseExpiresAt))
 	if !ok {
 		t.Fatalf("stored task was modified through an alias: %+v", got)
@@ -291,6 +295,7 @@ func TestCancelledContext(t *testing.T) {
 	errs["MarkClosureNotified"] = b.Tasks.MarkClosureNotified(ctx, "x", now)
 	errs["MarkReportDelivered"] = b.Tasks.MarkReportDelivered(ctx, "x", now)
 	_, errs["RecordDeliveryFailure"] = b.Tasks.RecordDeliveryFailure(ctx, "x", now)
+	_, errs["ClaimClosure"] = b.Tasks.ClaimClosure(ctx, "x", now, time.Minute)
 	_, errs["List"] = b.Tasks.List(ctx, ports.TaskFilter{})
 	_, errs["ListNeedingAttention"] = b.Tasks.ListNeedingAttention(ctx, now, time.Minute, 1)
 	errs["AppendEvent"] = b.Tasks.AppendEvent(ctx, domain.TaskEvent{TaskID: "x"})
@@ -303,9 +308,12 @@ func TestCancelledContext(t *testing.T) {
 	_, errs["Record"] = b.Inbox.Record(ctx, domain.IncomingEvent{ID: "e", Channel: domain.ChannelMock}, now)
 	errs["MarkProcessed"] = b.Inbox.MarkProcessed(ctx, domain.ChannelMock, "e", now)
 	_, errs["ClaimStale"] = b.Inbox.ClaimStale(ctx, now, time.Minute, 1)
+	_, errs["StartProcessing"] = b.Inbox.StartProcessing(ctx, domain.ChannelMock, "e", now)
+	errs["Release"] = b.Inbox.Release(ctx, domain.ChannelMock, "e")
 	_, errs["Purge"] = b.Inbox.Purge(ctx, now)
 	errs["AppendTurns"] = b.Conversations.AppendTurns(ctx, domain.ConversationTurn{EmployeeID: demodata.EmpBoss, Role: domain.ChatRoleUser})
 	_, errs["RecentTurns"] = b.Conversations.RecentTurns(ctx, demodata.EmpBoss, time.Time{}, 1)
+	_, errs["Conversations.Purge"] = b.Conversations.Purge(ctx, now)
 	_, errs["SearchQuotes"] = b.CRM.SearchQuotes(ctx, domain.QuoteQuery{})
 	_, errs["ListMeetings"] = b.Calendar.ListMeetings(ctx, demodata.EmpXiaoming, now, now.Add(time.Hour))
 	_, _, errs["CreateMeeting"] = b.Calendar.CreateMeeting(ctx, domain.Meeting{OwnerID: "x", Start: now, End: now.Add(time.Hour)})

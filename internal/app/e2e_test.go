@@ -73,14 +73,15 @@ func (c *testClock) Set(t time.Time) {
 
 // harness is one fully wired application behind a real HTTP server.
 type harness struct {
-	t     *testing.T
-	app   *app.App
-	mock  *mock.Adapter
-	url   string
-	loc   *time.Location
-	now   time.Time
-	clock *testClock
-	dbURL string // empty with the memory backend
+	t      *testing.T
+	app    *app.App
+	server *httptest.Server
+	mock   *mock.Adapter
+	url    string
+	loc    *time.Location
+	now    time.Time
+	clock  *testClock
+	dbURL  string // empty with the memory backend
 }
 
 // harnessOptions adjust one harness.
@@ -193,7 +194,7 @@ func newHarness(t *testing.T, backend string, opts ...harnessOption) *harness {
 	if a.MockChannel == nil {
 		t.Fatal("mock channel is not enabled")
 	}
-	return &harness{t: t, app: a, mock: a.MockChannel, url: srv.URL, loc: cfg.Location, now: now, clock: clock, dbURL: env["DATABASE_URL"]}
+	return &harness{t: t, app: a, server: srv, mock: a.MockChannel, url: srv.URL, loc: cfg.Location, now: now, clock: clock, dbURL: env["DATABASE_URL"]}
 }
 
 // addEmployee adds e to the organisation and, when mockID is not empty,
@@ -358,6 +359,32 @@ func (h *harness) waitStatus(id string, status domain.TaskStatus) *domain.Task {
 	}
 }
 
+// waitEvents polls until the task's audit log holds at least n events of
+// type typ.
+func (h *harness) waitEvents(taskID, typ string, n int) {
+	h.t.Helper()
+	deadline := time.Now().Add(stepTimeout)
+	for {
+		events, err := h.app.Tasks.ListEvents(context.Background(), taskID)
+		if err != nil {
+			h.t.Fatalf("list events: %v", err)
+		}
+		got := 0
+		for _, e := range events {
+			if e.Type == typ {
+				got++
+			}
+		}
+		if got >= n {
+			return
+		}
+		if time.Now().After(deadline) {
+			h.t.Fatalf("task %s has %d %s events, want %d\n%s", taskID, got, typ, n, h.dump())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // agentMeetings returns the meetings an agent created for owner on the given day.
 func (h *harness) agentMeetings(ownerID string, day time.Time) []domain.Meeting {
 	h.t.Helper()
@@ -420,7 +447,12 @@ func countKind(records []mock.Record, kind domain.MessageKind) int {
 // meeting written to the calendar → structured report to the boss → and
 // duplicate / stale clicks change nothing.
 func TestFullApprovalLoop(t *testing.T) {
-	forEachBackend(t, func(t *testing.T, h *harness) {
+	onEachBackend(t, func(t *testing.T, backend string) {
+		// Card sends are acknowledged late, so a click can arrive before the
+		// delivery is recorded unless the scenario waits for the record.
+		h := newHarness(t, backend, withWrapChannel(func(a ports.ChannelAdapter) ports.ChannelAdapter {
+			return slowCardAck{a}
+		}))
 		ctx := context.Background()
 		nextWed := time.Date(2026, 12, 16, 14, 0, 0, 0, h.loc)
 		nextThu := time.Date(2026, 12, 17, 10, 0, 0, 0, h.loc)
@@ -479,7 +511,10 @@ func TestFullApprovalLoop(t *testing.T) {
 			t.Fatalf("meeting created before approval: %+v", got)
 		}
 
-		// 3. The subordinate rejects, then types what to change.
+		// 3. The subordinate rejects, then types what to change. The card
+		//    reaches the outbox just before its delivery is recorded; wait
+		//    for the record so the audit log below has a defined order.
+		h.waitEvents(card.TaskID, domain.TaskEventCardSent, 1)
 		h.click(xiaoming, rejectV1)
 		prompt := h.wait(xiaoming, first.Seq, "the feedback prompt", isKind(domain.MessageText))
 		h.waitStatus(card.TaskID, domain.StatusRevisionRequested)
@@ -516,6 +551,7 @@ func TestFullApprovalLoop(t *testing.T) {
 		approveV2 := mustAction(t, revised, domain.ActionApprove)
 
 		// 5. A click on the OUTDATED first card must not approve anything.
+		h.waitEvents(card.TaskID, domain.TaskEventCardSent, 2)
 		h.click(xiaoming, approveV1)
 		stale := h.wait(xiaoming, second.Seq, "the stale-card notice", isKind(domain.MessageText))
 		if got := h.task(card.TaskID); got.Status != domain.StatusWaitingApproval {
@@ -729,6 +765,18 @@ func countString(list []string, want string) int {
 		}
 	}
 	return n
+}
+
+// slowCardAck returns from an approval card's send a moment after the
+// channel took it, as a platform API that answers slowly does.
+type slowCardAck struct{ ports.ChannelAdapter }
+
+func (s slowCardAck) SendMessage(ctx context.Context, to string, msg domain.OutboundMessage) error {
+	err := s.ChannelAdapter.SendMessage(ctx, to, msg)
+	if msg.Kind == domain.MessageApprovalCard {
+		time.Sleep(150 * time.Millisecond)
+	}
+	return err
 }
 
 // assertSubsequence checks that want appears in got in order (not necessarily

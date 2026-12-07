@@ -28,8 +28,9 @@ func TestNewValidatesDependencies(t *testing.T) {
 		ReconcileBatch: DefaultReconcileBatch, RecentTasks: DefaultRecentTasks,
 		IncomingGrace: DefaultIncomingGrace, MaxIncomingDeliveries: DefaultMaxIncomingDeliveries,
 		InboxRetention: DefaultInboxRetention, DeliveryTimeout: DefaultDeliveryTimeout,
-		FeedbackWindow: DefaultFeedbackWindow, ConversationWindow: DefaultConversationWindow,
-		ConversationTurns: DefaultConversationTurns,
+		MinDeliveryAttempts: DefaultMinDeliveryAttempts,
+		FeedbackWindow:      DefaultFeedbackWindow, ConversationWindow: DefaultConversationWindow,
+		ConversationTurns: DefaultConversationTurns, ConversationRetention: DefaultConversationRetention,
 	}
 	if o.cfg != want || o.log == nil {
 		t.Fatalf("defaults = %+v", o.cfg)

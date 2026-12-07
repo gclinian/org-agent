@@ -9,12 +9,15 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gclinian/org-agent/internal/adapters/storage/sanitize"
 	"github.com/gclinian/org-agent/internal/domain"
 	"github.com/gclinian/org-agent/internal/ports"
 )
 
 // EventInbox is an in-memory ports.EventInbox. It is safe for concurrent
-// use; events are deep-copied on the way in and out. Records are kept until
+// use; events are deep-copied on the way in and out. Like the PostgreSQL
+// inbox it stores the event cleaned by sanitize.Event, and cleans the event
+// IDs it is given, so both return the same thing. Records are kept until
 // Purge removes them.
 type EventInbox struct {
 	mu      sync.Mutex
@@ -24,6 +27,11 @@ type EventInbox struct {
 type inboxKey struct {
 	channel domain.ChannelType
 	eventID string
+}
+
+// keyOf returns the key an event with this channel and ID is stored under.
+func keyOf(channel domain.ChannelType, eventID string) inboxKey {
+	return inboxKey{domain.ChannelType(sanitize.Text(string(channel))), sanitize.Text(eventID)}
 }
 
 // inboxRecord is one stored event and its processing state.
@@ -50,6 +58,7 @@ func (b *EventInbox) Record(ctx context.Context, ev domain.IncomingEvent, now ti
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	ev = sanitize.Event(ev)
 	if ev.ID == "" {
 		return false, fmt.Errorf("memory: record %s event: %w", ev.Channel, errEmptyEventID)
 	}
@@ -71,9 +80,45 @@ func (b *EventInbox) MarkProcessed(ctx context.Context, channel domain.ChannelTy
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if r, ok := b.records[inboxKey{channel, eventID}]; ok && r.processedAt == nil {
+	if r, ok := b.records[keyOf(channel, eventID)]; ok && r.processedAt == nil {
 		r.processedAt = &now
 	}
+	return nil
+}
+
+// StartProcessing implements ports.EventInbox.
+func (b *EventInbox) StartProcessing(ctx context.Context, channel domain.ChannelType, eventID string, now time.Time) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	r, ok := b.records[keyOf(channel, eventID)]
+	if !ok {
+		return true, nil
+	}
+	if r.processedAt != nil {
+		return false, nil
+	}
+	r.handedOutAt = now
+	return true, nil
+}
+
+// Release implements ports.EventInbox. The event becomes due at once
+// because its hand-out time is moved back to when it was received, which
+// is never later than the hand-out ClaimStale replaced.
+func (b *EventInbox) Release(ctx context.Context, channel domain.ChannelType, eventID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	r, ok := b.records[keyOf(channel, eventID)]
+	if !ok || r.processedAt != nil {
+		return nil
+	}
+	r.deliveries = max(r.deliveries-1, 1)
+	r.handedOutAt = r.receivedAt
 	return nil
 }
 

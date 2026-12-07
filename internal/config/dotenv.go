@@ -63,8 +63,20 @@ func parseDotEnvLine(line string) (key, value string, ok bool, err error) {
 		return "", "", false, fmt.Errorf("expected KEY=VALUE, got %q", line)
 	}
 	value = strings.TrimSpace(value)
-	if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
-		return key, value[1 : len(value)-1], true, nil
+	if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') {
+		// A quoted value ends at its closing quote; only white space or a
+		// comment may follow (KEY="value"  # note), as in Docker Compose.
+		if end := strings.IndexByte(value[1:], value[0]); end >= 0 {
+			rest := strings.TrimSpace(value[end+2:])
+			if rest == "" || strings.HasPrefix(rest, "#") {
+				return key, value[1 : end+1], true, nil
+			}
+		}
+		// Quotes inside the value (KEY="say "hi""): the outermost pair is
+		// the delimiter.
+		if value[len(value)-1] == value[0] {
+			return key, value[1 : len(value)-1], true, nil
+		}
 	}
 	// Unquoted values may carry a trailing comment: KEY=value # note. A value
 	// that starts with "#" is a comment after an empty value (KEY=  # note),

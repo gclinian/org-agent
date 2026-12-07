@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gclinian/org-agent/internal/adapters/storage/sanitize"
 	"github.com/gclinian/org-agent/internal/domain"
 	"github.com/gclinian/org-agent/internal/ports"
 )
@@ -114,8 +115,8 @@ func (c *Calendar) ListMeetings(ctx context.Context, ownerID string, from, to ti
 	return out, nil
 }
 
-// CreateMeeting implements ports.CalendarGateway. An empty Source becomes
-// agent. A meeting without an owner, or whose End is not after its Start, is
+// CreateMeeting implements ports.CalendarGateway. Text a model chose is
+// cleaned first (sanitize.Meeting). An empty Source becomes agent. A meeting without an owner, or whose End is not after its Start, is
 // rejected; so is an explicit ID that already exists (ErrConflict).
 func (c *Calendar) CreateMeeting(ctx context.Context, m domain.Meeting) (domain.Meeting, bool, error) {
 	if err := ctx.Err(); err != nil {
@@ -127,7 +128,7 @@ func (c *Calendar) CreateMeeting(ctx context.Context, m domain.Meeting) (domain.
 	if !m.End.After(m.Start) {
 		return domain.Meeting{}, false, fmt.Errorf("memory: create meeting: end %v is not after start %v", m.End, m.Start)
 	}
-	m = cloneMeeting(m)
+	m = cloneMeeting(sanitize.Meeting(m))
 	if m.Source == "" {
 		m.Source = domain.MeetingSourceAgent
 	}

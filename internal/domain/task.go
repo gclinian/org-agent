@@ -98,12 +98,34 @@ func (s TaskStatus) Label() string {
 	}
 }
 
-// Feedback is one round of reviewer feedback on a draft revision.
+// FeedbackSource says who a Feedback entry comes from.
+type FeedbackSource string
+
+const (
+	// FeedbackFromAssignee is feedback the assignee typed after rejecting a
+	// draft. It is the zero value, so entries stored before the field existed
+	// read as the assignee's.
+	FeedbackFromAssignee FeedbackSource = ""
+	// FeedbackFromSystem is a notice the service wrote itself: the assignee
+	// APPROVED the draft, but its planned action could no longer be carried
+	// out (the slot was taken, or already past), so the draft has to be
+	// redone. Agents and cards must not present it as the assignee's opinion.
+	FeedbackFromSystem FeedbackSource = "system"
+)
+
+// Feedback is one reason to redo a draft revision: the reviewer's feedback,
+// or a notice from the service itself (see Source).
 type Feedback struct {
 	Revision int       `json:"revision"`
 	Text     string    `json:"text"`
 	At       time.Time `json:"at"`
+	// Source is who wrote Text; empty means the assignee.
+	Source FeedbackSource `json:"source,omitempty"`
 }
+
+// FromSystem reports whether the entry is a notice from the service, not
+// something the assignee wrote.
+func (f Feedback) FromSystem() bool { return f.Source == FeedbackFromSystem }
 
 // Task is a unit of work a supervisor hands to a subordinate's agent.
 // Everything an agent needs to resume it lives here, so the service itself
@@ -150,6 +172,15 @@ type Task struct {
 	// deliveries work. It is cleared by a successful delivery and by every
 	// status change, and bounds how long delivery is retried.
 	DeliveryFailedSince *time.Time `json:"delivery_failed_since,omitempty"`
+	// DeliveryFailures counts the failed deliveries of the current run. It is
+	// zero exactly when DeliveryFailedSince is nil. Delivery is given up only
+	// after it failed for long enough AND often enough, so two isolated
+	// failures on either side of a downtime are not mistaken for an outage.
+	DeliveryFailures int `json:"delivery_failures,omitempty"`
+	// ClosureClaimedUntil is set while one worker is sending the closing
+	// messages of a terminal task, so that two workers (or replicas) never
+	// send them at the same time. A claim that is not released expires.
+	ClosureClaimedUntil *time.Time `json:"closure_claimed_until,omitempty"`
 	CreatedAt           time.Time  `json:"created_at"`
 	UpdatedAt           time.Time  `json:"updated_at"`
 	ClosedAt            *time.Time `json:"closed_at,omitempty"`

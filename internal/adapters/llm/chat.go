@@ -24,6 +24,8 @@ type chatRequestWire struct {
 	ToolChoice  string        `json:"tool_choice,omitempty"`
 	Temperature *float64      `json:"temperature,omitempty"`
 	MaxTokens   int           `json:"max_tokens,omitempty"`
+	// ReasoningEffort is Config.ReasoningEffort, omitted when empty.
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 // messageWire always carries "content": a string, or null for an assistant
@@ -159,10 +161,11 @@ func (c *Client) buildChatRequest(req ports.ChatRequest) (*chatRequestWire, erro
 		return nil, fmt.Errorf("llm: chat: MaxTokens must not be negative, got %d", req.MaxTokens)
 	}
 	wire := &chatRequestWire{
-		Model:       c.model,
-		Messages:    make([]messageWire, 0, len(req.Messages)),
-		Temperature: req.Temperature,
-		MaxTokens:   req.MaxTokens,
+		Model:           c.model,
+		Messages:        make([]messageWire, 0, len(req.Messages)),
+		Temperature:     req.Temperature,
+		MaxTokens:       req.MaxTokens,
+		ReasoningEffort: c.effort,
 	}
 	if req.Model != "" {
 		wire.Model = req.Model

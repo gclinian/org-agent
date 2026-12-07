@@ -153,4 +153,34 @@ func runConversations(t *testing.T, factory Factory) {
 			}
 		}
 	})
+
+	t.Run("Purge", func(t *testing.T) {
+		b := factory(t)
+		cutoff := t0
+		appendTurns(t, b,
+			turn(boss, domain.ChatRoleUser, "old", cutoff.Add(-time.Hour)),
+			turn(boss, domain.ChatRoleAssistant, "just before", cutoff.Add(-time.Microsecond)),
+			turn(boss, domain.ChatRoleUser, "at cutoff", cutoff),
+			turn(boss, domain.ChatRoleAssistant, "after", cutoff.Add(time.Minute)),
+		)
+		appendTurns(t, b,
+			turn(demodata.EmpMeiling, domain.ChatRoleUser, "meiling old", cutoff.Add(-24*time.Hour)),
+			turn(demodata.EmpMeiling, domain.ChatRoleUser, "meiling new", cutoff.Add(time.Second)),
+		)
+		if n, err := b.Conversations.Purge(t.Context(), cutoff.Add(-48*time.Hour)); err != nil || n != 0 {
+			t.Fatalf("Purge(-48h) = %d, %v; want 0", n, err)
+		}
+		if n, err := b.Conversations.Purge(t.Context(), cutoff); err != nil || n != 3 {
+			t.Fatalf("Purge(cutoff) = %d, %v; want 3", n, err)
+		}
+		// A turn exactly at the cutoff is kept.
+		expect(t, recent(t, b, boss, time.Time{}, 0), "at cutoff", "after")
+		expect(t, recent(t, b, demodata.EmpMeiling, time.Time{}, 0), "meiling new")
+		if n, err := b.Conversations.Purge(t.Context(), cutoff); err != nil || n != 0 {
+			t.Fatalf("second Purge(cutoff) = %d, %v; want 0", n, err)
+		}
+		// The log keeps working after a purge.
+		appendTurns(t, b, turn(boss, domain.ChatRoleUser, "again", cutoff.Add(2*time.Minute)))
+		expect(t, recent(t, b, boss, time.Time{}, 0), "at cutoff", "after", "again")
+	})
 }

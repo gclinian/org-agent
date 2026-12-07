@@ -110,3 +110,25 @@ func TestIdempotencyKeyIsShown(t *testing.T) {
 		t.Fatalf("output = %q", out.String())
 	}
 }
+
+// TestNotFoundExplainsWhyTheMockChannelIsOff: a 404 names the real causes
+// (LINE configured or production) and both ways out, not only
+// MOCK_CHANNEL_ENABLED, which on its own makes a LINE-configured server
+// refuse to start.
+func TestNotFoundExplainsWhyTheMockChannelIsOff(t *testing.T) {
+	for _, k := range []string{"MOCK_CHANNEL_TOKEN", "HTTP_ADDR", "ORG_AGENT_URL"} {
+		unsetEnv(t, k)
+	}
+	t.Chdir(t.TempDir())
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	err := run(context.Background(), []string{"-url", srv.URL, "outbox"}, strings.NewReader(""), io.Discard)
+	if err == nil {
+		t.Fatal("outbox against a server without the mock channel succeeded")
+	}
+	for _, want := range []string{"404", "LINE", "APP_ENV=production", "make run-offline", "MOCK_CHANNEL_ENABLED=true", "MOCK_CHANNEL_TOKEN"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("404 message lacks %q:\n%s", want, err)
+		}
+	}
+}

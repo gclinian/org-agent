@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/gclinian/org-agent/internal/adapters/storage/sanitize"
 	"github.com/gclinian/org-agent/internal/domain"
 	"github.com/gclinian/org-agent/internal/ports"
 )
@@ -19,6 +20,10 @@ import (
 // EventInbox is the PostgreSQL ports.EventInbox over the inbound_events
 // table. Each row holds the event as JSON (payload) and its processing
 // state. Records are kept until Purge removes them.
+//
+// The event is stored cleaned by sanitize.Event (PostgreSQL rejects NUL and
+// invalid UTF-8 in jsonb), and every method cleans the event ID it is given
+// the same way, so the memory inbox and this one behave alike.
 //
 // Rows without a payload were written by a replica on a version before
 // migration 0003 (during a rolling deploy): that replica processes them
@@ -42,6 +47,7 @@ var errEmptyEventID = errors.New("event has no id")
 // Record implements ports.EventInbox. Concurrent calls for one event are
 // arbitrated by the primary key: exactly one of them reports first.
 func (b *EventInbox) Record(ctx context.Context, ev domain.IncomingEvent, now time.Time) (bool, error) {
+	ev = sanitize.Event(ev)
 	if ev.ID == "" {
 		return false, fmt.Errorf("postgres: record %s event: %w", ev.Channel, errEmptyEventID)
 	}
@@ -62,11 +68,58 @@ func (b *EventInbox) Record(ctx context.Context, ev domain.IncomingEvent, now ti
 // MarkProcessed implements ports.EventInbox. The first processing time is
 // kept.
 func (b *EventInbox) MarkProcessed(ctx context.Context, channel domain.ChannelType, eventID string, now time.Time) error {
+	channel, eventID = cleanKey(channel, eventID)
 	if _, err := b.pool.Exec(ctx, `
 		UPDATE inbound_events SET processed_at = $3
 		WHERE channel_type = $1 AND event_id = $2 AND processed_at IS NULL`,
 		string(channel), eventID, now); err != nil {
 		return fmt.Errorf("postgres: mark %s event %s processed: %w", channel, eventID, err)
+	}
+	return nil
+}
+
+// cleanKey cleans a (channel, event ID) pair like sanitize.Event does.
+func cleanKey(channel domain.ChannelType, eventID string) (domain.ChannelType, string) {
+	return domain.ChannelType(sanitize.Text(string(channel))), sanitize.Text(eventID)
+}
+
+// StartProcessing implements ports.EventInbox. The stamp is a conditional
+// UPDATE, which waits for a concurrent MarkProcessed and re-checks the row
+// after it; only when it changed nothing is the row looked up, in a fresh
+// statement that sees every completed MarkProcessed, to tell a processed
+// event from an unknown one.
+func (b *EventInbox) StartProcessing(ctx context.Context, channel domain.ChannelType, eventID string, now time.Time) (bool, error) {
+	channel, eventID = cleanKey(channel, eventID)
+	tag, err := b.pool.Exec(ctx, `
+		UPDATE inbound_events SET handed_out_at = $3
+		WHERE channel_type = $1 AND event_id = $2 AND processed_at IS NULL`,
+		string(channel), eventID, now)
+	if err != nil {
+		return false, fmt.Errorf("postgres: start processing %s event %s: %w", channel, eventID, err)
+	}
+	if tag.RowsAffected() == 1 {
+		return true, nil
+	}
+	var processed bool
+	if err := b.pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM inbound_events
+		               WHERE channel_type = $1 AND event_id = $2 AND processed_at IS NOT NULL)`,
+		string(channel), eventID).Scan(&processed); err != nil {
+		return false, fmt.Errorf("postgres: start processing %s event %s: %w", channel, eventID, err)
+	}
+	return !processed, nil
+}
+
+// Release implements ports.EventInbox. The event becomes due at once
+// because its hand-out time is moved back to when it was received, which
+// is never later than the hand-out ClaimStale replaced.
+func (b *EventInbox) Release(ctx context.Context, channel domain.ChannelType, eventID string) error {
+	channel, eventID = cleanKey(channel, eventID)
+	if _, err := b.pool.Exec(ctx, `
+		UPDATE inbound_events SET deliveries = GREATEST(deliveries - 1, 1), handed_out_at = received_at
+		WHERE channel_type = $1 AND event_id = $2 AND processed_at IS NULL`,
+		string(channel), eventID); err != nil {
+		return fmt.Errorf("postgres: release %s event %s: %w", channel, eventID, err)
 	}
 	return nil
 }

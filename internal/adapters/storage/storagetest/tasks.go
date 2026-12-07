@@ -129,6 +129,7 @@ func runTasks(t *testing.T, factory Factory) {
 		waiting.Transcript = sampleTranscript()
 		waiting.CardDeliveredRevision = 1
 		waiting.DeliveryFailedSince = &failing
+		waiting.DeliveryFailures = 3
 		waiting.UpdatedAt = base.Add(15 * time.Minute)
 
 		inProgress := newTask(domain.StatusInProgress, base.Add(time.Minute))
@@ -155,6 +156,8 @@ func runTasks(t *testing.T, factory Factory) {
 		failed.ClosedAt = &closed
 		failed.ReportDeliveredAt = &reported
 		failed.DeliveryFailedSince = &failing
+		failed.DeliveryFailures = 1
+		failed.ClosureClaimedUntil = &lease
 		failed.UpdatedAt = closed
 
 		for _, task := range []*domain.Task{waiting, inProgress, completed, failed} {

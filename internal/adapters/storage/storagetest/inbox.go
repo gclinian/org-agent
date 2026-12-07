@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -294,6 +296,201 @@ func runInbox(t *testing.T, factory Factory) {
 				if n != 1 {
 					t.Fatalf("round %d: %s claimed %d times, want once", round, id, n)
 				}
+			}
+		}
+	})
+
+	start := func(t *testing.T, b Backend, ch domain.ChannelType, id string, now time.Time, want bool) {
+		t.Helper()
+		proceed, err := b.Inbox.StartProcessing(t.Context(), ch, id, now)
+		if err != nil || proceed != want {
+			t.Fatalf("StartProcessing(%s, %q) = %v, %v; want %v", ch, id, proceed, err, want)
+		}
+	}
+	release := func(t *testing.T, b Backend, ch domain.ChannelType, id string) {
+		t.Helper()
+		if err := b.Inbox.Release(t.Context(), ch, id); err != nil {
+			t.Fatalf("Release(%s, %q): %v", ch, id, err)
+		}
+	}
+
+	t.Run("StartProcessing", func(t *testing.T) {
+		b := factory(t)
+		record(t, b, incoming(domain.ChannelLINE, "e1"), t0, true)
+		record(t, b, incoming(domain.ChannelLINE, "e2"), t0, true)
+
+		// A worker starts on e1 at +4m: ClaimStale must leave it alone until
+		// staleAfter has passed since then, while e2 is due at +5m.
+		start(t, b, domain.ChannelLINE, "e1", t0.Add(4*time.Minute), true)
+		expectClaim(t, claim(t, b, t0.Add(stale), stale, 0), []string{"e2"}, []int{2})
+		expectClaim(t, claim(t, b, t0.Add(4*time.Minute+stale-time.Second), stale, 0), nil, nil)
+		// Deliveries was not changed by StartProcessing.
+		expectClaim(t, claim(t, b, t0.Add(4*time.Minute+stale), stale, 0), []string{"e1"}, []int{2})
+
+		// A processed event: the copy is stale and must be dropped.
+		if err := b.Inbox.MarkProcessed(t.Context(), domain.ChannelLINE, "e2", t0.Add(10*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		start(t, b, domain.ChannelLINE, "e2", t0.Add(11*time.Minute), false)
+		start(t, b, domain.ChannelSlack, "e2", t0.Add(11*time.Minute), true) // another channel: unknown
+		// The refusal stamped nothing: e2 stays processed.
+		expectClaim(t, claim(t, b, t0.Add(time.Hour), stale, 0), []string{"e1"}, []int{3})
+
+		// An event that was never recorded may proceed, and nothing is stored.
+		start(t, b, domain.ChannelLINE, "never-recorded", t0, true)
+		expectClaim(t, claim(t, b, t0.Add(2*time.Hour), stale, 0), []string{"e1"}, []int{4})
+		record(t, b, incoming(domain.ChannelLINE, "never-recorded"), t0.Add(2*time.Hour), true)
+	})
+
+	t.Run("Release", func(t *testing.T) {
+		b := factory(t)
+		record(t, b, incoming(domain.ChannelLINE, "e1"), t0, true)
+		record(t, b, incoming(domain.ChannelLINE, "e2"), t0.Add(time.Minute), true)
+		now := t0.Add(time.Hour)
+		expectClaim(t, claim(t, b, now, stale, 0), []string{"e1", "e2"}, []int{2, 2})
+
+		// The re-publish of e1 failed: it is due again at once, as if the
+		// claim had not happened.
+		release(t, b, domain.ChannelLINE, "e1")
+		expectClaim(t, claim(t, b, now, stale, 0), []string{"e1"}, []int{2})
+		// Released twice in a row (two failed re-publishes): never below 1.
+		release(t, b, domain.ChannelLINE, "e1")
+		release(t, b, domain.ChannelLINE, "e1")
+		release(t, b, domain.ChannelLINE, "e1")
+		expectClaim(t, claim(t, b, now, stale, 0), []string{"e1"}, []int{2})
+
+		// Processed and unknown events are ignored.
+		if err := b.Inbox.MarkProcessed(t.Context(), domain.ChannelLINE, "e2", now); err != nil {
+			t.Fatal(err)
+		}
+		release(t, b, domain.ChannelLINE, "e2")
+		release(t, b, domain.ChannelLINE, "never-recorded")
+		release(t, b, domain.ChannelSlack, "e1")
+		expectClaim(t, claim(t, b, now.Add(time.Second), stale, 0), nil, nil)
+		start(t, b, domain.ChannelLINE, "e2", now, false)
+		record(t, b, incoming(domain.ChannelLINE, "never-recorded"), now, true)
+	})
+
+	// ReplicaMix runs several replicas that record, claim, start, release
+	// and finish the same events at once: once MarkProcessed has returned
+	// for an event, neither ClaimStale nor StartProcessing may hand it out
+	// again, and every event ends up processed exactly as recorded.
+	t.Run("ReplicaMix", func(t *testing.T) {
+		b := factory(t)
+		const (
+			events   = 24
+			replicas = 6
+			rounds   = 25
+		)
+		ids := make([]string, events)
+		for i := range ids {
+			ids[i] = fmt.Sprintf("mix-%02d", i)
+		}
+		var (
+			clock    atomic.Int64 // milliseconds after t0; every call gets a later instant
+			done     [events]atomic.Bool
+			firsts   [events]atomic.Int32
+			mu       sync.Mutex
+			failures []string
+		)
+		tick := func() time.Time { return t0.Add(time.Duration(clock.Add(1)) * time.Millisecond) }
+		index := map[string]int{}
+		for i, id := range ids {
+			index[id] = i
+		}
+		fail := func(format string, args ...any) {
+			mu.Lock()
+			defer mu.Unlock()
+			failures = append(failures, fmt.Sprintf(format, args...))
+		}
+		finish := func(id string) {
+			if err := b.Inbox.MarkProcessed(t.Context(), domain.ChannelLINE, id, tick()); err != nil {
+				fail("MarkProcessed(%s): %v", id, err)
+				return
+			}
+			done[index[id]].Store(true)
+		}
+		handle := func(r int, id string) {
+			wasDone := done[index[id]].Load()
+			proceed, err := b.Inbox.StartProcessing(t.Context(), domain.ChannelLINE, id, tick())
+			if err != nil {
+				fail("replica %d StartProcessing(%s): %v", r, id, err)
+				return
+			}
+			if proceed && wasDone {
+				fail("replica %d: StartProcessing let %s proceed after it was processed", r, id)
+			}
+			if proceed {
+				finish(id)
+			}
+		}
+		race(replicas, func(r int) {
+			for round := range rounds {
+				// Webhook (re)deliveries of every event to every replica.
+				for _, i := range []int{(r + round) % events, (r*7 + round*3) % events} {
+					first, err := b.Inbox.Record(t.Context(), incoming(domain.ChannelLINE, ids[i]), tick())
+					if err != nil {
+						fail("replica %d Record(%s): %v", r, ids[i], err)
+						continue
+					}
+					if first {
+						firsts[i].Add(1)
+						if (r+round)%3 == 0 {
+							handle(r, ids[i]) // processed straight from the webhook
+						}
+					}
+				}
+				var before [events]bool
+				for i := range done {
+					before[i] = done[i].Load()
+				}
+				claimed, err := b.Inbox.ClaimStale(t.Context(), tick(), 0, 4)
+				if err != nil {
+					fail("replica %d ClaimStale: %v", r, err)
+					continue
+				}
+				for k, e := range claimed {
+					if before[index[e.Event.ID]] {
+						fail("replica %d: ClaimStale handed out %s after it was processed", r, e.Event.ID)
+					}
+					switch (r + round + k) % 3 {
+					case 0: // the re-publish failed
+						if err := b.Inbox.Release(t.Context(), domain.ChannelLINE, e.Event.ID); err != nil {
+							fail("replica %d Release(%s): %v", r, e.Event.ID, err)
+						}
+					case 1: // a worker picks the copy up
+						handle(r, e.Event.ID)
+					default: // the copy is still queued somewhere
+					}
+				}
+			}
+		})
+		for _, f := range failures {
+			t.Error(f)
+		}
+		if t.Failed() {
+			return
+		}
+		// Drain: whatever is left is handed out once more and finished.
+		for _, e := range claim(t, b, t0.Add(24*time.Hour), 0, 0) {
+			if done[index[e.Event.ID]].Load() {
+				t.Fatalf("%s handed out after it was processed", e.Event.ID)
+			}
+			finish(e.Event.ID)
+		}
+		for _, e := range claim(t, b, t0.Add(48*time.Hour), 0, 0) {
+			t.Errorf("%s still handed out after everything was processed", e.Event.ID)
+		}
+		for i, id := range ids {
+			switch n := firsts[i].Load(); {
+			case n > 1:
+				t.Errorf("%s: %d Record calls reported a first sighting", id, n)
+			case n == 1 && !done[i].Load():
+				t.Errorf("%s was recorded but never processed", id)
+			default:
+				// A recorded event stays a duplicate; one never recorded in
+				// this run is new.
+				record(t, b, incoming(domain.ChannelLINE, id), t0.Add(72*time.Hour), n == 0)
 			}
 		}
 	})

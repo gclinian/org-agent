@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gclinian/org-agent/internal/adapters/storage/sanitize"
 	"github.com/gclinian/org-agent/internal/domain"
 	"github.com/gclinian/org-agent/internal/ports"
 )
@@ -41,7 +42,9 @@ var errEmptyFrom = errors.New("transition lists no from status")
 
 // Create implements ports.TaskRepository. An empty ID is replaced by a new
 // UUID, a zero CreatedAt by the current time, a zero UpdatedAt by CreatedAt
-// and an empty Status by DISPATCHED; the assigned values are written back
+// and an empty Status by DISPATCHED; DeliveryFailures is made consistent
+// with DeliveryFailedSince (see normalizeDeliveryFailures) and user and model
+// text is cleaned (package sanitize); the stored values are written back
 // into *task. Creating a second task with an existing ID is an ErrConflict.
 func (r *TaskRepository) Create(ctx context.Context, task *domain.Task) (bool, error) {
 	if err := ctx.Err(); err != nil {
@@ -51,35 +54,39 @@ func (r *TaskRepository) Create(ctx context.Context, task *domain.Task) (bool, e
 		return false, errors.New("memory: create task: nil task")
 	}
 
+	t := sanitize.Task(task)
+	normalizeDeliveryFailures(t)
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if task.DedupKey != "" {
-		if id, ok := r.byDedupKey[task.DedupKey]; ok {
+	if t.DedupKey != "" {
+		if id, ok := r.byDedupKey[t.DedupKey]; ok {
 			*task = *cloneTask(r.tasks[id])
 			return false, nil
 		}
 	}
-	if task.ID == "" {
-		task.ID = domain.NewID()
+	if t.ID == "" {
+		t.ID = domain.NewID()
 	}
-	if _, ok := r.tasks[task.ID]; ok {
-		return false, fmt.Errorf("memory: create task %s: id already exists: %w", task.ID, ports.ErrConflict)
+	if _, ok := r.tasks[t.ID]; ok {
+		return false, fmt.Errorf("memory: create task %s: id already exists: %w", t.ID, ports.ErrConflict)
 	}
-	if task.CreatedAt.IsZero() {
-		task.CreatedAt = time.Now()
+	if t.CreatedAt.IsZero() {
+		t.CreatedAt = time.Now()
 	}
-	if task.UpdatedAt.IsZero() {
-		task.UpdatedAt = task.CreatedAt
+	if t.UpdatedAt.IsZero() {
+		t.UpdatedAt = t.CreatedAt
 	}
-	if task.Status == "" {
-		task.Status = domain.StatusDispatched
+	if t.Status == "" {
+		t.Status = domain.StatusDispatched
 	}
 
-	r.tasks[task.ID] = cloneTask(task)
-	if task.DedupKey != "" {
-		r.byDedupKey[task.DedupKey] = task.ID
+	r.tasks[t.ID] = cloneTask(t)
+	if t.DedupKey != "" {
+		r.byDedupKey[t.DedupKey] = t.ID
 	}
+	*task = *t
 	return true, nil
 }
 
@@ -131,7 +138,7 @@ func (r *TaskRepository) Transition(ctx context.Context, tr ports.TaskTransition
 	}
 	if from != tr.To {
 		// A failed delivery belongs to the state it was attempted in.
-		next.DeliveryFailedSince = nil
+		clearDeliveryFailures(next)
 	}
 	next.UpdatedAt = tr.Now
 	if tr.To.Terminal() {
@@ -140,7 +147,7 @@ func (r *TaskRepository) Transition(ctx context.Context, tr ports.TaskTransition
 	}
 
 	if tr.Event != nil {
-		ev := cloneEvent(*tr.Event)
+		ev := cloneEvent(sanitize.TaskEvent(*tr.Event))
 		ev.TaskID = tr.TaskID
 		ev.From = from
 		ev.To = tr.To
@@ -151,24 +158,25 @@ func (r *TaskRepository) Transition(ctx context.Context, tr ports.TaskTransition
 	return cloneTask(next), nil
 }
 
+// applyPatch applies p to t, cleaning user and model text on the way in.
 func applyPatch(t *domain.Task, p ports.TaskPatch) {
 	if p.Draft != nil {
-		t.Draft = cloneDraft(p.Draft)
+		t.Draft = cloneDraft(sanitize.Draft(p.Draft))
 	}
 	if p.BumpRevision {
 		t.Revision++
 	}
 	if p.AppendFeedback != nil {
-		t.Feedback = append(t.Feedback, *p.AppendFeedback)
+		t.Feedback = append(t.Feedback, sanitize.Feedback(*p.AppendFeedback))
 	}
 	if p.SetTranscript {
-		t.Transcript = cloneTranscript(p.Transcript)
+		t.Transcript = cloneTranscript(sanitize.Transcript(p.Transcript))
 	}
 	if p.Result != nil {
-		t.Result = cloneResult(p.Result)
+		t.Result = cloneResult(sanitize.Result(p.Result))
 	}
 	if p.FailureReason != nil {
-		t.FailureReason = *p.FailureReason
+		t.FailureReason = sanitize.Text(*p.FailureReason)
 	}
 	switch {
 	case p.ResetAttempt:
@@ -272,13 +280,13 @@ func (r *TaskRepository) MarkCardDelivered(ctx context.Context, taskID string, r
 	if revision > t.CardDeliveredRevision {
 		t.CardDeliveredRevision = revision
 	}
-	t.DeliveryFailedSince = nil
+	clearDeliveryFailures(t)
 	return nil
 }
 
 // MarkReportDelivered implements ports.TaskRepository. The first recorded
-// time is kept; DeliveryFailedSince is cleared even when it was already set,
-// since a delivery just succeeded. It returns ErrNotFound for an unknown
+// time is kept; DeliveryFailedSince and DeliveryFailures are cleared even
+// when it was already set, since a delivery just succeeded. It returns ErrNotFound for an unknown
 // task and does not change UpdatedAt.
 func (r *TaskRepository) MarkReportDelivered(ctx context.Context, taskID string, at time.Time) error {
 	if err := ctx.Err(); err != nil {
@@ -293,11 +301,12 @@ func (r *TaskRepository) MarkReportDelivered(ctx context.Context, taskID string,
 	if t.ReportDeliveredAt == nil {
 		t.ReportDeliveredAt = &at
 	}
-	t.DeliveryFailedSince = nil
+	clearDeliveryFailures(t)
 	return nil
 }
 
-// RecordDeliveryFailure implements ports.TaskRepository.
+// RecordDeliveryFailure implements ports.TaskRepository. A failure that
+// starts a new run (DeliveryFailedSince unset) counts as the first one.
 func (r *TaskRepository) RecordDeliveryFailure(ctx context.Context, taskID string, at time.Time) (*domain.Task, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -311,13 +320,17 @@ func (r *TaskRepository) RecordDeliveryFailure(ctx context.Context, taskID strin
 	if t.DeliveryFailedSince == nil {
 		since := at
 		t.DeliveryFailedSince = &since
+		t.DeliveryFailures = 0
 	}
+	t.DeliveryFailures++
 	t.UpdatedAt = at
+	t.ClosureClaimedUntil = nil
 	return cloneTask(t), nil
 }
 
 // MarkClosureNotified implements ports.TaskRepository. The first recorded
-// time is kept and DeliveryFailedSince is cleared. It returns ErrNotFound
+// time is kept; DeliveryFailedSince, DeliveryFailures and the closure claim
+// are cleared. It returns ErrNotFound
 // for an unknown task and does not change UpdatedAt.
 func (r *TaskRepository) MarkClosureNotified(ctx context.Context, taskID string, at time.Time) error {
 	if err := ctx.Err(); err != nil {
@@ -332,8 +345,52 @@ func (r *TaskRepository) MarkClosureNotified(ctx context.Context, taskID string,
 	if t.ClosureNotifiedAt == nil {
 		t.ClosureNotifiedAt = &at
 	}
-	t.DeliveryFailedSince = nil
+	clearDeliveryFailures(t)
+	t.ClosureClaimedUntil = nil
 	return nil
+}
+
+// ClaimClosure implements ports.TaskRepository. A claim that ends at or
+// before now has expired.
+func (r *TaskRepository) ClaimClosure(ctx context.Context, taskID string, now time.Time, hold time.Duration) (*domain.Task, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t, ok := r.tasks[taskID]
+	if !ok {
+		return nil, fmt.Errorf("memory: claim closure of task %s: %w", taskID, ports.ErrNotFound)
+	}
+	switch {
+	case !t.Status.Terminal():
+		return nil, fmt.Errorf("memory: claim closure of task %s: status %s is not terminal: %w", taskID, t.Status, ports.ErrConflict)
+	case t.ClosureNotifiedAt != nil:
+		return nil, fmt.Errorf("memory: claim closure of task %s: already notified: %w", taskID, ports.ErrConflict)
+	case t.ClosureClaimedUntil != nil && t.ClosureClaimedUntil.After(now):
+		return nil, fmt.Errorf("memory: claim closure of task %s: claimed until %v: %w", taskID, *t.ClosureClaimedUntil, ports.ErrConflict)
+	}
+	until := now.Add(hold)
+	t.ClosureClaimedUntil = &until
+	return cloneTask(t), nil
+}
+
+// clearDeliveryFailures ends the current run of failed deliveries.
+func clearDeliveryFailures(t *domain.Task) {
+	t.DeliveryFailedSince = nil
+	t.DeliveryFailures = 0
+}
+
+// normalizeDeliveryFailures makes a task about to be created satisfy the
+// invariant of domain.Task: no failure count without a failure run, and a
+// run of at least one failure.
+func normalizeDeliveryFailures(t *domain.Task) {
+	switch {
+	case t.DeliveryFailedSince == nil:
+		t.DeliveryFailures = 0
+	case t.DeliveryFailures < 1:
+		t.DeliveryFailures = 1
+	}
 }
 
 // List implements ports.TaskRepository. "Newest first" means descending
@@ -420,7 +477,8 @@ func needsAttention(t *domain.Task, now, cutoff time.Time) bool {
 }
 
 // AppendEvent implements ports.TaskRepository. The repository assigns the
-// event ID; it returns ErrNotFound when the task does not exist.
+// event ID and cleans the type, actor and payload (package sanitize); it
+// returns ErrNotFound when the task does not exist.
 func (r *TaskRepository) AppendEvent(ctx context.Context, event domain.TaskEvent) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -433,7 +491,7 @@ func (r *TaskRepository) AppendEvent(ctx context.Context, event domain.TaskEvent
 	if _, ok := r.tasks[event.TaskID]; !ok {
 		return fmt.Errorf("memory: append event to task %s: %w", event.TaskID, ports.ErrNotFound)
 	}
-	r.appendEventLocked(cloneEvent(event))
+	r.appendEventLocked(cloneEvent(sanitize.TaskEvent(event)))
 	return nil
 }
 

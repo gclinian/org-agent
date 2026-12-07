@@ -29,13 +29,27 @@ type voiceResult struct {
 }
 
 // voiceEntry is one remembered voice message. done is closed once result
-// is final.
+// is final, or once the owner gave the entry up (released) without one.
 type voiceEntry struct {
-	id      string
-	expires time.Time
-	done    chan struct{}
-	result  voiceResult
+	id       string
+	expires  time.Time
+	done     chan struct{}
+	result   voiceResult
+	released bool
 }
+
+// waitOutcome is how waiting on a voiceEntry ended.
+type waitOutcome int
+
+const (
+	// waitDone: the owner published a result.
+	waitDone waitOutcome = iota
+	// waitReleased: the owner gave up without a result (it panicked or
+	// returned early); the waiter should claim the event again.
+	waitReleased
+	// waitTimedOut: the waiter's context ended first.
+	waitTimedOut
+)
 
 // voiceCache remembers, per webhook event ID, the voice messages this
 // process is transcribing or has recently transcribed.
@@ -67,8 +81,8 @@ func newVoiceCache(ttl time.Duration, size int, clock ports.Clock) *voiceCache {
 }
 
 // claim returns the live entry for id. owner is true when the caller created
-// it and must call finish; otherwise another call owns it and the caller may
-// wait on it. An empty id is never remembered: claim then returns a private
+// it and must call finish, or release when it cannot produce a result;
+// otherwise another call owns it and the caller may wait on it. An empty id is never remembered: claim then returns a private
 // entry with owner true.
 func (c *voiceCache) claim(id string) (entry *voiceEntry, owner bool) {
 	now := c.clock.Now()
@@ -90,20 +104,48 @@ func (c *voiceCache) claim(id string) (entry *voiceEntry, owner bool) {
 // finish publishes the owner's result and wakes every waiter.
 func (c *voiceCache) finish(e *voiceEntry, r voiceResult) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	e.result = r
-	c.mu.Unlock()
 	close(e.done)
 }
 
-// wait blocks until e is final or ctx ends.
-func (c *voiceCache) wait(ctx context.Context, e *voiceEntry) (voiceResult, bool) {
+// release gives up an entry its owner could not finish: it is forgotten,
+// so the next claim of the same ID starts afresh, and its waiters are woken
+// with waitReleased so that they transcribe for themselves. It is a no-op
+// on an entry that is already final or released.
+func (c *voiceCache) release(e *voiceEntry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	select {
+	case <-e.done:
+		return
+	default:
+	}
+	e.released = true
+	if c.entries[e.id] == e {
+		delete(c.entries, e.id)
+	}
+	for i, o := range c.order {
+		if o == e {
+			c.order = append(c.order[:i:i], c.order[i+1:]...)
+			break
+		}
+	}
+	close(e.done)
+}
+
+// wait blocks until e is final or released, or ctx ends.
+func (c *voiceCache) wait(ctx context.Context, e *voiceEntry) (voiceResult, waitOutcome) {
 	select {
 	case <-e.done:
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		return e.result, true
+		if e.released {
+			return voiceResult{}, waitReleased
+		}
+		return e.result, waitDone
 	case <-ctx.Done():
-		return voiceResult{}, false
+		return voiceResult{}, waitTimedOut
 	}
 }
 

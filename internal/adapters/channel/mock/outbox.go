@@ -132,6 +132,15 @@ func (a *Adapter) Reset() {
 // done, in which case it returns ctx's error. match runs without the
 // adapter's lock held, so it may call back into the adapter.
 func (a *Adapter) WaitFor(ctx context.Context, recipient string, afterSeq int64, match func(Record) bool) (Record, error) {
+	return a.waitFor(ctx, recipient, afterSeq, match, nil)
+}
+
+// errStopped is returned by waitFor when stop is closed before a match.
+var errStopped = errors.New("mock wait for message: stopped")
+
+// waitFor is WaitFor that also gives up with errStopped once stop (which
+// may be nil) is closed.
+func (a *Adapter) waitFor(ctx context.Context, recipient string, afterSeq int64, match func(Record) bool, stop <-chan struct{}) (Record, error) {
 	for {
 		a.mu.Lock()
 		candidates := a.collect(afterSeq, recipient)
@@ -151,6 +160,8 @@ func (a *Adapter) WaitFor(ctx context.Context, recipient string, afterSeq int64,
 		}
 		select {
 		case <-changed:
+		case <-stop:
+			return Record{}, errStopped
 		case <-ctx.Done():
 			return Record{}, fmt.Errorf("mock wait for message: %w", ctx.Err())
 		}

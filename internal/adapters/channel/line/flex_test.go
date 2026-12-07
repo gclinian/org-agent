@@ -183,6 +183,21 @@ func TestFlexGolden(t *testing.T) {
 	}
 }
 
+// A note the system wrote is titled as a system notice: the assignee
+// approved the previous revision and asked for no change.
+func TestRevisionNoteTitleFollowsItsSource(t *testing.T) {
+	feedback := string(marshalIndent(t, BuildApprovalFlex(revisedCard())))
+	if !strings.Contains(feedback, `"本次依回饋修改"`) || strings.Contains(feedback, `"系統通知"`) {
+		t.Errorf("assignee feedback is not titled as feedback:\n%s", feedback)
+	}
+	card := revisedCard()
+	card.RevisionNote, card.RevisionNoteFromSystem = "原時段已被占用，請改選其他時段。", true
+	notice := string(marshalIndent(t, BuildApprovalFlex(card)))
+	if !strings.Contains(notice, `"系統通知"`) || strings.Contains(notice, "依回饋修改") {
+		t.Errorf("a system notice is titled as feedback:\n%s", notice)
+	}
+}
+
 func TestFlexBuildersArePure(t *testing.T) {
 	card := fullCard()
 	a := marshalIndent(t, BuildApprovalFlex(card))

@@ -139,6 +139,18 @@ func TestReportIsSentOnceWhileTheNoticeFails(t *testing.T) {
 	}
 }
 
+// failDeliveries retries a task whose delivery keeps failing n times, the
+// way the bus redelivers a failed advance, and fails the test should one of
+// them not fail.
+func failDeliveries(h *harness, id string, n int) {
+	h.t.Helper()
+	for i := range n {
+		if err := h.o.AdvanceTask(h.ctx, id); err == nil {
+			h.t.Fatalf("retry %d of %d did not fail", i+1, n)
+		}
+	}
+}
+
 func abandoned(h *harness, taskID string) []map[string]any {
 	var out []map[string]any
 	for _, ev := range h.events(taskID) {
@@ -161,6 +173,7 @@ func TestClosingNoticeIsAbandonedAfterTheTimeout(t *testing.T) {
 	f.setFail(xiaoming, -1)
 	h.click(xiaoming, action(t, h.lastCard(xiaoming), domain.ActionApprove))
 	h.drainErrs()
+	failDeliveries(h, id, DefaultMinDeliveryAttempts-2) // enough attempts; only time is missing
 
 	h.clock.Advance(DefaultDeliveryTimeout - time.Second)
 	if err := h.o.AdvanceTask(h.ctx, id); err == nil {
@@ -201,6 +214,7 @@ func TestReportIsAbandonedAfterTheTimeout(t *testing.T) {
 	if n := closingNotices(h); n != 0 {
 		t.Fatal("notice sent before the report")
 	}
+	failDeliveries(h, id, DefaultMinDeliveryAttempts-2)
 	h.clock.Advance(DefaultDeliveryTimeout)
 	if err := h.o.AdvanceTask(h.ctx, id); err != nil {
 		t.Fatal(err)
@@ -276,6 +290,7 @@ func TestUndeliverableCardFailsTheTaskAfterTheTimeout(t *testing.T) {
 	if got.Status != domain.StatusWaitingApproval || got.DeliveryFailedSince == nil {
 		t.Fatalf("task = %s failing %v", got.Status, got.DeliveryFailedSince)
 	}
+	failDeliveries(h, id, DefaultMinDeliveryAttempts-3) // the bus retries at once
 
 	// Within the time-out the reconciler keeps trying.
 	h.clock.Advance(DefaultDeliveryTimeout / 2)
@@ -328,11 +343,11 @@ func TestRejectedFirstActionLeadsToARedraft(t *testing.T) {
 		t.Fatalf("task = %s r%d delivered r%d", got.Status, got.Revision, got.CardDeliveredRevision)
 	}
 	fb, _ := got.LatestFeedback()
-	if fb.Revision != 1 || !strings.Contains(fb.Text, slotTaken) || !strings.Contains(fb.Text, "系統通知") {
+	if fb.Revision != 1 || !fb.FromSystem() || !strings.Contains(fb.Text, slotTaken) {
 		t.Fatalf("feedback = %+v", fb)
 	}
 	card := h.lastCard(xiaoming)
-	if card.Revision != 2 || !strings.Contains(card.RevisionNote, slotTaken) {
+	if card.Revision != 2 || !card.RevisionNoteFromSystem || !strings.Contains(card.RevisionNote, slotTaken) {
 		t.Fatalf("new card = %+v", card)
 	}
 	mustContain(t, strings.Join(h.texts(xiaoming), "\n"), "無法照原方案執行", slotTaken, "新的審批卡片")

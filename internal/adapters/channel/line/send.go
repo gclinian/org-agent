@@ -37,10 +37,13 @@ const fallbackAltText = "您有一則新訊息"
 //     LINE answers with 409 ("the retry key is already accepted") was
 //     delivered earlier and counts as success.
 //   - Otherwise, when msg.ReplyToken is set a reply is tried first. It falls
-//     back to a push only when LINE rejected the request with HTTP 400 (an
-//     invalid, expired or used reply token); on a transport error, a timeout
-//     or a 5xx the reply may have been delivered, so the error is returned
-//     instead of risking a second copy.
+//     back to a push whenever LINE answered the reply with an error status
+//     (any 4xx or 5xx: an invalid, expired or used reply token, rate
+//     limiting, a server error): LINE's reference states that the messages
+//     aren't sent if an error is returned. When no error response came back
+//     (a transport error, a timeout, or a 2xx body that failed to decode) the
+//     reply may have been delivered, so the error is returned instead of
+//     risking a second copy.
 //   - A push without an IdempotencyKey carries a random retry key: LINE
 //     cannot de-duplicate it across SendMessage calls.
 func (a *Adapter) SendMessage(ctx context.Context, recipientExternalID string, msg domain.OutboundMessage) error {
@@ -59,10 +62,13 @@ func (a *Adapter) SendMessage(ctx context.Context, recipientExternalID string, m
 			log.DebugContext(ctx, "line reply sent")
 			return nil
 		}
-		if statusOf(err) != http.StatusBadRequest {
+		status := statusOf(err)
+		if status < http.StatusBadRequest {
+			// No response, or a success response the SDK could not
+			// decode: the reply may have been delivered.
 			return fmt.Errorf("line: send message: %w", err)
 		}
-		log.InfoContext(ctx, "line reply token rejected, falling back to push", "error", err)
+		log.InfoContext(ctx, "line reply refused, falling back to push", "status", status, "error", err)
 	}
 
 	retryKey := retryKeyFor(recipientExternalID, msg.IdempotencyKey)

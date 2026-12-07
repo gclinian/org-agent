@@ -40,6 +40,10 @@ const usage = `mockcli — 免 LINE 的本機測試工具（透過 mock channel 
 目前目錄下的 .env 會和伺服器一樣自動讀取（已設定的環境變數優先），
 所以 cp .env.example .env 之後不需要另外指定 -url 或 -token。
 
+伺服器必須啟用 mock channel：make run-offline 一定會啟用；一般啟動時，
+.env 設定了 LINE 或 APP_ENV=production 就預設關閉（要和 LINE 同時使用需
+MOCK_CHANNEL_ENABLED=true 加上 MOCK_CHANNEL_TOKEN）。
+
 指令：
   demo      自動跑完整劇本：老闆派工 → 助理查資料 → 審批卡片 → 退回修改 → 重擬 → 核准 → 回報
   chat      以某個使用者的身分互動（-as mock-boss | mock-xiaoming | ...）

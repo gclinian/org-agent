@@ -102,25 +102,41 @@ type TaskRepository interface {
 
 	// MarkCardDelivered records that the approval card of revision reached
 	// the assignee. It never lowers the stored value, and clears
-	// DeliveryFailedSince.
+	// DeliveryFailedSince and DeliveryFailures.
 	MarkCardDelivered(ctx context.Context, taskID string, revision int) error
 
 	// MarkReportDelivered records that the closing report reached the
 	// assigner. It is a no-op when already set, and clears
-	// DeliveryFailedSince.
+	// DeliveryFailedSince and DeliveryFailures.
 	MarkReportDelivered(ctx context.Context, taskID string, at time.Time) error
 
 	// MarkClosureNotified records that nothing more will be sent about a
 	// terminal task. It is a no-op when already set, and clears
-	// DeliveryFailedSince.
+	// DeliveryFailedSince, DeliveryFailures and ClosureClaimedUntil.
 	MarkClosureNotified(ctx context.Context, taskID string, at time.Time) error
 
 	// RecordDeliveryFailure notes that a delivery for the task just failed:
-	// DeliveryFailedSince becomes at unless it is already set, and UpdatedAt
-	// becomes at, so the reconciler waits a full grace period before the
-	// next try and other stuck tasks get their turn. It returns the updated
-	// task, or ErrNotFound. Status, revision, attempt and lease are untouched.
+	// DeliveryFailedSince becomes at unless it is already set,
+	// DeliveryFailures increases by one, and UpdatedAt becomes at, so the
+	// reconciler waits a full grace period before the next try and other
+	// stuck tasks get their turn. A closure claim is released
+	// (ClosureClaimedUntil becomes nil): the failed attempt is over. It
+	// returns the updated task, or ErrNotFound. Status, revision, attempt and
+	// the work lease are untouched.
+	//
+	// Wherever DeliveryFailedSince is cleared (a successful delivery, a
+	// status change), DeliveryFailures is reset to zero with it.
 	RecordDeliveryFailure(ctx context.Context, taskID string, at time.Time) (*domain.Task, error)
+
+	// ClaimClosure atomically takes the right to send the closing messages of
+	// a terminal task (COMPLETED or FAILED) whose ClosureNotifiedAt is unset:
+	// ClosureClaimedUntil becomes now+hold and the current task is returned.
+	// It returns ErrConflict when another worker holds an unexpired claim
+	// (ClosureClaimedUntil after now), when the closure was already notified,
+	// or when the task is not terminal; ErrNotFound when the task does not
+	// exist. UpdatedAt is untouched. The claim ends with MarkClosureNotified
+	// or RecordDeliveryFailure, or by expiring.
+	ClaimClosure(ctx context.Context, taskID string, now time.Time, hold time.Duration) (*domain.Task, error)
 
 	// List returns tasks matching filter, newest first.
 	List(ctx context.Context, filter TaskFilter) ([]domain.Task, error)
@@ -191,12 +207,28 @@ type EventInbox interface {
 	// Unknown and already processed events are ignored.
 	MarkProcessed(ctx context.Context, channel domain.ChannelType, eventID string, now time.Time) error
 
+	// StartProcessing is called by a worker right before it handles a
+	// handed-out copy of the event. It reports proceed=false when the event
+	// is recorded and already processed: the copy is stale (the event was
+	// handled, or abandoned, by another copy) and must be dropped. Otherwise
+	// it stamps the event as handed out at now, so ClaimStale does not hand
+	// it out again while this worker is on it, and reports true. An event
+	// that was never recorded also yields true (and stores nothing).
+	// Deliveries is not changed.
+	StartProcessing(ctx context.Context, channel domain.ChannelType, eventID string, now time.Time) (proceed bool, err error)
+
 	// ClaimStale hands out unprocessed events that were last handed out at
 	// or before now-staleAfter, oldest first and at most limit: each returned
 	// event is stamped as handed out at now and its Deliveries is increased,
 	// atomically, so concurrent replicas never claim the same event in the
 	// same pass.
 	ClaimStale(ctx context.Context, now time.Time, staleAfter time.Duration, limit int) ([]InboxEntry, error)
+
+	// Release hands back a claim that never reached a worker (the re-publish
+	// failed): Deliveries decreases by one (never below 1) and the event is
+	// claimable again at once, as if ClaimStale had not returned it. Unknown
+	// and processed events are ignored.
+	Release(ctx context.Context, channel domain.ChannelType, eventID string) error
 
 	// Purge deletes processed events that were recorded before cutoff and
 	// returns how many were removed. Unprocessed events are never purged.
@@ -214,6 +246,11 @@ type ConversationRepository interface {
 	// RecentTurns returns the employee's turns at or after since, oldest
 	// first, keeping only the latest limit of them.
 	RecentTurns(ctx context.Context, employeeID string, since time.Time, limit int) ([]domain.ConversationTurn, error)
+
+	// Purge deletes turns older than cutoff and returns how many were
+	// removed. Turns are only ever read for a short window, so keeping them
+	// longer has no use and they hold what people typed.
+	Purge(ctx context.Context, cutoff time.Time) (int64, error)
 }
 
 // Pinger reports whether a backing service is reachable; GET /readyz uses it.

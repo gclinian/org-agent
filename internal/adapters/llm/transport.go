@@ -17,9 +17,12 @@ import (
 // outbound is one logical request; it is rebuilt for every attempt so the
 // body can be re-sent.
 type outbound struct {
-	op          string // "chat" or "transcribe", for logs and errors
-	url         string
-	apiKey      string
+	op     string // "chat" or "transcribe", for logs and errors
+	url    string
+	apiKey string
+	// keyHeader, when set, carries apiKey verbatim instead of the
+	// "Authorization: Bearer" header (Google's native API).
+	keyHeader   string
 	contentType string
 	body        []byte
 }
@@ -30,7 +33,7 @@ type response struct {
 	body   []byte
 }
 
-// do sends req, retrying on network errors and on HTTP 408, 409, 429 and
+// do sends req, retrying on network errors and on HTTP 408, 409, 425, 429 and
 // 5xx with exponential backoff and jitter (or the server's Retry-After).
 // Other non-2xx statuses fail immediately with an *APIError.
 func (c *Client) do(ctx context.Context, req outbound) (*response, error) {
@@ -77,7 +80,11 @@ func (c *Client) attempt(ctx context.Context, req outbound) (*response, time.Dur
 	hreq.Header.Set("Content-Type", req.contentType)
 	hreq.Header.Set("Accept", "application/json")
 	hreq.Header.Set("User-Agent", "org-agent")
-	if req.apiKey != "" {
+	switch {
+	case req.apiKey == "":
+	case req.keyHeader != "":
+		hreq.Header.Set(req.keyHeader, req.apiKey)
+	default:
 		hreq.Header.Set("Authorization", "Bearer "+req.apiKey)
 	}
 
