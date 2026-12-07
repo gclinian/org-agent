@@ -154,6 +154,7 @@ func (c Config) LogValue() slog.Value {
 		slog.String("llm_model", c.LLM.Model),
 		slog.Bool("llm_api_key_set", c.LLM.APIKey != ""),
 		slog.String("stt_model", c.LLM.STTModel),
+		slog.String("stt_mode", c.LLM.STTMode),
 		slog.Bool("line_enabled", c.LINE.Enabled()),
 		slog.Bool("mock_channel_enabled", c.Mock.Enabled),
 		slog.Bool("mock_channel_token_set", c.Mock.Token != ""),

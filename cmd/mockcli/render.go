@@ -14,6 +14,16 @@ func shortID(id string) string {
 	return "#" + strings.ToUpper(id)
 }
 
+// shortKey abbreviates the task ID at the front of an idempotency key
+// ("<task id>:card:r2" becomes "#1A2B3C:card:r2"), so a re-sent message is
+// easy to spot.
+func shortKey(key string) string {
+	if id, rest, ok := strings.Cut(key, ":"); ok {
+		return shortID(id) + ":" + rest
+	}
+	return key
+}
+
 func indent(text, prefix string) string {
 	return prefix + strings.ReplaceAll(strings.TrimRight(text, "\n"), "\n", "\n"+prefix)
 }
@@ -40,7 +50,11 @@ func printOutgoing(out io.Writer, user, text string, voice bool) {
 
 // printIncoming shows a message the bot sent to a person.
 func printIncoming(out io.Writer, m outboxMessage) {
-	fmt.Fprintf(out, "\n◀ Bot → %s  [%s・seq %d]\n", m.Recipient, kindLabel(m.Kind), m.Seq)
+	key := ""
+	if m.IdempotencyKey != "" {
+		key = "・冪等鍵 " + shortKey(m.IdempotencyKey)
+	}
+	fmt.Fprintf(out, "\n◀ Bot → %s  [%s・seq %d%s]\n", m.Recipient, kindLabel(m.Kind), m.Seq, key)
 	frame := "    │ "
 	if m.Kind == kindText {
 		frame = "    "

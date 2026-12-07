@@ -120,11 +120,12 @@ func TestConformance(t *testing.T) {
 		clock := WithClock(fixedClock{storagetest.Today})
 		crm := NewCRM(pool)
 		return storagetest.Backend{
-			Tasks:     NewTaskRepository(pool, clock),
-			Employees: NewEmployeeRepository(pool),
-			Inbox:     NewEventInbox(pool, clock),
-			CRM:       crm,
-			Calendar:  NewCalendar(pool, clock),
+			Tasks:         NewTaskRepository(pool, clock),
+			Employees:     NewEmployeeRepository(pool),
+			Inbox:         NewEventInbox(pool, clock),
+			Conversations: NewConversationRepository(pool, clock),
+			CRM:           crm,
+			Calendar:      NewCalendar(pool, clock),
 			SetEmployeeActive: func(ctx context.Context, id string, active bool) error {
 				tag, err := pool.Exec(ctx, `UPDATE employees SET active = $2 WHERE id = $1`, id, active)
 				if err == nil && tag.RowsAffected() == 0 {
@@ -133,6 +134,9 @@ func TestConformance(t *testing.T) {
 				return err
 			},
 			AddQuotes: crm.AddQuotes,
+			Reseed: func(ctx context.Context, today time.Time) error {
+				return SeedDemoData(ctx, pool, today)
+			},
 		}
 	})
 }
@@ -374,8 +378,8 @@ func TestMigrateIsIdempotent(t *testing.T) {
 	pool := newSchemaPool(t)
 	ctx := context.Background()
 	n, err := migrateFS(ctx, pool, migrations.FS, quietLogger())
-	if err != nil || n != 2 {
-		t.Fatalf("first migrate applied %d, %v; want 2", n, err)
+	if err != nil || n != 3 {
+		t.Fatalf("first migrate applied %d, %v; want 3", n, err)
 	}
 	n, err = migrateFS(ctx, pool, migrations.FS, quietLogger())
 	if err != nil || n != 0 {
@@ -440,11 +444,11 @@ func TestMigrateConcurrently(t *testing.T) {
 		}
 		total += applied[i]
 	}
-	if total != 2 {
-		t.Fatalf("replicas applied %d migrations in total, want 2", total)
+	if total != 3 {
+		t.Fatalf("replicas applied %d migrations in total, want 3", total)
 	}
 	var n int
-	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM schema_migrations`).Scan(&n); err != nil || n != 2 {
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM schema_migrations`).Scan(&n); err != nil || n != 3 {
 		t.Fatalf("schema_migrations rows = %d, %v", n, err)
 	}
 }
@@ -470,7 +474,7 @@ func TestMigrateDetectsChangedMigration(t *testing.T) {
 	}
 	changed := copyFS(t, migrations.FS)
 	changed["0002_seed_org.sql"] = &fstest.MapFile{Data: append(mustRead(t, migrations.FS, "0002_seed_org.sql"), "\n-- edited\n"...)}
-	changed["0003_new.sql"] = &fstest.MapFile{Data: []byte("CREATE TABLE should_not_exist (id int);")}
+	changed["0099_new.sql"] = &fstest.MapFile{Data: []byte("CREATE TABLE should_not_exist (id int);")}
 	if _, err := migrateFS(ctx, pool, changed, quietLogger()); !errors.Is(err, ErrMigrationChanged) {
 		t.Fatalf("migrateFS(changed) = %v, want ErrMigrationChanged", err)
 	}
@@ -487,7 +491,7 @@ func TestMigrateRollsBackAFailingMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	broken := copyFS(t, migrations.FS)
-	broken["0003_broken.sql"] = &fstest.MapFile{Data: []byte("CREATE TABLE half_done (id int);\nSELECT 1 / 0;")}
+	broken["0099_broken.sql"] = &fstest.MapFile{Data: []byte("CREATE TABLE half_done (id int);\nSELECT 1 / 0;")}
 	if n, err := migrateFS(ctx, pool, broken, quietLogger()); err == nil || n != 0 {
 		t.Fatalf("migrateFS(broken) = %d, %v; want an error", n, err)
 	}
@@ -495,7 +499,7 @@ func TestMigrateRollsBackAFailingMigration(t *testing.T) {
 		t.Fatal("failed migration left a table behind")
 	}
 	fixed := copyFS(t, migrations.FS)
-	fixed["0003_fixed.sql"] = &fstest.MapFile{Data: []byte("CREATE TABLE half_done (id int);")}
+	fixed["0099_fixed.sql"] = &fstest.MapFile{Data: []byte("CREATE TABLE half_done (id int);")}
 	if n, err := migrateFS(ctx, pool, fixed, quietLogger()); err != nil || n != 1 {
 		t.Fatalf("migrateFS(fixed) = %d, %v; want 1", n, err)
 	}
@@ -533,36 +537,6 @@ func tableExists(t *testing.T, pool *pgxpool.Pool, name string) bool {
 		t.Fatal(err)
 	}
 	return exists
-}
-
-func TestInboxPurge(t *testing.T) {
-	t.Parallel()
-	pool := newTestDB(t)
-	ctx := context.Background()
-	now := storagetest.Today
-	old := NewEventInbox(pool, WithClock(fixedClock{now.Add(-48 * time.Hour)}))
-	fresh := NewEventInbox(pool, WithClock(fixedClock{now}))
-
-	for _, c := range []struct {
-		inbox *EventInbox
-		id    string
-	}{{old, "evt-old-1"}, {old, "evt-old-2"}, {fresh, "evt-new"}} {
-		if first, err := c.inbox.MarkSeen(ctx, domain.ChannelLINE, c.id); err != nil || !first {
-			t.Fatalf("MarkSeen(%s) = %v, %v", c.id, first, err)
-		}
-	}
-	if n, err := fresh.Purge(ctx, now.Add(-72*time.Hour)); err != nil || n != 0 {
-		t.Fatalf("Purge(-72h) = %d, %v; want 0", n, err)
-	}
-	if n, err := fresh.Purge(ctx, now.Add(-24*time.Hour)); err != nil || n != 2 {
-		t.Fatalf("Purge(-24h) = %d, %v; want 2", n, err)
-	}
-	if first, err := fresh.MarkSeen(ctx, domain.ChannelLINE, "evt-old-1"); err != nil || !first {
-		t.Fatalf("purged event not accepted again: %v, %v", first, err)
-	}
-	if first, err := fresh.MarkSeen(ctx, domain.ChannelLINE, "evt-new"); err != nil || first {
-		t.Fatalf("kept event accepted again: %v, %v", first, err)
-	}
 }
 
 func TestPinger(t *testing.T) {

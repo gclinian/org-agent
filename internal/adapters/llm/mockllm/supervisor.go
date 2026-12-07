@@ -3,8 +3,11 @@ package mockllm
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gclinian/org-agent/internal/domain"
 	"github.com/gclinian/org-agent/internal/ports"
@@ -17,12 +20,33 @@ const maxTitleRunes = 24
 type mention struct {
 	entry ports.RosterEntry
 	// said is the name or alias exactly as it appeared.
-	said string
-	pos  int
+	said     string
+	pos, end int
+	// others are further members known by exactly the same words, e.g. two
+	// colleagues whose alias is 美玲. Such a mention is ambiguous.
+	others []ports.RosterEntry
 }
 
-// supervise plays the supervisor model: one dispatch_task call per roster
-// member named in the last user message, or a plain answer.
+// ambiguous reports whether the words name more than one member.
+func (m mention) ambiguous() bool { return len(m.others) > 0 }
+
+// knows reports whether the mention may refer to the member with id.
+func (m mention) knows(id string) bool {
+	if m.entry.ID == id {
+		return true
+	}
+	for _, o := range m.others {
+		if o.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// supervise plays the supervisor model on the last user message: one
+// dispatch_task call per roster member it names, each with that member's
+// own part of the request, or a plain answer. Earlier turns matter only
+// when the agent's last turn asked a question that this message answers.
 func (b *Brain) supervise(req ports.ChatRequest, system string) (domain.ChatMessage, error) {
 	var roster []ports.RosterEntry
 	if raw, ok := ports.ExtractTag(system, ports.TagTeamRoster); ok && raw != "" {
@@ -30,12 +54,16 @@ func (b *Brain) supervise(req ports.ChatRequest, system string) (domain.ChatMess
 			return domain.ChatMessage{}, fmt.Errorf("parse %s: %w", ports.TagTeamRoster, err)
 		}
 	}
+	cur := lastUserIndex(req.Messages)
 	text := ""
-	if i := lastUserIndex(req.Messages); i >= 0 {
-		text = strings.TrimSpace(req.Messages[i].Content)
+	if cur >= 0 {
+		text = strings.TrimSpace(req.Messages[cur].Content)
 	}
 
 	mentions := findMentions(text, roster)
+	if original, ok := pendingQuestion(req.Messages, cur); ok && isBareAnswer(text, mentions) {
+		return dispatchAnswer(original, mentions, roster)
+	}
 	if isProgressQuestion(text) {
 		return assistantText(b.progressReply(system, mentions)), nil
 	}
@@ -43,25 +71,186 @@ func (b *Brain) supervise(req ports.ChatRequest, system string) (domain.ChatMess
 		return assistantText(unknownAssigneeReply(roster)), nil
 	}
 
-	title := deriveTitle(text, mentions)
 	var cb callBuilder
-	for _, m := range mentions {
-		err := cb.add(ports.FuncDispatchTask, ports.DispatchTaskArgs{
+	for _, seg := range splitInstructions(text, mentions) {
+		title := deriveTitle(seg.text, seg.mentions)
+		for _, m := range seg.mentions {
+			if err := cb.add(ports.FuncDispatchTask, dispatchArgs(m, title, seg.text)); err != nil {
+				return domain.ChatMessage{}, err
+			}
+		}
+	}
+	return cb.message(), nil
+}
+
+// dispatchArgs addresses an unambiguous mention by ID. An ambiguous one is
+// passed by the words used and without an ID, so the supervisor agent asks
+// the boss which colleague is meant, as it would for a real model.
+func dispatchArgs(m mention, title, instructions string) ports.DispatchTaskArgs {
+	args := ports.DispatchTaskArgs{AssigneeName: m.said, Title: title, Instructions: instructions}
+	if !m.ambiguous() {
+		args.AssigneeID = m.entry.ID
+	}
+	return args
+}
+
+// pendingQuestion returns the user request that the agent answered with a
+// question, when that exchange immediately precedes the current message:
+// [..., user: original, assistant: "…？", user: current]. Acknowledgements
+// and other statements do not count, so an earlier request that was already
+// handled is never planned again.
+func pendingQuestion(msgs []domain.ChatMessage, cur int) (string, bool) {
+	if cur < 2 || msgs[cur-1].Role != domain.ChatRoleAssistant || msgs[cur-2].Role != domain.ChatRoleUser {
+		return "", false
+	}
+	if !asksQuestion(msgs[cur-1].Content) {
+		return "", false
+	}
+	original := strings.TrimSpace(msgs[cur-2].Content)
+	return original, original != ""
+}
+
+// asksQuestion reports whether a line of the agent's turn ends with a
+// question mark, as its disambiguation questions do.
+func asksQuestion(text string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasSuffix(line, "？") || strings.HasSuffix(line, "?") {
+			return true
+		}
+	}
+	return false
+}
+
+// answerFillers are the words around a name in a short answer such as
+// 「是張美玲喔」 or 「交給小明吧，謝謝」.
+var answerFillers = strings.NewReplacer(
+	"我是說", "", "我說的是", "", "就是", "", "交給", "", "麻煩", "", "那位", "", "這位", "",
+	"謝謝", "", "感謝", "", "還有", "", "是", "", "給", "", "請", "", "找", "", "讓", "", "叫", "",
+	"和", "", "跟", "", "的", "", "吧", "", "喔", "", "哦", "", "啦", "", "呀", "", "囉", "", "就", "",
+)
+
+// isBareAnswer reports whether text only names team members (a reply to
+// "which one do you mean?") rather than making a request of its own.
+func isBareAnswer(text string, mentions []mention) bool {
+	if len(mentions) == 0 {
+		return false
+	}
+	rest := text
+	for i := len(mentions) - 1; i >= 0; i-- {
+		m := mentions[i]
+		rest = rest[:m.pos] + " " + rest[m.end:]
+	}
+	rest = answerFillers.Replace(rest)
+	return strings.TrimFunc(rest, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsPunct(r) }) == ""
+}
+
+// dispatchAnswer plans the original request for the members named in the
+// answer. Each gets the part of the request that was addressed to the
+// ambiguous name they resolve; when the request had no such part (the
+// question was about something else) they get the whole request.
+func dispatchAnswer(original string, answer []mention, roster []ports.RosterEntry) (domain.ChatMessage, error) {
+	var open []segment // the parts addressed to an ambiguous name
+	for _, seg := range splitInstructions(original, findMentions(original, roster)) {
+		if seg.hasAmbiguous() {
+			open = append(open, seg)
+		}
+	}
+	var cb callBuilder
+	for _, m := range answer {
+		instructions := original
+		for _, seg := range open {
+			if seg.mayMean(m.entry.ID) {
+				instructions = seg.text
+				break
+			}
+		}
+		if instructions == original && len(open) == 1 {
+			instructions = open[0].text
+		}
+		title := deriveTitle(instructions, findMentions(instructions, roster))
+		if err := cb.add(ports.FuncDispatchTask, ports.DispatchTaskArgs{
 			AssigneeID:   m.entry.ID,
-			AssigneeName: m.said,
+			AssigneeName: m.entry.Name,
 			Title:        title,
-			Instructions: text,
-		})
-		if err != nil {
+			Instructions: instructions,
+		}); err != nil {
 			return domain.ChatMessage{}, err
 		}
 	}
 	return cb.message(), nil
 }
 
+// segment is the part of a request meant for some of the people it names.
+type segment struct {
+	text     string
+	mentions []mention
+}
+
+func (s segment) hasAmbiguous() bool {
+	for _, m := range s.mentions {
+		if m.ambiguous() {
+			return true
+		}
+	}
+	return false
+}
+
+func (s segment) mayMean(id string) bool {
+	for _, m := range s.mentions {
+		if m.ambiguous() && m.knows(id) {
+			return true
+		}
+	}
+	return false
+}
+
+// instructionSeparators end one person's part of a request:
+// 「叫小明查報價，再叫小華約宏遠電子開會」 splits at the comma. 「、」 and 「和」
+// do not, so 「請美華和小明一起整理名單」 stays one shared instruction.
+const instructionSeparators = "，,。；;！!\n"
+
+// splitInstructions cuts text into one segment per group of mentions: a new
+// segment starts after the last clause separator in front of a mention.
+// Mentions without a separator between them share a segment. A request that
+// names one group is returned verbatim.
+func splitInstructions(text string, mentions []mention) []segment {
+	if len(mentions) == 0 {
+		return []segment{{text: text}}
+	}
+	var (
+		out   []segment
+		start = 0
+		group = []mention{mentions[0]}
+	)
+	for i := 1; i < len(mentions); i++ {
+		gap := text[mentions[i-1].end:mentions[i].pos]
+		k := strings.LastIndexAny(gap, instructionSeparators)
+		if k < 0 {
+			group = append(group, mentions[i])
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(gap[k:])
+		cut := mentions[i-1].end + k + size
+		out = append(out, segment{text: text[start:cut], mentions: group})
+		start, group = cut, []mention{mentions[i]}
+	}
+	out = append(out, segment{text: text[start:], mentions: group})
+	if len(out) == 1 {
+		out[0].text = text
+		return out
+	}
+	for i := range out {
+		out[i].text = strings.Trim(strings.TrimSpace(out[i].text), "，,；; \n")
+	}
+	return out
+}
+
 // findMentions returns the roster members named in text, in order of first
 // appearance. Longer names claim their span first, so a member called 小明 is
-// not matched inside another member's name 王小明.
+// not matched inside another member's name 王小明. Latin names match whole
+// words only. Members named by exactly the same words are reported together
+// as one ambiguous mention.
 func findMentions(text string, roster []ports.RosterEntry) []mention {
 	type hit struct {
 		member   int
@@ -82,8 +271,11 @@ func findMentions(text string, roster []ports.RosterEntry) []mention {
 					break
 				}
 				i += start
-				hits = append(hits, hit{mi, text[i : i+len(n)], i, i + len(n)})
 				start = i + len(n)
+				if !wordBoundaries(lower, i, i+len(n)) {
+					continue
+				}
+				hits = append(hits, hit{mi, text[i : i+len(n)], i, i + len(n)})
 			}
 		}
 	}
@@ -94,13 +286,18 @@ func findMentions(text string, roster []ports.RosterEntry) []mention {
 		return hits[a].from < hits[b].from
 	})
 
+	type span struct{ from, to int }
 	var claimed []hit
 	best := map[int]hit{}
+	sharers := map[span][]int{} // members named by exactly the same words
 	for _, h := range hits {
 		overlapsOther := false
 		for _, c := range claimed {
 			if h.from < c.to && c.from < h.to && c.member != h.member {
 				overlapsOther = true
+				if c.from == h.from && c.to == h.to && !slices.Contains(sharers[span{c.from, c.to}], h.member) {
+					sharers[span{c.from, c.to}] = append(sharers[span{c.from, c.to}], h.member)
+				}
 				break
 			}
 		}
@@ -116,10 +313,32 @@ func findMentions(text string, roster []ports.RosterEntry) []mention {
 
 	out := make([]mention, 0, len(best))
 	for mi, h := range best {
-		out = append(out, mention{entry: roster[mi], said: h.said, pos: h.from})
+		m := mention{entry: roster[mi], said: h.said, pos: h.from, end: h.to}
+		for _, other := range sharers[span{h.from, h.to}] {
+			m.others = append(m.others, roster[other])
+		}
+		out = append(out, m)
 	}
 	sort.Slice(out, func(a, b int) bool { return out[a].pos < out[b].pos })
 	return out
+}
+
+// wordBoundaries reports whether text[from:to] is not glued to Latin
+// letters or digits on either side, so the alias "Ming" is found in
+// 「叫Ming查」 and 「Ming, please」 but not in "Mingda" or "Timing". CJK names
+// need no boundary.
+func wordBoundaries(text string, from, to int) bool {
+	if isASCIIAlnum(text[from]) && from > 0 && isASCIIAlnum(text[from-1]) {
+		return false
+	}
+	if isASCIIAlnum(text[to-1]) && to < len(text) && isASCIIAlnum(text[to]) {
+		return false
+	}
+	return true
+}
+
+func isASCIIAlnum(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
 // deriveTitle builds a short task title from the request.
@@ -136,7 +355,7 @@ func deriveTitle(text string, mentions []mention) string {
 	}
 
 	t := collapseSpace(text)
-	for _, p := range []string{"可以", "能不能", "麻煩", "幫我", "幫忙", "請", "叫", "讓", "要"} {
+	for _, p := range []string{"另外", "然後", "並且", "並", "再", "也", "可以", "能不能", "麻煩", "幫我", "幫忙", "請", "叫", "讓", "要"} {
 		t = strings.TrimPrefix(t, p)
 	}
 	for _, m := range mentions {

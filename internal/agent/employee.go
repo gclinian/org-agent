@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gclinian/org-agent/internal/domain"
 	"github.com/gclinian/org-agent/internal/ports"
@@ -27,6 +28,28 @@ const (
 	maxSectionItems = 8
 	// maxMeetingDuration is the longest meeting the agent may propose.
 	maxMeetingDuration = 8 * time.Hour
+	// maxAlternativeSlots caps the alternative meeting slots of a draft.
+	maxAlternativeSlots = 5
+)
+
+// Budget for replaying a stored transcript on a redraft. Every redraft used
+// to replay the whole conversation and store it back larger, so after enough
+// rejections the prompt outgrew the model's context window. Within the
+// budget the conversation is replayed as it is, so the model keeps its tool
+// results; beyond it the redraft starts from a compact summary instead (see
+// compactRedraftMessage). One drafting round is typically 6 to 10 messages
+// and a few thousand characters, so the budget allows several revisions of
+// full replay.
+// 30 000 characters of mostly Chinese text is roughly 30k to 45k tokens,
+// well inside the 128k-token windows of current chat models, with room left
+// for the system prompt, the tool schemas and the new round's tool results.
+const (
+	// MaxReplayMessages is the most stored messages (system message
+	// excluded) a redraft replays.
+	MaxReplayMessages = 40
+	// MaxReplayChars is the most characters (runes of message contents, tool
+	// call arguments and tool call metadata) a redraft replays.
+	MaxReplayChars = 30000
 )
 
 // Errors returned by Employee.Draft. They are wrapped; use errors.Is.
@@ -118,7 +141,7 @@ func (e *Employee) Draft(ctx context.Context, in ports.DraftInput) (*ports.Draft
 	var redraft bool
 	run.transcript, redraft = initialTranscript(in, loc)
 	run.log.InfoContext(ctx, "drafting started",
-		"redraft", redraft, "tools", len(specs), "max_steps", e.maxSteps)
+		"redraft", redraft, "messages", len(run.transcript), "tools", len(specs), "max_steps", e.maxSteps)
 
 	nudges := 0
 	for step := 1; step <= e.maxSteps; step++ {
@@ -181,7 +204,9 @@ func (e *Employee) offeredSpecs(run *draftRun) []ports.ToolSpec {
 
 // initialTranscript starts a first draft, or continues the stored
 // conversation of a redraft with a fresh system message and the feedback.
-// It reports whether the run is a redraft.
+// A stored conversation over the replay budget, or one that is not a valid
+// tool-calling conversation, is replaced by a compact restatement of the
+// task (compactRedraftMessage). It reports whether the run is a redraft.
 func initialTranscript(in ports.DraftInput, loc *time.Location) ([]domain.ChatMessage, bool) {
 	system := domain.ChatMessage{Role: domain.ChatRoleSystem, Content: employeeSystemPrompt(in, loc)}
 	fb, hasFeedback := in.Task.LatestFeedback()
@@ -195,13 +220,63 @@ func initialTranscript(in ports.DraftInput, loc *time.Location) ([]domain.ChatMe
 	if stored[0].Role == domain.ChatRoleSystem {
 		stored = stored[1:]
 	}
+	feedback := feedbackMessage(fb, in.Assignee.Name)
+	if !withinReplayBudget(stored) || !replayable(stored) {
+		// One user message, so the request alternates roles like any other.
+		return []domain.ChatMessage{
+			system,
+			{Role: domain.ChatRoleUser, Content: compactRedraftMessage(in, loc) + "\n\n" + feedback},
+		}, true
+	}
 	out := make([]domain.ChatMessage, 0, len(stored)+2)
 	out = append(out, system)
 	out = append(out, stored...)
-	return append(out, domain.ChatMessage{
-		Role:    domain.ChatRoleUser,
-		Content: feedbackMessage(fb, in.Assignee.Name),
-	}), true
+	return append(out, domain.ChatMessage{Role: domain.ChatRoleUser, Content: feedback}), true
+}
+
+// withinReplayBudget reports whether msgs may be replayed as they are.
+func withinReplayBudget(msgs []domain.ChatMessage) bool {
+	if len(msgs) > MaxReplayMessages {
+		return false
+	}
+	chars := 0
+	for _, m := range msgs {
+		chars += utf8.RuneCountInString(m.Content)
+		for _, c := range m.ToolCalls {
+			chars += utf8.RuneCountInString(c.Arguments) + len(c.Extra)
+		}
+		if chars > MaxReplayChars {
+			return false
+		}
+	}
+	return true
+}
+
+// replayable reports whether msgs (the stored transcript without its system
+// message) can follow a system message in a request that OpenAI-compatible
+// providers accept: it starts with a user turn, and every assistant tool call
+// is answered, in order, by exactly one tool message, with no tool message
+// anywhere else.
+func replayable(msgs []domain.ChatMessage) bool {
+	if len(msgs) == 0 || msgs[0].Role != domain.ChatRoleUser {
+		return false
+	}
+	for i := 0; i < len(msgs); i++ {
+		m := msgs[i]
+		switch {
+		case m.Role == domain.ChatRoleSystem || m.Role == domain.ChatRoleTool:
+			return false
+		case m.Role == domain.ChatRoleAssistant && len(m.ToolCalls) > 0:
+			for j, c := range m.ToolCalls {
+				k := i + 1 + j
+				if k >= len(msgs) || msgs[k].Role != domain.ChatRoleTool || msgs[k].ToolCallID != c.ID {
+					return false
+				}
+			}
+			i += len(m.ToolCalls)
+		}
+	}
+	return true
 }
 
 // handleToolCalls answers every tool call of one assistant turn, in order,
@@ -217,7 +292,7 @@ func (e *Employee) handleToolCalls(ctx context.Context, run *draftRun, calls []d
 				content = errorContent("submit_draft 不能和其他工具在同一輪呼叫。請先檢視這一輪的工具結果，再單獨呼叫 submit_draft 重新提交。")
 				break
 			}
-			d, problem := buildDraft(call.Arguments, run.in.Assignee, run.loc)
+			d, problem := buildDraft(call.Arguments, run.in.Assignee, run.loc, run.in.Now)
 			if problem != "" {
 				run.log.InfoContext(ctx, "submit_draft rejected", "reason", problem)
 				content = errorContent(problem)
@@ -290,9 +365,9 @@ func (e *Employee) execute(ctx context.Context, run *draftRun, call domain.ToolC
 	}
 }
 
-// buildDraft decodes and validates submit_draft arguments. A non-empty
-// problem is a zh-TW explanation for the model.
-func buildDraft(raw string, assignee domain.Employee, loc *time.Location) (*domain.Draft, string) {
+// buildDraft decodes and validates submit_draft arguments against now. A
+// non-empty problem is a zh-TW explanation for the model.
+func buildDraft(raw string, assignee domain.Employee, loc *time.Location, now time.Time) (*domain.Draft, string) {
 	var args ports.SubmitDraftArgs
 	if err := json.Unmarshal([]byte(raw), &args); err != nil {
 		return nil, fmt.Sprintf("submit_draft 的參數不是有效的 JSON 物件（%v），請修正後重新提交。", err)
@@ -306,11 +381,12 @@ func buildDraft(raw string, assignee domain.Employee, loc *time.Location) (*doma
 		return nil, "summary 為必填，請用一到三句話說明結果後重新提交。"
 	}
 	if args.Meeting != nil {
-		m, problem := meetingProposal(*args.Meeting, assignee, loc)
+		m, problem := meetingProposal(*args.Meeting, assignee, loc, now)
 		if problem != "" {
 			return nil, problem
 		}
 		d.Meeting = m
+		d.AlternativeSlots = alternativeSlots(args.Meeting.Alternatives, *m, loc, now)
 		d.PlannedActions = []domain.PlannedAction{{
 			Tool:        ports.ToolCalendarCreateMeeting,
 			Arguments:   json.RawMessage(mustJSON(m)),
@@ -320,25 +396,32 @@ func buildDraft(raw string, assignee domain.Employee, loc *time.Location) (*doma
 	return d, ""
 }
 
-// meetingProposal validates a proposed meeting and converts it to loc.
-func meetingProposal(a ports.MeetingArgs, assignee domain.Employee, loc *time.Location) (*domain.MeetingProposal, string) {
+// meetingProposal validates a proposed meeting and converts it to loc. The
+// start must lie after now: a model's date arithmetic is otherwise trusted
+// blindly, and a meeting in the past cannot be booked.
+func meetingProposal(a ports.MeetingArgs, assignee domain.Employee, loc *time.Location, now time.Time) (*domain.MeetingProposal, string) {
 	title := strings.TrimSpace(a.Title)
 	if title == "" {
 		return nil, "meeting.title 為必填，請補上會議名稱後重新提交。"
 	}
-	start, err := time.Parse(time.RFC3339, strings.TrimSpace(a.Start))
-	if err != nil {
-		return nil, fmt.Sprintf("meeting.start「%s」不是帶時區位移的 RFC 3339 時間（例如 2026-12-16T14:00:00+08:00），請修正後重新提交。", a.Start)
+	start, problem := parseLocalTime("meeting.start", a.Start, loc)
+	if problem != "" {
+		return nil, problem
 	}
-	end, err := time.Parse(time.RFC3339, strings.TrimSpace(a.End))
-	if err != nil {
-		return nil, fmt.Sprintf("meeting.end「%s」不是帶時區位移的 RFC 3339 時間（例如 2026-12-16T15:00:00+08:00），請修正後重新提交。", a.End)
+	end, problem := parseLocalTime("meeting.end", a.End, loc)
+	if problem != "" {
+		return nil, problem
 	}
 	if !end.After(start) {
 		return nil, "meeting.end 必須晚於 meeting.start，請修正後重新提交。"
 	}
 	if end.Sub(start) > maxMeetingDuration {
 		return nil, "會議長度不可超過 8 小時，請修正 meeting.start／meeting.end 後重新提交。"
+	}
+	if !start.After(now) {
+		now = now.In(loc)
+		return nil, fmt.Sprintf("meeting.start（%s）不在未來：現在是 %s。請以 current_time 重新換算日期，必要時重新查詢空檔，提出現在之後的時段後重新提交。",
+			start.In(loc).Format(time.RFC3339), now.Format(time.RFC3339))
 	}
 	var attendees []string
 	for _, n := range a.Attendees {
@@ -357,6 +440,64 @@ func meetingProposal(a ports.MeetingArgs, assignee domain.Employee, loc *time.Lo
 		Location:  strings.TrimSpace(a.Location),
 		Agenda:    strings.TrimSpace(a.Agenda),
 	}, ""
+}
+
+// parseLocalTime parses an RFC 3339 timestamp that must carry the offset loc
+// has at that instant. A model that writes local wall-clock time with "Z"
+// (or any other offset) would otherwise move the meeting by hours without
+// anyone noticing, so a foreign offset is sent back rather than converted.
+func parseLocalTime(field, value string, loc *time.Location) (time.Time, string) {
+	value = strings.TrimSpace(value)
+	t, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return time.Time{}, fmt.Sprintf("%s「%s」不是帶時區位移的 RFC 3339 時間（例如 %s），請修正後重新提交。",
+			field, value, exampleTimestamp(loc))
+	}
+	if got, want := utcOffset(t), utcOffset(t.In(loc)); got != want {
+		return time.Time{}, fmt.Sprintf("%s「%s」的時區位移是 %s，但公司時區在該時間的位移是 %s。請用公司當地時間並寫上 %s（例如 %s），不要用 Z 或其他位移，確認時間正確後重新提交。",
+			field, value, formatOffset(got), formatOffset(want), formatOffset(want), exampleTimestamp(loc))
+	}
+	return t, ""
+}
+
+// alternativeSlots converts the model's alternative slots. Alternatives are
+// a courtesy to the reviewer, so a bad one is dropped instead of failing the
+// whole draft: unparseable, foreign offset, not after now, not a valid
+// interval, the proposed slot itself, or a repeat.
+func alternativeSlots(in []ports.SlotArgs, proposed domain.MeetingProposal, loc *time.Location, now time.Time) []domain.TimeSlot {
+	var out []domain.TimeSlot
+	seen := []domain.TimeSlot{{Start: proposed.Start, End: proposed.End}}
+	for _, a := range in {
+		if len(out) == maxAlternativeSlots {
+			break
+		}
+		start, p1 := parseLocalTime("start", a.Start, loc)
+		end, p2 := parseLocalTime("end", a.End, loc)
+		if p1 != "" || p2 != "" || !end.After(start) || end.Sub(start) > maxMeetingDuration || !start.After(now) {
+			continue
+		}
+		slot := domain.TimeSlot{Start: start.In(loc), End: end.In(loc)}
+		if slices.ContainsFunc(seen, func(s domain.TimeSlot) bool { return s.Start.Equal(slot.Start) && s.End.Equal(slot.End) }) {
+			continue
+		}
+		seen = append(seen, slot)
+		out = append(out, slot)
+	}
+	return out
+}
+
+// formatOffset renders a UTC offset in seconds as "+08:00".
+func formatOffset(seconds int) string {
+	sign := '+'
+	if seconds < 0 {
+		sign, seconds = '-', -seconds
+	}
+	return fmt.Sprintf("%c%02d:%02d", sign, seconds/3600, seconds%3600/60)
+}
+
+// exampleTimestamp is an RFC 3339 example in loc for error messages.
+func exampleTimestamp(loc *time.Location) string {
+	return time.Date(2026, 12, 16, 14, 0, 0, 0, loc).Format(time.RFC3339)
 }
 
 // normalizeSections trims text, drops empty items and sections, and caps the

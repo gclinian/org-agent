@@ -13,8 +13,9 @@ import (
 	"github.com/gclinian/org-agent/internal/ports"
 )
 
-// DemoTranscript is what Brain.Transcribe returns unless WithTranscript
-// overrides it: the boss's voice message of the product demo.
+// DemoTranscript is the boss's request of the product demo. Tests that
+// simulate a voice message pass it to WithTranscript; Brain never returns it
+// on its own.
 const DemoTranscript = "幫我叫小明查一下大安科技上季的報價，順便約下週三下午跟他們開檢討會。"
 
 // BrainModel is the model name Brain reports in every response.
@@ -30,6 +31,8 @@ const (
 type Option func(*Brain)
 
 // WithTranscript sets the text Transcribe returns for every audio clip.
+// Without it (or with an empty text) Transcribe reports that speech-to-text
+// is unavailable, because an offline fake cannot hear what was said.
 func WithTranscript(text string) Option {
 	return func(b *Brain) { b.transcript = text }
 }
@@ -60,18 +63,24 @@ var _ ports.LLMProvider = (*Brain)(nil)
 
 // NewBrain returns a Brain configured by opts.
 func NewBrain(opts ...Option) *Brain {
-	b := &Brain{transcript: DemoTranscript, log: slog.Default()}
+	b := &Brain{log: slog.Default()}
 	for _, opt := range opts {
 		opt(b)
 	}
 	return b
 }
 
-// Transcribe implements ports.Transcriber by returning the configured
-// transcript; the audio is not read.
+// Transcribe implements ports.Transcriber. It returns the transcript set
+// with WithTranscript without reading the audio. Without one it returns an
+// error wrapping ports.ErrTranscriptionUnavailable, so a voice message in
+// mock mode is answered with "voice is not available" instead of being
+// replaced by made-up words.
 func (b *Brain) Transcribe(ctx context.Context, _ ports.TranscribeRequest) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", fmt.Errorf("mockllm: transcribe: %w", err)
+	}
+	if b.transcript == "" {
+		return "", fmt.Errorf("mockllm: the offline mock model cannot transcribe audio: %w", ports.ErrTranscriptionUnavailable)
 	}
 	return b.transcript, nil
 }

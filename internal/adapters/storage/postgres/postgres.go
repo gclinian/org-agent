@@ -1,7 +1,7 @@
 // Package postgres implements every storage port of org-agent on
 // PostgreSQL 16 with pgx v5: tasks and their audit log, the employee
-// directory, the webhook de-duplication inbox, and the mock CRM and
-// calendar. It also applies the embedded schema migrations (package
+// directory, the durable inbound-event inbox, the supervisor conversation
+// log, and the mock CRM and calendar. It also applies the embedded schema migrations (package
 // migrations) and refreshes the demo seed.
 //
 // All repositories are thin structs over a shared *pgxpool.Pool, safe for

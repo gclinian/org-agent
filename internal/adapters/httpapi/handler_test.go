@@ -275,3 +275,86 @@ func TestNewHandlerValidation(t *testing.T) {
 		t.Error("missing Sink must be rejected")
 	}
 }
+
+// slackLikeAdapter performs a Slack-style url_verification handshake: after
+// checking its token it answers {"type":"url_verification","challenge":...}
+// with the challenge, and turns anything else into one event. A body of
+// "plain" returns a reply with the zero status and content type.
+type slackLikeAdapter struct{ token string }
+
+func (slackLikeAdapter) Type() domain.ChannelType { return "slack" }
+
+func (a slackLikeAdapter) ParseWebhook(r *http.Request) ([]domain.IncomingEvent, error) {
+	if r.Header.Get("X-Test-Token") != a.token {
+		return nil, ports.ErrInvalidSignature
+	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read body: %w", err)
+	}
+	if string(body) == "plain" {
+		return nil, fmt.Errorf("handshake: %w", &ports.WebhookReply{Body: []byte("pong")})
+	}
+	var in struct {
+		Type      string `json:"type"`
+		Challenge string `json:"challenge"`
+	}
+	if err := json.Unmarshal(body, &in); err != nil {
+		return nil, fmt.Errorf("%w: %v", ports.ErrBadWebhook, err)
+	}
+	if in.Type == "url_verification" {
+		out, _ := json.Marshal(map[string]string{"challenge": in.Challenge})
+		return nil, &ports.WebhookReply{Status: http.StatusOK, ContentType: "application/json", Body: out}
+	}
+	return []domain.IncomingEvent{{ID: "s1", Channel: "slack", ExternalUserID: "U1", Kind: domain.EventText, Text: "hi"}}, nil
+}
+
+func (slackLikeAdapter) SendMessage(context.Context, string, domain.OutboundMessage) error {
+	return nil
+}
+
+func TestWebhookHandshakeReply(t *testing.T) {
+	sink := &fakeSink{}
+	reg := fakeRegistry{}
+	_ = reg.Register(slackLikeAdapter{token: "secret"})
+	h, err := NewHandler(Options{Channels: reg, Sink: sink, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(body, token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/slack", strings.NewReader(body))
+		req.Header.Set("X-Test-Token", token)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := post(`{"token":"x","challenge":"3eZbrw1aBm2rZgRNFdxV2595E9CY3gmdALWMmHkvFXO7tYXAYM8P","type":"url_verification"}`, "secret")
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("status %d, content type %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	if got := rec.Body.String(); got != `{"challenge":"3eZbrw1aBm2rZgRNFdxV2595E9CY3gmdALWMmHkvFXO7tYXAYM8P"}` {
+		t.Fatalf("body = %s", got)
+	}
+	if ids := sink.ids(); len(ids) != 0 {
+		t.Fatalf("handshake produced events %v", ids)
+	}
+
+	// Defaults: status 0 is 200, empty content type is plain text; the
+	// reply is found through wrapping.
+	rec = post("plain", "secret")
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "text/plain; charset=utf-8" || rec.Body.String() != "pong" {
+		t.Fatalf("status %d, content type %q, body %q", rec.Code, rec.Header().Get("Content-Type"), rec.Body)
+	}
+
+	// Authentication still comes first, and ordinary events still flow.
+	if rec := post(`{"type":"url_verification","challenge":"c"}`, "wrong"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated handshake: status %d", rec.Code)
+	}
+	if rec := post(`{"type":"event_callback"}`, "secret"); rec.Code != http.StatusOK {
+		t.Fatalf("event: status %d", rec.Code)
+	}
+	if ids := sink.ids(); len(ids) != 1 || ids[0] != "s1" {
+		t.Fatalf("events = %v", ids)
+	}
+}

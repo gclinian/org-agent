@@ -13,19 +13,25 @@ import (
 // meetingMinutes is the length of every meeting Brain proposes.
 const meetingMinutes = 60
 
-// maxAlternativeSlots bounds the 其他可行時段 section.
+// maxAlternativeSlots bounds meeting.alternatives of a submitted draft.
 const maxAlternativeSlots = 2
 
-// Section titles of a submitted draft.
+// sectionQuotes is the title of the quotation section of a draft.
+const sectionQuotes = "報價重點"
+
+// Markers of the employee agent's task brief. The work description sits
+// between them; the boss's full original words follow the second one and,
+// when the boss addressed several people, include other people's work.
 const (
-	sectionQuotes       = "報價重點"
-	sectionAlternatives = "其他可行時段"
+	briefInstructionsMarker = "工作說明："
+	briefOriginalMarker     = "主管原話："
 )
 
 // conversation is an employee transcript as Brain sees it.
 type conversation struct {
-	// brief is the first user message; instruction is the last one (on a
-	// redraft reduced to the reviewer's words).
+	// brief is this assignee's work description from the first user
+	// message; instruction is the last user message (on a redraft reduced
+	// to the reviewer's words).
 	brief       string
 	instruction string
 	redraft     bool
@@ -45,11 +51,11 @@ func newConversation(msgs []domain.ChatMessage) conversation {
 	}
 	first, last := firstUserIndex(msgs), lastUserIndex(msgs)
 	if first >= 0 {
-		c.brief = msgs[first].Content
-		c.instruction = msgs[last].Content
+		c.brief = taskInstructions(msgs[first].Content)
+		c.instruction = c.brief
 		c.redraft = last != first
 		if c.redraft {
-			c.instruction = extractFeedback(c.instruction)
+			c.instruction = extractFeedback(msgs[last].Content)
 		}
 	}
 	c.needsPlan = true
@@ -75,6 +81,24 @@ func newConversation(msgs []domain.ChatMessage) conversation {
 		}
 	}
 	return c
+}
+
+// taskInstructions returns the work description of a task brief: the text
+// after 「工作說明：」 up to 「主管原話：」, or the whole brief when it has no
+// such section. Planning from the boss's full words would make an assignee
+// do a colleague's part of a request that named several people.
+func taskInstructions(brief string) string {
+	_, rest, ok := strings.Cut(brief, briefInstructionsMarker)
+	if !ok {
+		return brief
+	}
+	if i := strings.Index(rest, briefOriginalMarker); i >= 0 {
+		rest = rest[:i]
+	}
+	if rest = strings.TrimSpace(rest); rest == "" {
+		return brief
+	}
+	return rest
 }
 
 // employ plays the employee model: plan read-only tool calls, then submit.
@@ -115,6 +139,9 @@ func (b *Brain) plan(conv conversation, tools []ports.ToolSpec, now time.Time) (
 		}
 		if cal && mentionsMeeting(conv.brief) {
 			te := ParseTimeExpression(conv.brief, now)
+			if te.Past {
+				return cb, nil // compose explains why no meeting is proposed
+			}
 			if err := cb.add(ports.ToolCalendarFindFreeSlots, ports.FreeSlotsArgs{
 				DateFrom:        te.DateFromString(),
 				DateTo:          te.DateToString(),
@@ -149,7 +176,7 @@ func (b *Brain) plan(conv conversation, tools []ports.ToolSpec, now time.Time) (
 		}
 	}
 	if cal {
-		if te := ParseTimeExpression(fb, now); te.Found() {
+		if te := ParseTimeExpression(fb, now); te.Found() && !te.Past {
 			next := conv.previousSlotArgs(now)
 			if te.DateFound {
 				next.DateFrom, next.DateTo = te.DateFromString(), te.DateToString()
@@ -263,9 +290,21 @@ func (b *Brain) compose(conv conversation, system string, now time.Time) ports.S
 		notes = append(notes, "報價查詢失敗："+quoteErr)
 	}
 
+	asked := ParseTimeExpression(conv.instruction, now)
+	if asked.Past {
+		day := dateRangeLabel(asked.DateFromString(), asked.DateToString())
+		if conv.redraft {
+			notes = append(notes, fmt.Sprintf("回饋提到的 %s 已經過去，無法改到過去的時段，沿用上一版的時段；如需改期，請提供新的日期。", day))
+		} else if mentionsMeeting(conv.brief) {
+			summary = append(summary, fmt.Sprintf("交辦的開會日期 %s 已經過去，暫未安排會議", day))
+			notes = append(notes, fmt.Sprintf("交辦內容提到的 %s 已經過去，無法安排在過去的時段。請向主管確認新的日期後退回修改，我會重新查詢空檔。", day))
+		}
+		asked = TimeExpression{} // never pick a slot by a past day's hour
+	}
+
 	if slots != nil {
 		title := meetingTitle(customer, quotes != nil, conv.brief)
-		te := ParseTimeExpression(conv.instruction, now)
+		te := asked
 		chosen, hourMissed := chooseSlot(slots.FreeSlots, te)
 		if chosen < 0 {
 			summary = append(summary, fmt.Sprintf("%s的行事曆在 %s 沒有可用的空檔，暫未安排會議",
@@ -284,9 +323,7 @@ func (b *Brain) compose(conv conversation, system string, now time.Time) ports.S
 			if hourMissed {
 				notes = append(notes, fmt.Sprintf("指定的 %02d:%02d 沒有空檔，改提該範圍內最早的可行時段。", te.Hour, te.Minute))
 			}
-			if alt := alternatives(slots.FreeSlots, chosen); len(alt) > 0 {
-				out.Sections = append(out.Sections, domain.CardSection{Title: sectionAlternatives, Items: alt})
-			}
+			out.Meeting.Alternatives = alternatives(slots.FreeSlots, chosen)
 		}
 	} else if slotErr != "" {
 		summary = append(summary, "行事曆查詢失敗，暫未安排會議")
@@ -394,9 +431,11 @@ func chooseSlot(slots []domain.TimeSlot, te TimeExpression) (int, bool) {
 	return 0, true
 }
 
-// alternatives lists up to maxAlternativeSlots free slots other than chosen.
-func alternatives(slots []domain.TimeSlot, chosen int) []string {
-	var out []string
+// alternatives lists up to maxAlternativeSlots free slots other than
+// chosen, as RFC 3339 timestamps in the slots' own (local) offset. They go
+// into meeting.alternatives, which the approval card shows as 其他可行時段.
+func alternatives(slots []domain.TimeSlot, chosen int) []ports.SlotArgs {
+	var out []ports.SlotArgs
 	for i, s := range slots {
 		if i == chosen {
 			continue
@@ -404,7 +443,7 @@ func alternatives(slots []domain.TimeSlot, chosen int) []string {
 		if len(out) == maxAlternativeSlots {
 			break
 		}
-		out = append(out, domain.FormatTimeRange(s.Start, s.End))
+		out = append(out, ports.SlotArgs{Start: s.Start.Format(time.RFC3339), End: s.End.Format(time.RFC3339)})
 	}
 	return out
 }

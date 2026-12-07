@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -241,7 +242,7 @@ func TestChatResponseWithToolCalls(t *testing.T) {
 		t.Fatalf("tool calls = %+v", resp.Message.ToolCalls)
 	}
 	for i := range want {
-		if resp.Message.ToolCalls[i] != want[i] {
+		if !reflect.DeepEqual(resp.Message.ToolCalls[i], want[i]) {
 			t.Fatalf("tool call %d = %+v, want %+v", i, resp.Message.ToolCalls[i], want[i])
 		}
 	}

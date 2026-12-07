@@ -117,7 +117,10 @@ func TestParseWebhookStripsFeedbackFillIn(t *testing.T) {
 	cases := []struct{ name, sent, want string }{
 		{"prompt then feedback", feedbackFillIn + "改成下週四早上", "改成下週四早上"},
 		{"with surrounding space", "  " + feedbackFillIn + "  改成下週四早上  ", "改成下週四早上"},
-		{"prompt only is left alone", feedbackFillIn, feedbackFillIn},
+		// The bare prompt is not feedback: the core receives an empty text
+		// event and asks again.
+		{"prompt only becomes empty", feedbackFillIn, ""},
+		{"prompt and spaces only becomes empty", " " + feedbackFillIn + " \n ", ""},
 		{"ordinary text is untouched", "幫我叫小明查報價", "幫我叫小明查報價"},
 		{"prompt in the middle is untouched", "我的" + feedbackFillIn + "沒有", "我的" + feedbackFillIn + "沒有"},
 	}

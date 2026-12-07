@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -72,9 +73,28 @@ func (o *Orchestrator) draft(ctx context.Context, taskID string) error {
 	if err != nil {
 		return o.draftFailed(ctx, log, task, err)
 	}
+	updated, err := o.storeDraft(ctx, log, task, out)
+	if err != nil || updated == nil {
+		return err
+	}
+	log.Info("draft submitted", slog.Int("revision", updated.Revision))
+	return o.deliverCard(ctx, updated)
+}
+
+// storeDraft records the draft's tool calls and moves the task to
+// WAITING_APPROVAL with the draft as its next revision. It returns nil
+// (and no error) when the lease was lost meanwhile.
+//
+// It runs detached from ctx: the draft is finished and already paid for, so
+// neither a handler deadline nor a shutdown that arrives now should throw it
+// away. The attempt fence (ExpectAttempt) still rejects it if another worker
+// took the task over.
+func (o *Orchestrator) storeDraft(ctx context.Context, log *slog.Logger, task *domain.Task, out *ports.DraftOutput) (*domain.Task, error) {
+	sctx, cancel := detached(ctx)
+	defer cancel()
 	for _, tr := range out.Trace {
-		err := o.recordEvent(ctx, domain.TaskEvent{
-			TaskID: taskID, Type: domain.TaskEventToolCalled, Actor: domain.ActorAgent, Payload: jsonPayload(tr),
+		err := o.recordEvent(sctx, domain.TaskEvent{
+			TaskID: task.ID, Type: domain.TaskEventToolCalled, Actor: domain.ActorAgent, Payload: jsonPayload(tr),
 		})
 		if err != nil {
 			// The audit trail of read-only lookups is not worth losing the
@@ -84,11 +104,11 @@ func (o *Orchestrator) draft(ctx context.Context, taskID string) error {
 	}
 
 	draft := out.Draft
-	updated, err := o.transition(ctx, ports.TaskTransition{
-		TaskID:        taskID,
+	updated, err := o.transition(sctx, ports.TaskTransition{
+		TaskID:        task.ID,
 		From:          []domain.TaskStatus{domain.StatusInProgress},
 		To:            domain.StatusWaitingApproval,
-		ExpectAttempt: intPtr(attempt),
+		ExpectAttempt: intPtr(task.Attempt),
 		Patch: ports.TaskPatch{
 			Draft:         &draft,
 			BumpRevision:  true,
@@ -106,23 +126,24 @@ func (o *Orchestrator) draft(ctx context.Context, taskID string) error {
 	})
 	if errors.Is(err, ports.ErrConflict) {
 		log.Warn("lease lost while drafting; draft discarded")
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
-	log.Info("draft submitted", slog.Int("revision", updated.Revision))
-	return o.deliverCard(ctx, updated)
+	return updated, nil
 }
 
-// runDraft calls the employee agent, bounded by the lease: past it another
-// worker may take the task over and this run would be wasted.
+// runDraft calls the employee agent, bounded by draftTimeout(Lease): past
+// the lease another worker may take the task over and this run would be
+// wasted, and the margin left keeps time inside the lease to store the
+// draft and deliver its card.
 func (o *Orchestrator) runDraft(ctx context.Context, task *domain.Task) (*ports.DraftOutput, error) {
 	assigner, assignee, err := o.parties(ctx, task)
 	if err != nil {
 		return nil, err
 	}
-	draftCtx, cancel := context.WithTimeout(ctx, o.cfg.Lease)
+	draftCtx, cancel := context.WithTimeout(ctx, draftTimeout(o.cfg.Lease))
 	defer cancel()
 	out, err := o.employee.Draft(draftCtx, ports.DraftInput{
 		Task: *task, Assigner: assigner, Assignee: assignee, Now: o.clock.Now(),
@@ -139,7 +160,16 @@ func (o *Orchestrator) runDraft(ctx context.Context, task *domain.Task) (*ports.
 // draftFailed records a failed drafting attempt. On the last allowed attempt
 // the task FAILS; otherwise it goes back to its queue and the cause is
 // returned so the bus redelivers with backoff.
+//
+// The bookkeeping runs detached from ctx, because the most common reason a
+// draft stops is that ctx ended (shutdown, handler time-out): the lease must
+// still be released at once, not left to expire. The interrupted attempt
+// stays counted all the same: the attempt number is the fencing token of
+// the lease, and handing the same number out twice would let a stale worker
+// pass the ExpectAttempt check.
 func (o *Orchestrator) draftFailed(ctx context.Context, log *slog.Logger, task *domain.Task, cause error) error {
+	ctx, cancel := detached(ctx)
+	defer cancel()
 	attempt := task.Attempt
 	log.Warn("drafting failed", slog.Any("error", cause))
 	if err := o.recordEvent(ctx, *errorEvent(task.ID, "draft", attempt, cause)); err != nil {
@@ -172,7 +202,7 @@ func (o *Orchestrator) fail(ctx context.Context, task *domain.Task, attempt int,
 }
 
 func (o *Orchestrator) failFrom(ctx context.Context, task *domain.Task, from domain.TaskStatus, attempt int, reason string) error {
-	failed, err := o.transition(ctx, ports.TaskTransition{
+	return o.closeFailed(ctx, ports.TaskTransition{
 		TaskID:        task.ID,
 		From:          []domain.TaskStatus{from},
 		To:            domain.StatusFailed,
@@ -180,14 +210,20 @@ func (o *Orchestrator) failFrom(ctx context.Context, task *domain.Task, from dom
 		Patch:         ports.TaskPatch{FailureReason: strPtr(reason)},
 		Event:         statusEvent(domain.ActorSystem, map[string]any{"reason": reason, "attempt": attempt}),
 	})
+}
+
+// closeFailed applies tr, a transition to FAILED, and sends the closing
+// notifications. A conflict means another worker moved the task on.
+func (o *Orchestrator) closeFailed(ctx context.Context, tr ports.TaskTransition) error {
+	failed, err := o.transition(ctx, tr)
 	if errors.Is(err, ports.ErrConflict) {
-		o.log.Info("task moved on before it could be failed", slog.String("task_id", task.ID))
+		o.log.Info("task moved on before it could be failed", slog.String("task_id", tr.TaskID))
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	o.log.Warn("task failed", slog.String("task_id", task.ID), slog.String("reason", reason))
+	o.log.Warn("task failed", slog.String("task_id", failed.ID), slog.String("reason", failed.FailureReason))
 	return o.notifyClosure(ctx, failed)
 }
 
@@ -197,10 +233,26 @@ func (o *Orchestrator) failFrom(ctx context.Context, task *domain.Task, from dom
 // Every action carries an idempotency key derived from the task, revision
 // and position, so re-running after a crash or a partial failure never
 // repeats a side effect.
+//
+// An action that rejects its arguments (*ports.ToolArgumentError: the slot
+// is taken or already past, say) will never succeed as written, so no
+// retries are spent on it: when it is the first action, nothing of the
+// approval has happened yet and the agent redrafts; otherwise the task
+// FAILS, saying what was done and what was not.
 func (o *Orchestrator) execute(ctx context.Context, task *domain.Task) error {
 	log := o.log.With(slog.String("task_id", task.ID), slog.Int("attempt", task.Attempt))
 	results, err := o.runActions(ctx, task)
 	if err != nil {
+		var (
+			argErr *ports.ToolArgumentError
+			actErr *actionError
+		)
+		if errors.As(err, &argErr) && errors.As(err, &actErr) {
+			if actErr.index == 0 {
+				return o.redraftRejectedAction(ctx, log, task, argErr)
+			}
+			return o.failRejectedAction(ctx, log, task, results, actErr, argErr)
+		}
 		return o.executionFailed(ctx, log, task, err)
 	}
 	done, err := o.transition(ctx, ports.TaskTransition{
@@ -224,6 +276,21 @@ func (o *Orchestrator) execute(ctx context.Context, task *domain.Task) error {
 	return o.notifyClosure(ctx, done)
 }
 
+// actionError is the failure of one planned action, with its position.
+type actionError struct {
+	index int
+	tool  string
+	err   error
+}
+
+func (e *actionError) Error() string {
+	return fmt.Sprintf("action %d (%s): %v", e.index, e.tool, e.err)
+}
+
+func (e *actionError) Unwrap() error { return e.err }
+
+// runActions executes the planned actions in order. On failure it returns
+// the results of the actions that ran before it and an *actionError.
 func (o *Orchestrator) runActions(ctx context.Context, task *domain.Task) ([]domain.ActionResult, error) {
 	if task.Draft == nil || len(task.Draft.PlannedActions) == 0 {
 		return nil, nil
@@ -242,7 +309,7 @@ func (o *Orchestrator) runActions(ctx context.Context, task *domain.Task) ([]dom
 			IdempotencyKey: key,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("action %d (%s): %w", i, action.Tool, err)
+			return results, &actionError{index: i, tool: action.Tool, err: err}
 		}
 		result := domain.ActionResult{
 			Tool: action.Tool, Summary: res.Summary, Output: res.Content, ExecutedAt: o.clock.Now(),
@@ -261,6 +328,80 @@ func (o *Orchestrator) runActions(ctx context.Context, task *domain.Task) ([]dom
 		}
 	}
 	return results, nil
+}
+
+// redraftRejectedAction sends an approved task back to its agent because
+// its first action cannot run as planned: APPROVED -> REVISING with the
+// tool's explanation as system feedback, so the normal loop produces a new
+// card. The assignee is told in the chat.
+func (o *Orchestrator) redraftRejectedAction(ctx context.Context, log *slog.Logger, task *domain.Task, argErr *ports.ToolArgumentError) error {
+	log.Warn("approved action rejected its arguments; redrafting", slog.String("tool", argErr.Tool),
+		slog.String("problem", argErr.Message))
+	updated, err := o.transition(ctx, ports.TaskTransition{
+		TaskID:         task.ID,
+		From:           []domain.TaskStatus{domain.StatusApproved},
+		To:             domain.StatusRevising,
+		ExpectRevision: intPtr(task.Revision),
+		ExpectAttempt:  intPtr(task.Attempt),
+		Patch: ports.TaskPatch{
+			AppendFeedback: &domain.Feedback{
+				Revision: task.Revision, Text: msgActionRejectedFeedback(argErr.Message), At: o.clock.Now(),
+			},
+			ResetAttempt: true,
+		},
+		Event: statusEvent(domain.ActorSystem, map[string]any{
+			"reason": "action_rejected", "revision": task.Revision, "tool": argErr.Tool, "problem": argErr.Message,
+		}),
+	})
+	if errors.Is(err, ports.ErrConflict) {
+		log.Info("another worker moved the task on meanwhile")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	assignee, err := o.employees.Get(ctx, task.AssigneeID)
+	if err == nil {
+		_, err = o.sendTo(ctx, updated, *assignee, domain.TextMessage(msgActionRejected(*updated, argErr.Message)))
+	}
+	if err != nil {
+		// The new card explains the change too; this notice is a courtesy.
+		log.Warn("cannot tell the assignee about the redraft", slog.Any("error", err))
+	}
+	o.nudge(ctx, task.ID)
+	return nil
+}
+
+// failRejectedAction FAILS an approved task whose later action cannot run
+// as planned after earlier ones already did: redrafting would repeat them.
+// The executed results are kept so the report lists them.
+func (o *Orchestrator) failRejectedAction(ctx context.Context, log *slog.Logger, task *domain.Task, results []domain.ActionResult,
+	actErr *actionError, argErr *ports.ToolArgumentError) error {
+	log.Warn("approved action rejected its arguments after earlier actions ran",
+		slog.Int("index", actErr.index), slog.String("tool", actErr.tool), slog.String("problem", argErr.Message))
+	done := make([]string, 0, len(results))
+	for _, r := range results {
+		done = append(done, cmp.Or(r.Summary, r.Tool))
+	}
+	name := actErr.tool
+	if d := task.Draft; d != nil && actErr.index < len(d.PlannedActions) {
+		name = cmp.Or(d.PlannedActions[actErr.index].Description, name)
+	}
+	reason := msgReasonActionRejected(done, name, argErr.Message)
+	return o.closeFailed(ctx, ports.TaskTransition{
+		TaskID:         task.ID,
+		From:           []domain.TaskStatus{domain.StatusApproved},
+		To:             domain.StatusFailed,
+		ExpectRevision: intPtr(task.Revision),
+		ExpectAttempt:  intPtr(task.Attempt),
+		Patch: ports.TaskPatch{
+			FailureReason: strPtr(reason),
+			Result:        &domain.TaskResult{Actions: results},
+		},
+		Event: statusEvent(domain.ActorSystem, map[string]any{
+			"reason": "action_rejected", "index": actErr.index, "tool": actErr.tool, "problem": argErr.Message,
+		}),
+	})
 }
 
 // executionFailed counts a failed execution attempt; when the attempts are

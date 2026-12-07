@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -91,7 +92,7 @@ func validSubmit(id string) domain.ToolCall {
 			{Title: " 報價重點 ", Items: []string{" Q-2026-0915｜NT$1,260,000｜議價中 ", "", "  "}},
 			{Title: "空白區塊", Items: []string{" "}},
 		},
-		Meeting: &ports.MeetingArgs{Title: "大安科技檢討會", Start: "2026-12-16T06:00:00Z", End: "2026-12-16T07:00:00Z", Agenda: " 檢討報價 "},
+		Meeting: &ports.MeetingArgs{Title: "大安科技檢討會", Start: "2026-12-16T14:00:00+08:00", End: "2026-12-16T15:00:00+08:00", Agenda: " 檢討報價 "},
 		Notes:   "客戶要求付款條件延長。",
 	})
 }
@@ -632,4 +633,302 @@ func TestNormalizeSectionsCaps(t *testing.T) {
 			t.Errorf("items = %d, want %d", len(s.Items), maxSectionItems)
 		}
 	}
+}
+
+// submitMeeting is a submit_draft call proposing m.
+func submitMeeting(id string, m ports.MeetingArgs) domain.ToolCall {
+	return call(id, ports.FuncSubmitDraft, ports.SubmitDraftArgs{Summary: "完成", Meeting: &m})
+}
+
+func TestDraftMeetingMustBeInTheFutureAndInLocalOffset(t *testing.T) {
+	cases := []struct {
+		name  string
+		m     ports.MeetingArgs
+		wants []string
+	}{
+		{"in the past", ports.MeetingArgs{Title: "檢討會", Start: "2026-12-01T14:00:00+08:00", End: "2026-12-01T15:00:00+08:00"},
+			[]string{"meeting.start", "不在未來", "2026-12-08T10:00:00+08:00", "重新提交"}},
+		{"starting now", ports.MeetingArgs{Title: "檢討會", Start: "2026-12-08T10:00:00+08:00", End: "2026-12-08T11:00:00+08:00"},
+			[]string{"不在未來"}},
+		{"UTC Z", ports.MeetingArgs{Title: "檢討會", Start: "2026-12-16T14:00:00Z", End: "2026-12-16T15:00:00Z"},
+			[]string{"meeting.start", "+00:00", "+08:00", "不要用 Z", "重新提交"}},
+		{"foreign offset on end", ports.MeetingArgs{Title: "檢討會", Start: "2026-12-16T14:00:00+08:00", End: "2026-12-16T16:00:00+09:00"},
+			[]string{"meeting.end", "+09:00", "+08:00"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			llm := newFakeLLM(toolCalls(submitMeeting("bad", tc.m)), toolCalls(validSubmit("ok")))
+			out, err := newTestEmployee(t, llm, testTools(), 0).Draft(context.Background(), draftInput())
+			if err != nil {
+				t.Fatalf("Draft: %v", err)
+			}
+			assertWellFormed(t, out.Transcript)
+			msg := toolError(t, toolMessages(out.Transcript)[0])
+			for _, want := range tc.wants {
+				if !strings.Contains(msg, want) {
+					t.Errorf("error %q does not mention %q", msg, want)
+				}
+			}
+			// The model saw the instruction before its second try.
+			second := llm.calls()[1].Messages
+			if last := second[len(second)-1]; last.Role != domain.ChatRoleTool || last.ToolCallID != "bad" {
+				t.Errorf("second request ends with %+v", last)
+			}
+			if out.Draft.Meeting == nil || out.Draft.Meeting.Start.Day() != 16 {
+				t.Errorf("meeting = %+v", out.Draft.Meeting)
+			}
+		})
+	}
+}
+
+func TestDraftMeetingOffsetFollowsTheZoneAtThatInstant(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skipf("tzdata unavailable: %v", err)
+	}
+	now := time.Date(2026, 3, 2, 9, 0, 0, 0, ny) // EST, -05:00
+	// After the DST switch on 2026-03-08 New York is at -04:00.
+	if _, problem := buildDraft(`{"summary":"s","meeting":{"title":"m","start":"2026-03-10T10:00:00-04:00","end":"2026-03-10T11:00:00-04:00"}}`,
+		assignee(), ny, now); problem != "" {
+		t.Errorf("the zone's own DST offset was rejected: %s", problem)
+	}
+	if _, problem := buildDraft(`{"summary":"s","meeting":{"title":"m","start":"2026-03-10T10:00:00-05:00","end":"2026-03-10T11:00:00-05:00"}}`,
+		assignee(), ny, now); !strings.Contains(problem, "-04:00") {
+		t.Errorf("the offset of another instant was accepted: %q", problem)
+	}
+}
+
+func TestDraftAlternativeSlots(t *testing.T) {
+	m := ports.MeetingArgs{
+		Title: "檢討會", Start: "2026-12-16T14:00:00+08:00", End: "2026-12-16T15:00:00+08:00",
+		Alternatives: []ports.SlotArgs{
+			{Start: "2026-12-16T15:00:00+08:00", End: "2026-12-16T16:00:00+08:00"}, // kept
+			{Start: "2026-12-16T14:00:00+08:00", End: "2026-12-16T15:00:00+08:00"}, // the proposal itself
+			{Start: "2026-12-01T10:00:00+08:00", End: "2026-12-01T11:00:00+08:00"}, // past
+			{Start: "2026-12-17T02:00:00Z", End: "2026-12-17T03:00:00Z"},           // foreign offset
+			{Start: "明天下午", End: "2026-12-17T15:00:00+08:00"},                      // unparseable
+			{Start: "2026-12-17T15:00:00+08:00", End: "2026-12-17T14:00:00+08:00"}, // inverted
+			{Start: "2026-12-17T10:00:00+08:00", End: "2026-12-17T11:00:00+08:00"}, // kept
+			{Start: "2026-12-16T15:00:00+08:00", End: "2026-12-16T16:00:00+08:00"}, // repeat
+		},
+	}
+	llm := newFakeLLM(toolCalls(submitMeeting("c1", m)))
+	out, err := newTestEmployee(t, llm, testTools(), 0).Draft(context.Background(), draftInput())
+	if err != nil {
+		t.Fatalf("Draft: %v", err)
+	}
+	got := out.Draft.AlternativeSlots
+	want := []domain.TimeSlot{
+		{Start: time.Date(2026, 12, 16, 15, 0, 0, 0, taipei), End: time.Date(2026, 12, 16, 16, 0, 0, 0, taipei)},
+		{Start: time.Date(2026, 12, 17, 10, 0, 0, 0, taipei), End: time.Date(2026, 12, 17, 11, 0, 0, 0, taipei)},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("alternatives = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if !got[i].Start.Equal(want[i].Start) || !got[i].End.Equal(want[i].End) || got[i].Start.Location() != taipei {
+			t.Errorf("alternative %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+	// Alternatives never become actions: only the proposed meeting is booked.
+	if len(out.Draft.PlannedActions) != 1 || strings.Contains(string(out.Draft.PlannedActions[0].Arguments), "alternatives") {
+		t.Errorf("planned actions = %+v", out.Draft.PlannedActions)
+	}
+}
+
+func TestDraftAlternativeSlotsAreCapped(t *testing.T) {
+	m := ports.MeetingArgs{Title: "檢討會", Start: "2026-12-16T09:00:00+08:00", End: "2026-12-16T10:00:00+08:00"}
+	for h := 10; h < 18; h++ {
+		m.Alternatives = append(m.Alternatives, ports.SlotArgs{
+			Start: time.Date(2026, 12, 16, h, 0, 0, 0, taipei).Format(time.RFC3339),
+			End:   time.Date(2026, 12, 16, h+1, 0, 0, 0, taipei).Format(time.RFC3339),
+		})
+	}
+	d, problem := buildDraft(call("c", ports.FuncSubmitDraft, ports.SubmitDraftArgs{Summary: "s", Meeting: &m}).Arguments, assignee(), taipei, testNow)
+	if problem != "" || len(d.AlternativeSlots) != maxAlternativeSlots {
+		t.Fatalf("problem %q, alternatives %d", problem, len(d.AlternativeSlots))
+	}
+}
+
+func TestSubmitDraftSchemaOffersAlternativesInPortableSubset(t *testing.T) {
+	raw := submitDraftSpec().Parameters
+	var schema map[string]any
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		t.Fatal(err)
+	}
+	assertSchemaKeywords(t, "$", schema)
+	meeting := schema["properties"].(map[string]any)["meeting"].(map[string]any)
+	alts, ok := meeting["properties"].(map[string]any)["alternatives"].(map[string]any)
+	if !ok || alts["type"] != "array" {
+		t.Fatalf("meeting.alternatives = %v", alts)
+	}
+	if desc, _ := alts["description"].(string); !strings.Contains(desc, "不要寫進 sections") {
+		t.Errorf("alternatives description = %q", desc)
+	}
+	item := alts["items"].(map[string]any)
+	if req, _ := item["required"].([]any); len(req) != 2 {
+		t.Errorf("alternative items must require start and end: %v", item)
+	}
+	notes := schema["properties"].(map[string]any)["notes"].(map[string]any)
+	if desc, _ := notes["description"].(string); !strings.Contains(desc, "審核卡片") {
+		t.Errorf("notes description must say the reviewer sees it: %q", desc)
+	}
+}
+
+// assertSchemaKeywords checks that a schema node uses only the keywords that
+// every supported provider accepts.
+func assertSchemaKeywords(t *testing.T, path string, node map[string]any) {
+	t.Helper()
+	allowed := map[string]bool{"type": true, "properties": true, "required": true, "description": true, "enum": true, "items": true}
+	for k, v := range node {
+		if !allowed[k] {
+			t.Errorf("%s uses non-portable keyword %q", path, k)
+		}
+		switch k {
+		case "properties":
+			for name, sub := range v.(map[string]any) {
+				assertSchemaKeywords(t, path+"."+name, sub.(map[string]any))
+			}
+		case "items":
+			assertSchemaKeywords(t, path+"[]", v.(map[string]any))
+		}
+	}
+}
+
+func TestEmployeePromptAsksForLocalOffsetAndAlternatives(t *testing.T) {
+	sys := employeeSystemPrompt(draftInput(), taipei)
+	for _, want := range []string{"+08:00", "不要用 Z", "meeting.alternatives", "notes"} {
+		if !strings.Contains(sys, want) {
+			t.Errorf("system prompt misses %q", want)
+		}
+	}
+}
+
+func TestRedraftReplayKeepsToolCallExtra(t *testing.T) {
+	stored := storedTranscript()
+	sig := json.RawMessage(`{"google":{"thought_signature":"c2lnbmF0dXJl"}}`)
+	stored[2].ToolCalls[0].Extra = sig
+	in := draftInput()
+	in.Task.Revision = 1
+	in.Task.Transcript = stored
+	in.Task.Feedback = []domain.Feedback{{Revision: 1, Text: "改成下週四早上"}}
+	llm := newFakeLLM(toolCalls(validSubmit("n1")))
+	if _, err := newTestEmployee(t, llm, testTools(), 0).Draft(context.Background(), in); err != nil {
+		t.Fatalf("Draft: %v", err)
+	}
+	first := llm.calls()[0].Messages
+	if len(first) != len(stored)+1 || string(first[2].ToolCalls[0].Extra) != string(sig) {
+		t.Fatalf("replayed tool call lost its metadata: %+v", first[2])
+	}
+}
+
+// longTranscript is a stored conversation of many rejected revisions.
+func longTranscript(rounds int) []domain.ChatMessage {
+	msgs := []domain.ChatMessage{
+		{Role: domain.ChatRoleSystem, Content: "舊的系統訊息"},
+		{Role: domain.ChatRoleUser, Content: "舊的任務說明"},
+	}
+	big := strings.Repeat("報價資料", 300)
+	for i := range rounds {
+		id := func(s string) string { return s + string(rune('a'+i%26)) + strings.Repeat("x", i/26) }
+		msgs = append(msgs,
+			domain.ChatMessage{Role: domain.ChatRoleAssistant, ToolCalls: []domain.ToolCall{
+				{ID: id("q"), Name: ports.ToolCRMSearchQuotes, Arguments: `{"customer_name":"大安科技"}`, Extra: json.RawMessage(`{"sig":"abc"}`)},
+			}},
+			domain.ChatMessage{Role: domain.ChatRoleTool, ToolCallID: id("q"), Name: ports.ToolCRMSearchQuotes, Content: big},
+			domain.ChatMessage{Role: domain.ChatRoleAssistant, ToolCalls: []domain.ToolCall{validSubmit(id("s"))}},
+			domain.ChatMessage{Role: domain.ChatRoleTool, ToolCallID: id("s"), Name: ports.FuncSubmitDraft, Content: `{"status":"submitted"}`},
+			domain.ChatMessage{Role: domain.ChatRoleUser, Content: "請改時間"},
+		)
+	}
+	return msgs
+}
+
+func TestRedraftOverBudgetStartsFromCompactSummary(t *testing.T) {
+	start := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC) // stored in UTC, shown in Taipei
+	in := draftInput()
+	in.Task.Revision = 12
+	in.Task.Transcript = longTranscript(12)
+	in.Task.Draft = &domain.Draft{
+		Summary:          "建議 12/16（三）22:00 開會。",
+		Sections:         []domain.CardSection{{Title: "報價重點", Items: []string{"Q-2026-0915｜NT$1,260,000"}}},
+		Meeting:          &domain.MeetingProposal{Title: "大安科技檢討會", Start: start, End: start.Add(time.Hour)},
+		AlternativeSlots: []domain.TimeSlot{{Start: start.Add(2 * time.Hour), End: start.Add(3 * time.Hour)}},
+		Notes:            "窗口休假。",
+		PlannedActions:   []domain.PlannedAction{{Tool: ports.ToolCalendarCreateMeeting, Arguments: json.RawMessage(`{"secret":"planned"}`)}},
+	}
+	for r := 1; r <= 12; r++ {
+		in.Task.Feedback = append(in.Task.Feedback, domain.Feedback{Revision: r, Text: fmt.Sprintf("第%d次意見", r)})
+	}
+	in.Task.Feedback[11].Text = "改成下週四早上"
+
+	llm := newFakeLLM(toolCalls(slotsCall("n1")), toolCalls(validSubmit("n2")))
+	out, err := newTestEmployee(t, llm, testTools(), 0).Draft(context.Background(), in)
+	if err != nil {
+		t.Fatalf("Draft: %v", err)
+	}
+	first := llm.calls()[0].Messages
+	if len(first) != 2 || first[0].Role != domain.ChatRoleSystem || first[1].Role != domain.ChatRoleUser {
+		t.Fatalf("compact redraft request = %d messages: %+v", len(first), first)
+	}
+	body := first[1].Content
+	for _, want := range []string{
+		in.Task.Instructions, in.Task.OriginalRequest, // the brief
+		"第 12 版草稿", `"summary":"建議 12/16（三）22:00 開會。"`, `"start":"2026-12-16T22:00:00+08:00"`, `"notes":"窗口休假。"`, `"alternative_slots"`, // the draft
+		"改成下週四早上", "submit_draft", // the latest feedback
+		"第 11 版：第11次意見", "第 7 版：第7次意見", // the earlier feedback, capped
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("compact message misses %q", want)
+		}
+	}
+	for _, unwanted := range []string{"報價資料報價資料", "planned_actions", "第 6 版：", "舊的任務說明"} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("compact message still carries %q", unwanted)
+		}
+	}
+	assertWellFormed(t, first)
+	assertWellFormed(t, out.Transcript)
+	if n := len(out.Transcript); n != 2+4 {
+		t.Errorf("stored transcript after compaction has %d messages, want 6", n)
+	}
+	if !withinReplayBudget(out.Transcript[1:]) {
+		t.Error("the new transcript must be replayable on the next redraft")
+	}
+}
+
+func TestReplayBudget(t *testing.T) {
+	small := longTranscript(1)[1:]
+	if !withinReplayBudget(small) || !replayable(small) {
+		t.Fatal("a short transcript must be replayed as it is")
+	}
+	if withinReplayBudget(longTranscript(9)[1:]) { // 46 messages
+		t.Error("message budget not applied")
+	}
+	huge := []domain.ChatMessage{{Role: domain.ChatRoleUser, Content: strings.Repeat("字", MaxReplayChars+1)}}
+	if withinReplayBudget(huge) {
+		t.Error("character budget not applied")
+	}
+	args := []domain.ChatMessage{{Role: domain.ChatRoleAssistant, ToolCalls: []domain.ToolCall{{Arguments: strings.Repeat("a", MaxReplayChars), Extra: json.RawMessage(`"x"`)}}}}
+	if withinReplayBudget(args) {
+		t.Error("tool call arguments and metadata must count")
+	}
+}
+
+func TestRedraftWithBrokenStoredTranscriptIsCompacted(t *testing.T) {
+	broken := storedTranscript()
+	broken = append(broken[:3], broken[4:]...) // drop the tool answer of old1
+	in := draftInput()
+	in.Task.Revision = 1
+	in.Task.Transcript = broken
+	in.Task.Feedback = []domain.Feedback{{Revision: 1, Text: "改成下週四早上"}}
+	llm := newFakeLLM(toolCalls(validSubmit("n1")))
+	if _, err := newTestEmployee(t, llm, testTools(), 0).Draft(context.Background(), in); err != nil {
+		t.Fatalf("Draft: %v", err)
+	}
+	first := llm.calls()[0].Messages
+	if len(first) != 2 {
+		t.Fatalf("a transcript with an unanswered tool call must not be replayed: %+v", first)
+	}
+	assertWellFormed(t, first)
 }

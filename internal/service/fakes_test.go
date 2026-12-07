@@ -233,6 +233,53 @@ func (a *recordingAdapter) messages() []sentMessage {
 	return slices.Clone(a.sent)
 }
 
+// flakyAdapter wraps the mock adapter and fails sends to chosen recipients:
+// fail[recipient] > 0 fails that many sends, < 0 fails all of them. With
+// lossy set a failing send is delivered anyway (the platform accepted it but
+// the response was lost), which shows what a re-send looks like.
+type flakyAdapter struct {
+	ports.ChannelAdapter
+	mu    sync.Mutex
+	fail  map[string]int
+	lossy bool
+}
+
+func (a *flakyAdapter) SendMessage(ctx context.Context, to string, msg domain.OutboundMessage) error {
+	a.mu.Lock()
+	n := a.fail[to]
+	if n > 0 {
+		a.fail[to]--
+	}
+	lossy := a.lossy
+	a.mu.Unlock()
+	if n == 0 {
+		return a.ChannelAdapter.SendMessage(ctx, to, msg)
+	}
+	if lossy {
+		if err := a.ChannelAdapter.SendMessage(ctx, to, msg); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("send to %s: %w", to, errTest)
+}
+
+func (a *flakyAdapter) setFail(recipient string, n int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.fail[recipient] = n
+}
+
+// flaky replaces the harness's mock channel by a flakyAdapter around it.
+func (h *harness) flaky() *flakyAdapter {
+	h.t.Helper()
+	f := &flakyAdapter{ChannelAdapter: h.mock, fail: map[string]int{}}
+	h.channels.remove(domain.ChannelMock)
+	if err := h.channels.Register(f); err != nil {
+		h.t.Fatal(err)
+	}
+	return f
+}
+
 // ---- agents --------------------------------------------------------------------
 
 type planFunc func(in ports.SupervisorInput) (*ports.SupervisorPlan, error)
@@ -362,6 +409,9 @@ type fakeTools struct {
 	calls    []toolCall
 	effects  map[string]int
 	failLeft int
+	// reject, when set, may refuse a call before it has any effect, the way
+	// calendar_create_meeting refuses a slot that is taken or past.
+	reject func(in ports.ToolInput) error
 }
 
 func newFakeTools() *fakeTools { return &fakeTools{effects: make(map[string]int)} }
@@ -377,6 +427,11 @@ func (f *fakeTools) Execute(_ context.Context, name string, in ports.ToolInput) 
 	if f.failLeft > 0 {
 		f.failLeft--
 		return ports.ToolResult{}, errors.New("calendar backend unavailable")
+	}
+	if f.reject != nil {
+		if err := f.reject(in); err != nil {
+			return ports.ToolResult{}, err
+		}
 	}
 	if f.effects[in.IdempotencyKey] == 0 {
 		f.effects[in.IdempotencyKey] = 1
@@ -439,7 +494,7 @@ func newHarnessWith(t *testing.T, cfg Config) *harness {
 	}
 	h.channels = newTestRegistry(h.mock)
 	o, err := New(cfg, Deps{
-		Tasks: h.store.Tasks, Employees: h.store.Employees, Inbox: h.store.Inbox,
+		Tasks: h.store.Tasks, Employees: h.store.Employees, Inbox: h.store.Inbox, Conversations: h.store.Conversations,
 		Channels: h.channels, Bus: h.bus, Supervisor: h.sup, Employee: h.agent, Tools: h.tools,
 		Clock: clock, Logger: logger,
 	})
@@ -650,6 +705,15 @@ func action(t *testing.T, c domain.ApprovalCard, typ domain.ActionType) domain.C
 		t.Fatalf("card has no %s action: %+v", typ, c.Actions)
 	}
 	return a
+}
+
+// keyedTo returns the idempotency keys of the messages sent to user.
+func (h *harness) keyedTo(user string) []string {
+	var out []string
+	for _, r := range h.mock.Messages(user) {
+		out = append(out, r.IdempotencyKey)
+	}
+	return out
 }
 
 func countOf(list []string, want string) int {

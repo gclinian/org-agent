@@ -59,7 +59,12 @@ func fullCard() domain.ApprovalCard {
 			}},
 			{Title: "待確認事項", Items: []string{"議價中報價的底價", "付款條件是否維持月結 60 天"}},
 		},
-		Meeting:   fixtureMeeting(),
+		Meeting: fixtureMeeting(),
+		AlternativeSlots: []domain.TimeSlot{
+			{Start: time.Date(2026, 12, 17, 10, 0, 0, 0, taipei), End: time.Date(2026, 12, 17, 11, 0, 0, 0, taipei)},
+			{Start: time.Date(2026, 12, 18, 15, 30, 0, 0, taipei), End: time.Date(2026, 12, 18, 16, 30, 0, 0, taipei)},
+		},
+		Notes:     "林總指定的週三 10:00 已有其他會議，改提同日下午的空檔。",
 		Actions:   cardActions(1),
 		CreatedAt: time.Date(2026, 12, 8, 10, 0, 0, 0, taipei),
 	}
@@ -86,6 +91,10 @@ func revisedCard() domain.ApprovalCard {
 	c.RevisionNote = "會議改到下週四早上，並請把議價中的那筆單獨列出來。"
 	c.Meeting.Start = time.Date(2026, 12, 17, 10, 0, 0, 0, taipei)
 	c.Meeting.End = time.Date(2026, 12, 17, 11, 0, 0, 0, taipei)
+	c.AlternativeSlots = []domain.TimeSlot{
+		{Start: time.Date(2026, 12, 17, 14, 0, 0, 0, taipei), End: time.Date(2026, 12, 17, 15, 0, 0, 0, taipei)},
+	}
+	c.Notes = ""
 	c.Actions = cardActions(2)
 	return c
 }
@@ -104,6 +113,7 @@ func completedReport() domain.TaskReport {
 		},
 		Meeting:   fixtureMeeting(),
 		Outcomes:  []string{"已建立會議「大安科技報價檢討會」12/16（三）14:00–15:00"},
+		Notes:     "議價中的報價尚待客戶回覆，結果出來後會再更新。",
 		Revisions: 2,
 		ClosedAt:  time.Date(2026, 12, 9, 16, 30, 0, 0, taipei),
 	}
@@ -354,6 +364,11 @@ func hugeCard() domain.ApprovalCard {
 		}
 		c.Sections = append(c.Sections, s)
 	}
+	c.Notes = long
+	for i := range 20 {
+		day := time.Date(2026, 12, 10+i, 9, 0, 0, 0, taipei)
+		c.AlternativeSlots = append(c.AlternativeSlots, domain.TimeSlot{Start: day, End: day.Add(time.Hour)})
+	}
 	c.Meeting.Title = long
 	c.Meeting.Location = long
 	for range 50 {
@@ -413,6 +428,7 @@ func TestFlexRespectsLimits(t *testing.T) {
 	report := completedReport()
 	report.Summary = card.Summary
 	report.Sections = card.Sections
+	report.Notes = card.Notes
 	for range 30 {
 		report.Outcomes = append(report.Outcomes, card.Summary)
 	}
@@ -443,5 +459,109 @@ func TestAltText(t *testing.T) {
 	}
 	if got := AltText("短訊息"); got != "短訊息" {
 		t.Fatalf("short altText changed: %q", got)
+	}
+}
+
+// flexTexts returns every text component's text in document order.
+func flexTexts(t *testing.T, b *mapi.FlexBubble) []string {
+	t.Helper()
+	data, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var generic any
+	if err := json.Unmarshal(data, &generic); err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	var walk func(v any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			if x["type"] == "text" {
+				s, _ := x["text"].(string)
+				out = append(out, s)
+			}
+			for _, k := range []string{"header", "hero", "body", "footer"} {
+				if c, ok := x[k]; ok {
+					walk(c)
+				}
+			}
+			if c, ok := x["contents"]; ok {
+				walk(c)
+			}
+		case []any:
+			for _, c := range x {
+				walk(c)
+			}
+		}
+	}
+	walk(generic)
+	return out
+}
+
+func indexOf(list []string, s string) int {
+	for i, v := range list {
+		if v == s {
+			return i
+		}
+	}
+	return -1
+}
+
+// The agent's caveats and alternative slots must reach the reviewer, with
+// the alternatives right after the proposed meeting.
+func TestApprovalFlexShowsAlternativesAndNotes(t *testing.T) {
+	card := fullCard()
+	texts := flexTexts(t, BuildApprovalFlex(card))
+	meeting := indexOf(texts, domain.FormatTimeRange(card.Meeting.Start, card.Meeting.End))
+	alt := indexOf(texts, "其他可行時段")
+	slot0 := indexOf(texts, domain.FormatTimeRange(card.AlternativeSlots[0].Start, card.AlternativeSlots[0].End))
+	slot1 := indexOf(texts, domain.FormatTimeRange(card.AlternativeSlots[1].Start, card.AlternativeSlots[1].End))
+	notesLabel := indexOf(texts, "備註")
+	notes := indexOf(texts, card.Notes)
+	if meeting < 0 || alt < 0 || slot0 < 0 || slot1 < 0 || notesLabel < 0 || notes < 0 {
+		t.Fatalf("missing content in %q", texts)
+	}
+	if !(meeting < alt && alt < slot0 && slot0 < slot1 && slot1 < notesLabel && notesLabel < notes) {
+		t.Fatalf("unexpected order: meeting %d, alternatives %d (%d, %d), notes %d/%d", meeting, alt, slot0, slot1, notesLabel, notes)
+	}
+	// Slots without both ends are skipped; no slots means no heading.
+	card.AlternativeSlots = []domain.TimeSlot{{Start: card.Meeting.Start}}
+	card.Notes = "  "
+	texts = flexTexts(t, BuildApprovalFlex(card))
+	if indexOf(texts, "其他可行時段") >= 0 || indexOf(texts, "備註") >= 0 {
+		t.Fatalf("empty alternatives or notes rendered: %q", texts)
+	}
+}
+
+func TestReportFlexShowsNotes(t *testing.T) {
+	report := completedReport()
+	texts := flexTexts(t, BuildReportFlex(report))
+	outcome := indexOf(texts, report.Outcomes[0])
+	notes := indexOf(texts, report.Notes)
+	if outcome < 0 || notes < 0 || indexOf(texts, "備註") < 0 || notes < outcome {
+		t.Fatalf("notes missing or before outcomes: %q", texts)
+	}
+}
+
+// Long notes are cut by runes, with an ellipsis, never mid-rune.
+func TestFlexTruncatesLongNotes(t *testing.T) {
+	card := minimalCard()
+	card.Notes = strings.Repeat("備註內容😀", 1000)
+	texts := flexTexts(t, BuildApprovalFlex(card))
+	i := indexOf(texts, "備註")
+	if i < 0 || i+1 >= len(texts) {
+		t.Fatalf("notes missing: %q", texts)
+	}
+	got := texts[i+1]
+	if !utf8.ValidString(got) || !strings.HasSuffix(got, "…") {
+		t.Fatalf("notes not truncated safely: %q", got)
+	}
+	if n := utf8.RuneCountInString(got); n > limitLadder()[0].paragraph {
+		t.Fatalf("notes have %d runes", n)
+	}
+	if !strings.HasPrefix(card.Notes, strings.TrimSuffix(got, "…")) {
+		t.Fatal("truncated notes are not a prefix of the original")
 	}
 }

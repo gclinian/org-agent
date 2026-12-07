@@ -55,6 +55,15 @@ type Config struct {
 	// VoiceTimeout bounds downloading and transcribing the voice messages
 	// of one webhook; zero or negative means DefaultVoiceTimeout.
 	VoiceTimeout time.Duration
+	// KnownSender, when set, reports whether a LINE user ID belongs to a
+	// bound employee. A voice message from an unknown sender is neither
+	// downloaded nor transcribed (speech-to-text is paid per call and
+	// anyone who adds the bot can send audio): it becomes EventUnsupported
+	// with NoticeVoiceDisabled, and the core answers the unbound account as
+	// it does for any event. When the hook fails the error is logged and
+	// the message is transcribed anyway (fail open). Nil means every sender
+	// is transcribed.
+	KnownSender func(ctx context.Context, externalUserID string) (bool, error)
 	// APIEndpoint overrides the Messaging API base URL (tests).
 	APIEndpoint string
 	// DataEndpoint overrides the content (blob) API base URL (tests).
@@ -79,10 +88,17 @@ type Adapter struct {
 	sttPrompt     string
 	maxAudioBytes int64
 	voiceTimeout  time.Duration
-	apiOpts       []messaging_api.MessagingApiAPIOption
-	blobOpts      []messaging_api.MessagingApiBlobAPIOption
-	clock         ports.Clock
-	log           *slog.Logger
+	knownSender   func(ctx context.Context, externalUserID string) (bool, error)
+	// voices remembers recent voice transcriptions by webhook event ID so
+	// that a redelivered webhook is not transcribed twice.
+	voices *voiceCache
+	// contentPoll lists the waits between checks of a voice message's
+	// preparation status; the last entry repeats until the voice deadline.
+	contentPoll []time.Duration
+	apiOpts     []messaging_api.MessagingApiAPIOption
+	blobOpts    []messaging_api.MessagingApiBlobAPIOption
+	clock       ports.Clock
+	log         *slog.Logger
 }
 
 var _ ports.ChannelAdapter = (*Adapter)(nil)
@@ -107,6 +123,8 @@ func New(cfg Config) (*Adapter, error) {
 		sttPrompt:     cfg.STTPrompt,
 		maxAudioBytes: cfg.MaxAudioBytes,
 		voiceTimeout:  cfg.VoiceTimeout,
+		knownSender:   cfg.KnownSender,
+		contentPoll:   defaultContentPoll,
 		clock:         cfg.Clock,
 		log:           cfg.Logger,
 		apiOpts:       []messaging_api.MessagingApiAPIOption{messaging_api.WithHTTPClient(httpClient)},
@@ -124,6 +142,7 @@ func New(cfg Config) (*Adapter, error) {
 	if a.log == nil {
 		a.log = slog.Default()
 	}
+	a.voices = newVoiceCache(voiceCacheTTL, voiceCacheSize, a.clock)
 	a.log = a.log.With("channel", domain.ChannelLINE.String())
 	if cfg.APIEndpoint != "" {
 		a.apiOpts = append(a.apiOpts, messaging_api.WithEndpoint(cfg.APIEndpoint))
@@ -168,7 +187,7 @@ func (a *Adapter) blob(ctx context.Context) (*messaging_api.MessagingApiBlobAPI,
 // APIError is a failed LINE platform call. StatusCode is the HTTP status
 // LINE answered with, or 0 when no response was received.
 type APIError struct {
-	// Op names the call: "reply", "push" or "content".
+	// Op names the call: "reply", "push", "content" or "transcoding".
 	Op         string
 	StatusCode int
 	Err        error

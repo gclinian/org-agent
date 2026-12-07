@@ -312,7 +312,8 @@ const createMeetingArgHint = `start 與 end 必須是含時區的 RFC 3339 時�
 const createMeetingDescription = `在「目前承辦人本人」的行事曆上建立一場會議（會寫入行事曆，屬於有副作用的動作，須經承辦人核准後才會執行）。` +
 	`請先用 calendar_find_free_slots 確認時段空檔再使用。` +
 	`title 為必填的會議主題；start、end 為必填的開始與結束時間，須為含時區的 RFC 3339 格式（例如 2026-12-16T14:00:00+08:00），end 必須晚於 start，會議最長 8 小時；` +
-	`attendees 為與會者姓名清單；location 為地點；agenda 為議程說明。同一任務重複執行不會重複建立會議。`
+	`attendees 為與會者姓名清單；location 為地點；agenda 為議程說明。` +
+	`開始時間必須晚於現在，且不可與承辦人既有的會議重疊，否則不會建立。同一任務重複執行不會重複建立會議。`
 
 var createMeetingParameters = json.RawMessage(`{
   "type": "object",
@@ -356,9 +357,12 @@ type calendarCreateMeeting struct {
 // Its arguments are a domain.MeetingProposal; the meeting is created on the
 // acting employee's calendar with the input's TaskID and IdempotencyKey, so
 // running it again with the same key returns the existing meeting instead of
-// creating a second one. New meetings are stamped with clock.Now() as
-// CreatedAt. Times in the result carry loc (UTC when nil). cal and clock
-// must not be nil.
+// creating a second one, with the same summary as the first run. A new
+// meeting whose start is not after clock.Now(), or that overlaps another of
+// the actor's meetings, is refused with a *ports.ToolArgumentError whose
+// message is written for the assignee. New meetings are stamped with
+// clock.Now() as CreatedAt. Times in the result carry loc (UTC when nil).
+// cal and clock must not be nil.
 func NewCalendarCreateMeeting(cal ports.CalendarGateway, clock ports.Clock, loc *time.Location) ports.Tool {
 	requireNonNil(ports.ToolCalendarCreateMeeting, "CalendarGateway", cal == nil)
 	requireNonNil(ports.ToolCalendarCreateMeeting, "Clock", clock == nil)
@@ -401,6 +405,22 @@ func (t *calendarCreateMeeting) Execute(ctx context.Context, in ports.ToolInput)
 			p.Start.In(t.loc).Format(time.RFC3339), p.End.In(t.loc).Format(time.RFC3339))
 	}
 
+	// One listing serves both the retry check and the conflict check.
+	existing, err := t.cal.ListMeetings(ctx, in.Actor.ID, p.Start, p.End)
+	if err != nil {
+		return ports.ToolResult{}, fmt.Errorf("%s: list meetings: %w", name, err)
+	}
+	// A meeting with this idempotency key already in the slot means this is
+	// a retry of an execution that got as far as writing the meeting (a
+	// later step failed). It must succeed exactly as the first run did, even
+	// when the slot has started since, and must not conflict with itself.
+	if prev, ok := meetingWithKey(existing, in.IdempotencyKey); ok {
+		return t.result(prev, false)
+	}
+	if err := t.checkSlot(p, existing); err != nil {
+		return ports.ToolResult{}, err
+	}
+
 	m := domain.Meeting{
 		OwnerID:        in.Actor.ID,
 		Title:          p.Title,
@@ -418,19 +438,58 @@ func (t *calendarCreateMeeting) Execute(ctx context.Context, in ports.ToolInput)
 	if err != nil {
 		return ports.ToolResult{}, fmt.Errorf("%s: create meeting: %w", name, err)
 	}
+	return t.result(saved, created)
+}
 
+// checkSlot rejects a meeting that would start in the past (a card approved
+// after its slot went by) or overlap one of existing, the actor's meetings in
+// the slot (two open drafts proposing the same free slot). The messages are
+// written for the assignee: the orchestrator shows them when an approved
+// meeting can no longer be created and the task is redrafted.
+func (t *calendarCreateMeeting) checkSlot(p domain.MeetingProposal, existing []domain.Meeting) error {
+	const name = ports.ToolCalendarCreateMeeting
+	slot := domain.TimeSlot{Start: p.Start, End: p.End}
+	when := domain.FormatTimeRange(p.Start.In(t.loc), p.End.In(t.loc))
+	if now := t.clock.Now(); !p.Start.After(now) {
+		now = now.In(t.loc)
+		return ports.NewToolArgumentError(name, "會議時段 %s 已經開始或已過（現在是 %s%s），無法建立會議，請改選之後的時段。",
+			when, formatDay(now), now.Format("15:04"))
+	}
+	for _, e := range existing {
+		if slot.Overlaps(domain.TimeSlot{Start: e.Start, End: e.End}) {
+			return ports.NewToolArgumentError(name, "會議時段 %s 與行事曆上的「%s」%s 時間重疊，無法建立會議，請改選其他時段。",
+				when, e.Title, domain.FormatTimeRange(e.Start.In(t.loc), e.End.In(t.loc)))
+		}
+	}
+	return nil
+}
+
+// meetingWithKey returns the meeting carrying the non-empty key, if any.
+func meetingWithKey(meetings []domain.Meeting, key string) (domain.Meeting, bool) {
+	if key == "" {
+		return domain.Meeting{}, false
+	}
+	for _, m := range meetings {
+		if m.IdempotencyKey == key {
+			return m, true
+		}
+	}
+	return domain.Meeting{}, false
+}
+
+// result renders the tool result for a meeting on the calendar. The summary
+// is the same whether this run wrote the meeting or an earlier run with the
+// same idempotency key did: it ends up in the closing report, where "already
+// created earlier" would only confuse the reader. Content.Created still
+// tells the two apart, as ports.CreateMeetingResult documents.
+func (t *calendarCreateMeeting) result(saved domain.Meeting, created bool) (ports.ToolResult, error) {
 	saved.Start = inLoc(saved.Start, t.loc)
 	saved.End = inLoc(saved.End, t.loc)
 	saved.CreatedAt = inLoc(saved.CreatedAt, t.loc)
-	content, err := marshalResult(name, ports.CreateMeetingResult{Meeting: saved, Created: created})
+	content, err := marshalResult(ports.ToolCalendarCreateMeeting, ports.CreateMeetingResult{Meeting: saved, Created: created})
 	if err != nil {
 		return ports.ToolResult{}, err
 	}
-
-	when := domain.FormatTimeRange(saved.Start, saved.End)
-	summary := fmt.Sprintf("已建立會議「%s」%s", saved.Title, when)
-	if !created {
-		summary = fmt.Sprintf("會議「%s」%s 先前已建立，未重複新增", saved.Title, when)
-	}
+	summary := fmt.Sprintf("已建立會議「%s」%s", saved.Title, domain.FormatTimeRange(saved.Start, saved.End))
 	return ports.ToolResult{Content: content, Summary: summary}, nil
 }

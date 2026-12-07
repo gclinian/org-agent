@@ -95,6 +95,11 @@ func run() int {
 	// From now on a second signal terminates the process immediately.
 	stop()
 
+	// SHUTDOWN_TIMEOUT bounds everything below: the HTTP drain and the bus
+	// drain share it, and App.Shutdown stops draining 10s before it so the
+	// handlers it then cancels can still release their leases inside it.
+	// Size the container's grace period as preStop sleep + SHUTDOWN_TIMEOUT
+	// plus a little slack (5s + 25s < 40s in deploy/k8s).
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
 
@@ -105,7 +110,8 @@ func run() int {
 		logger.Warn("http server did not shut down cleanly", "error", err)
 		exit = 1
 	}
-	// 3. Drain queued and in-flight work, then release the database.
+	// 3. Drain queued and in-flight work (keeping the cleanup reserve), then
+	//    release the database.
 	if err := application.Shutdown(shutdownCtx); err != nil {
 		logger.Warn("background work did not drain before the timeout; it will resume on the next start", "error", err)
 		exit = 1

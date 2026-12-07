@@ -3,17 +3,24 @@ package line
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gclinian/org-agent/internal/domain"
 )
 
-var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+// uuidPattern matches the random (v4) and name-based (v5) UUIDs used as
+// X-Line-Retry-Key.
+var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[45][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 const (
 	replyPath = "/v2/bot/message/reply"
@@ -98,8 +105,10 @@ func TestSendMessagePushWithoutToken(t *testing.T) {
 	}
 	assertPush(t, reqs[0], "hi")
 	assertPush(t, reqs[1], "hi")
+	// Without an IdempotencyKey the two sends are distinct deliveries, so
+	// LINE must not de-duplicate them.
 	if reqs[0].Header.Get("X-Line-Retry-Key") == reqs[1].Header.Get("X-Line-Retry-Key") {
-		t.Fatal("two sends reused the same retry key")
+		t.Fatal("two unkeyed sends reused the same retry key")
 	}
 }
 
@@ -125,14 +134,23 @@ func assertPush(t *testing.T, r recordedRequest, text string) {
 }
 
 func TestSendMessageAPIError(t *testing.T) {
-	a, _ := newAPIServer(t, func(string) (int, string) {
+	a, rec := newAPIServer(t, func(string) (int, string) {
 		return http.StatusInternalServerError, `{"message":"internal error"}`
 	})
 	err := a.SendMessage(context.Background(), testUserID, domain.TextMessage("hi").WithReplyToken("tok"))
 	if err == nil {
 		t.Fatal("SendMessage succeeded, want error")
 	}
+	// A 5xx reply may still have been delivered, so it is not followed by a
+	// push: the caller gets the reply error and decides whether to retry.
 	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusInternalServerError || apiErr.Op != "reply" {
+		t.Fatalf("err = %v (%#v), want reply APIError with HTTP 500", err, apiErr)
+	}
+	if reqs := rec.Requests(); len(reqs) != 1 || reqs[0].Path != replyPath {
+		t.Fatalf("requests = %+v, want the reply only", reqs)
+	}
+	err = a.SendMessage(context.Background(), testUserID, domain.TextMessage("hi"))
 	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusInternalServerError || apiErr.Op != "push" {
 		t.Fatalf("err = %v (%#v), want push APIError with HTTP 500", err, apiErr)
 	}
@@ -278,5 +296,176 @@ func TestSendMessageConcurrent(t *testing.T) {
 	}
 	if got := len(rec.Requests()); got != n {
 		t.Fatalf("requests = %d, want %d", got, n)
+	}
+}
+
+// dedupServer is a fake Messaging API that de-duplicates pushes by
+// X-Line-Retry-Key the way LINE documents it: the first request with a key
+// is accepted, later ones get 409 with x-line-accepted-request-id. The first
+// accepted push can be made to answer late, so the caller times out after
+// LINE has already delivered the message.
+type dedupServer struct {
+	mu        sync.Mutex
+	accepted  map[string]string // retry key -> request id
+	delivered int
+	pushes    int
+	replies   int
+	delay     time.Duration
+}
+
+func (s *dedupServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	_, _ = io.ReadAll(r.Body)
+	s.mu.Lock()
+	if r.URL.Path == replyPath {
+		s.replies++
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"sentMessages":[{"id":"9","quoteToken":"q"}]}`)
+		return
+	}
+	s.pushes++
+	key := r.Header.Get("X-Line-Retry-Key")
+	if id, ok := s.accepted[key]; ok {
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Line-Accepted-Request-Id", id)
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, `{"message":"The retry key is already accepted","sentMessages":[{"id":"1","quoteToken":"q"}]}`)
+		return
+	}
+	id := fmt.Sprintf("req-%d", len(s.accepted)+1)
+	s.accepted[key] = id
+	s.delivered++
+	delay := s.delay
+	s.delay = 0 // only the first accepted push answers late
+	s.mu.Unlock()
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-r.Context().Done():
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = io.WriteString(w, `{"sentMessages":[{"id":"1","quoteToken":"q"}]}`)
+}
+
+func (s *dedupServer) counts() (delivered, pushes, replies int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.delivered, s.pushes, s.replies
+}
+
+func newDedupServer(t *testing.T, delay time.Duration) (*Adapter, *dedupServer) {
+	t.Helper()
+	ds := &dedupServer{accepted: map[string]string{}, delay: delay}
+	srv := httptest.NewServer(ds)
+	t.Cleanup(srv.Close)
+	a := newTestAdapter(t, func(c *Config) { c.APIEndpoint = srv.URL; c.HTTPClient = srv.Client() })
+	return a, ds
+}
+
+// A keyed push that LINE accepted but whose response was lost is retried by
+// the core with the same IdempotencyKey; LINE must see the same retry key,
+// answer 409, and SendMessage must report success without a second copy.
+func TestSendMessageKeyedRetryIsDeduplicated(t *testing.T) {
+	a, ds := newDedupServer(t, 500*time.Millisecond)
+	msg := domain.CardMessage(fullCard()).WithIdempotencyKey(fixtureTaskID + ":card:r1")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	err := a.SendMessage(ctx, testUserID, msg)
+	cancel()
+	if err == nil {
+		t.Fatal("first SendMessage succeeded, want a timeout")
+	}
+	if err := a.SendMessage(context.Background(), testUserID, msg); err != nil {
+		t.Fatalf("retried SendMessage: %v, want nil for an already accepted retry key", err)
+	}
+	if delivered, pushes, _ := ds.counts(); delivered != 1 || pushes != 2 {
+		t.Fatalf("delivered=%d pushes=%d, want 1 delivery out of 2 pushes", delivered, pushes)
+	}
+
+	// A different logical message is a new delivery.
+	if err := a.SendMessage(context.Background(), testUserID, msg.WithIdempotencyKey(fixtureTaskID+":card:r2")); err != nil {
+		t.Fatalf("SendMessage r2: %v", err)
+	}
+	if delivered, _, _ := ds.counts(); delivered != 2 {
+		t.Fatalf("delivered=%d, want 2", delivered)
+	}
+}
+
+// A keyed message is pushed even when it carries a reply token: only a push
+// can be de-duplicated by LINE.
+func TestSendMessageKeyedIgnoresReplyToken(t *testing.T) {
+	a, ds := newDedupServer(t, 0)
+	msg := domain.TextMessage("已排定會議").WithReplyToken("tok").WithIdempotencyKey("t1:closing-notice")
+	for range 2 {
+		if err := a.SendMessage(context.Background(), testUserID, msg); err != nil {
+			t.Fatalf("SendMessage: %v", err)
+		}
+	}
+	if delivered, pushes, replies := ds.counts(); delivered != 1 || pushes != 2 || replies != 0 {
+		t.Fatalf("delivered=%d pushes=%d replies=%d, want 1/2/0", delivered, pushes, replies)
+	}
+}
+
+func TestSendMessageConflictWithoutHeaderIsSuccess(t *testing.T) {
+	a, rec := newAPIServer(t, func(string) (int, string) {
+		return http.StatusConflict, `{"message":"The retry key is already accepted"}`
+	})
+	if err := a.SendMessage(context.Background(), testUserID, domain.TextMessage("hi").WithIdempotencyKey("k")); err != nil {
+		t.Fatalf("SendMessage: %v, want nil on 409", err)
+	}
+	if n := len(rec.Requests()); n != 1 {
+		t.Fatalf("requests = %d", n)
+	}
+}
+
+// A reply that times out may have reached the user; it must not be followed
+// by a push.
+func TestSendMessageReplyTimeoutDoesNotPush(t *testing.T) {
+	var pushes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == pushPath {
+			pushes.Add(1)
+			_, _ = io.WriteString(w, `{"sentMessages":[]}`)
+			return
+		}
+		select {
+		case <-time.After(500 * time.Millisecond):
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(srv.Close)
+	a := newTestAdapter(t, func(c *Config) { c.APIEndpoint = srv.URL; c.HTTPClient = srv.Client() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := a.SendMessage(ctx, testUserID, domain.TextMessage("收到").WithReplyToken("tok"))
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Op != "reply" || apiErr.StatusCode != 0 {
+		t.Fatalf("err = %v, want a reply transport error", err)
+	}
+	if n := pushes.Load(); n != 0 {
+		t.Fatalf("%d pushes after a reply timeout, want 0", n)
+	}
+}
+
+func TestRetryKeyFor(t *testing.T) {
+	k1 := retryKeyFor(testUserID, "t1:card:r1")
+	if !uuidPattern.MatchString(k1) || k1[14] != '5' {
+		t.Fatalf("derived key %q is not a v5 UUID", k1)
+	}
+	if k2 := retryKeyFor(testUserID, "t1:card:r1"); k2 != k1 {
+		t.Fatalf("derived key not stable: %q vs %q", k1, k2)
+	}
+	if k := retryKeyFor(testUserID, "t1:card:r2"); k == k1 {
+		t.Fatal("different idempotency keys share a retry key")
+	}
+	if k := retryKeyFor("Uother", "t1:card:r1"); k == k1 {
+		t.Fatal("different recipients share a retry key")
+	}
+	r1, r2 := retryKeyFor(testUserID, ""), retryKeyFor(testUserID, "")
+	if r1 == r2 || !uuidPattern.MatchString(r1) {
+		t.Fatalf("unkeyed retry keys %q, %q: want distinct UUIDs", r1, r2)
 	}
 }

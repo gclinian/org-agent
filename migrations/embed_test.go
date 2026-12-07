@@ -1,6 +1,8 @@
 package migrations
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"io/fs"
 	"regexp"
 	"strings"
@@ -28,7 +30,7 @@ func TestEmbeddedFiles(t *testing.T) {
 			t.Errorf("%s is empty or unreadable: %v", f, err)
 		}
 	}
-	if want := []string{"0001", "0002"}; strings.Join(versions, ",") != strings.Join(want, ",") {
+	if want := []string{"0001", "0002", "0003"}; strings.Join(versions, ",") != strings.Join(want, ",") {
 		t.Errorf("versions = %v, want %v", versions, want)
 	}
 	if _, err := fs.Stat(FS, DemoSeedFile); err != nil {
@@ -45,6 +47,25 @@ func TestInitDeclaresEveryTaskStatus(t *testing.T) {
 		"REVISING", "APPROVED", "COMPLETED", "FAILED"} {
 		if !strings.Contains(string(data), "'"+s+"'") {
 			t.Errorf("tasks.status CHECK constraint does not list %s", s)
+		}
+	}
+}
+
+// TestReleasedMigrationsAreFrozen pins the SHA-256 of every released
+// versioned migration: deployed databases have these checksums recorded and
+// the migrator refuses to start when a file changes. Add a new version
+// instead of editing one of these.
+func TestReleasedMigrationsAreFrozen(t *testing.T) {
+	for file, want := range map[string]string{
+		"0001_init.sql":     "897e9ab3d6f88df2de64e71df7d933ea242bc87844f8bb1bc316007c000d70fd",
+		"0002_seed_org.sql": "c8604bacdfd53d573a1fe4368576bf9cedab9fd95dbc5d6bdf17f6aec629d2ab",
+	} {
+		data, err := fs.ReadFile(FS, file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != want {
+			t.Errorf("%s was modified after its release", file)
 		}
 	}
 }

@@ -102,7 +102,13 @@ func (h *Handler) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	events, err := adapter.ParseWebhook(r)
 	if err != nil {
 		var tooLarge *http.MaxBytesError
+		var reply *ports.WebhookReply
 		switch {
+		case errors.As(err, &reply):
+			// A platform handshake (Slack url_verification, ...): the
+			// adapter has authenticated it and says what to answer.
+			log.Debug("webhook handshake answered by the adapter", "status", reply.Status)
+			writeWebhookReply(w, reply)
 		case errors.Is(err, ports.ErrInvalidSignature):
 			log.Warn("webhook rejected: invalid signature", "remote", r.RemoteAddr)
 			writeError(w, http.StatusUnauthorized, "invalid signature")
@@ -177,6 +183,22 @@ func (h *Handler) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "checks": checks, "channels": h.opts.Channels.Types()})
+}
+
+// writeWebhookReply writes an adapter's handshake response as it is: status
+// 0 means 200 and an empty content type means plain text.
+func writeWebhookReply(w http.ResponseWriter, reply *ports.WebhookReply) {
+	status := reply.Status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	contentType := reply.ContentType
+	if contentType == "" {
+		contentType = "text/plain; charset=utf-8"
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.WriteHeader(status)
+	_, _ = w.Write(reply.Body)
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

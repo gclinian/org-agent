@@ -64,18 +64,32 @@ func (o *Orchestrator) sendTo(ctx context.Context, task *domain.Task, emp domain
 	return id.Channel, nil
 }
 
+// Idempotency keys of the three task messages. Each names one logical
+// delivery, so a channel that can de-duplicate (LINE's X-Line-Retry-Key)
+// drops a re-send of a message it already accepted. The durable flags
+// (CardDeliveredRevision, ReportDeliveredAt, ClosureNotifiedAt) remain the
+// main guard: LINE remembers a key for only 24 hours.
+func cardKey(t *domain.Task) string   { return fmt.Sprintf("%s:card:r%d", t.ID, t.Revision) }
+func reportKey(t *domain.Task) string { return t.ID + ":report" }
+func noticeKey(t *domain.Task) string { return t.ID + ":closing-notice" }
+
 // deliverCard sends the approval card of the task's current revision to the
-// assignee. A failure is returned; the card stays marked undelivered, so the
-// redelivery (or the reconciler) sends it again.
+// assignee. A failure is recorded and returned, and the card stays marked
+// undelivered, so the redelivery (or the reconciler) sends it again; once
+// deliveries have failed for Config.DeliveryTimeout the task FAILS instead
+// and the assigner is told through the closing report. An assignee nobody
+// can reach is treated the same way, not failed at once: their account may
+// be bound in the meantime.
 func (o *Orchestrator) deliverCard(ctx context.Context, task *domain.Task) error {
 	assigner, assignee, err := o.parties(ctx, task)
 	if err != nil {
 		return err
 	}
 	card := buildCard(task, assigner, assignee)
-	channel, err := o.sendTo(ctx, task, assignee, domain.CardMessage(card))
+	channel, err := o.sendTo(ctx, task, assignee, domain.CardMessage(card).WithIdempotencyKey(cardKey(task)))
 	if err != nil {
-		return fmt.Errorf("deliver card r%d of task %s: %w", task.Revision, task.ID, err)
+		return o.cardUndelivered(ctx, task, assignee,
+			fmt.Errorf("deliver card r%d of task %s: %w", task.Revision, task.ID, err))
 	}
 	if err := o.tasks.MarkCardDelivered(ctx, task.ID, task.Revision); err != nil {
 		return fmt.Errorf("mark card r%d of task %s delivered: %w", task.Revision, task.ID, err)
@@ -86,6 +100,63 @@ func (o *Orchestrator) deliverCard(ctx context.Context, task *domain.Task) error
 		Actor:   domain.ActorSystem,
 		Payload: jsonPayload(map[string]any{"revision": task.Revision, "channel": channel, "to": assignee.ID}),
 	})
+}
+
+// cardUndelivered handles a failed card delivery: it returns cause for a
+// retry, or, past the delivery time-out, abandons the card and FAILS the
+// task (nil).
+func (o *Orchestrator) cardUndelivered(ctx context.Context, task *domain.Task, assignee domain.Employee, cause error) error {
+	failing, expired, err := o.noteDeliveryFailure(ctx, task.ID)
+	if err != nil {
+		return errors.Join(cause, err)
+	}
+	if !expired {
+		return cause
+	}
+	o.recordAbandoned(ctx, failing, "approval_card", assignee.ID, cause)
+	reason := msgReasonCardUndeliverable(assignee)
+	return o.closeFailed(ctx, ports.TaskTransition{
+		TaskID:         task.ID,
+		From:           []domain.TaskStatus{domain.StatusWaitingApproval},
+		To:             domain.StatusFailed,
+		ExpectRevision: intPtr(task.Revision),
+		Patch:          ports.TaskPatch{FailureReason: strPtr(reason)},
+		Event:          statusEvent(domain.ActorSystem, map[string]any{"reason": "card_undeliverable", "revision": task.Revision}),
+	})
+}
+
+// noteDeliveryFailure records a failed delivery and reports whether
+// deliveries have now been failing for at least Config.DeliveryTimeout.
+func (o *Orchestrator) noteDeliveryFailure(ctx context.Context, taskID string) (*domain.Task, bool, error) {
+	now := o.clock.Now()
+	t, err := o.tasks.RecordDeliveryFailure(ctx, taskID, now)
+	if err != nil {
+		return nil, false, fmt.Errorf("record delivery failure of task %s: %w", taskID, err)
+	}
+	expired := t.DeliveryFailedSince != nil && now.Sub(*t.DeliveryFailedSince) >= o.cfg.DeliveryTimeout
+	return t, expired, nil
+}
+
+// recordAbandoned writes the audit entry of a delivery that is given up:
+// what was not delivered, to whom, and why. A failure to write it is logged;
+// giving up must not depend on the audit log.
+func (o *Orchestrator) recordAbandoned(ctx context.Context, task *domain.Task, what, to string, cause error) {
+	payload := map[string]any{"what": what, "to": to, "error": cause.Error()}
+	if task != nil && task.DeliveryFailedSince != nil {
+		payload["failing_since"] = task.DeliveryFailedSince
+	}
+	taskID := ""
+	if task != nil {
+		taskID = task.ID
+	}
+	o.log.Error("delivery abandoned", slog.String("task_id", taskID), slog.String("what", what),
+		slog.String("to", to), slog.Any("error", cause))
+	err := o.recordEvent(ctx, domain.TaskEvent{
+		TaskID: taskID, Type: domain.TaskEventDeliveryAbandoned, Actor: domain.ActorSystem, Payload: jsonPayload(payload),
+	})
+	if err != nil {
+		o.log.Error("cannot record abandoned delivery", slog.String("task_id", taskID), slog.Any("error", err))
+	}
 }
 
 // buildCard describes the task's current draft as an approval card.
@@ -107,6 +178,8 @@ func buildCard(task *domain.Task, assigner, assignee domain.Employee) domain.App
 		card.Summary = d.Summary
 		card.Sections = d.Sections
 		card.Meeting = d.Meeting
+		card.AlternativeSlots = d.AlternativeSlots
+		card.Notes = d.Notes
 	}
 	if fb, ok := task.LatestFeedback(); ok && task.Revision > 1 {
 		card.RevisionNote = fb.Text
@@ -123,34 +196,93 @@ func displayName(e domain.Employee) string {
 }
 
 // notifyClosure tells both parties how a terminal task ended: the assigner
-// gets the structured report, the assignee a short notice. Only when both
-// arrived is the task marked notified; otherwise the error is returned and
-// the whole notification is retried. The assigner is served first so that
-// a failure leaves nothing half-sent to the person who matters most.
+// gets the structured report, the assignee a short notice, in that order.
+//
+// Each delivery is tracked on its own. The report is sent only while
+// ReportDeliveredAt is unset and is marked delivered right after it went
+// out, so retrying a failing notice never re-sends it. A failed delivery is
+// recorded and returned for a retry until deliveries have failed for
+// Config.DeliveryTimeout; then the outstanding messages are abandoned (an
+// audit entry says what did not reach whom). A notice to an assignee no
+// channel reaches is abandoned at once. In every case ClosureNotifiedAt is
+// set at the end, so nothing more is sent about the task.
 func (o *Orchestrator) notifyClosure(ctx context.Context, task *domain.Task) error {
 	assigner, assignee, err := o.parties(ctx, task)
 	if err != nil {
 		return err
 	}
+	reported := task.ReportDeliveredAt != nil
+	gaveUp := false
+	if !reported {
+		reported, gaveUp, err = o.sendReport(ctx, task, assigner, assignee)
+		if err != nil {
+			return err
+		}
+	}
+
+	notice := domain.TextMessage(msgClosingNotice(*task, assigner, reported)).WithIdempotencyKey(noticeKey(task))
+	noticed := true
+	if _, err := o.sendTo(ctx, task, assignee, notice); err != nil {
+		cause := fmt.Errorf("notify assignee of task %s: %w", task.ID, err)
+		failing := task
+		if !gaveUp && !errors.Is(err, ErrNoRoute) {
+			var expired bool
+			failing, expired, err = o.noteDeliveryFailure(ctx, task.ID)
+			if err != nil {
+				return errors.Join(cause, err)
+			}
+			if !expired {
+				return cause
+			}
+		}
+		o.recordAbandoned(ctx, failing, "closing_notice", assignee.ID, cause)
+		noticed = false
+	}
+
+	if err := o.tasks.MarkClosureNotified(ctx, task.ID, o.clock.Now()); err != nil {
+		return fmt.Errorf("mark task %s notified: %w", task.ID, err)
+	}
+	if !reported {
+		return nil
+	}
+	return o.recordEvent(ctx, domain.TaskEvent{
+		TaskID: task.ID,
+		Type:   domain.TaskEventNotified,
+		Actor:  domain.ActorSystem,
+		Payload: jsonPayload(map[string]any{
+			"status": task.Status, "assigner": assigner.ID, "assignee": assignee.ID, "assignee_notified": noticed,
+		}),
+	})
+}
+
+// sendReport sends the closing report to the assigner and marks it
+// delivered. It reports whether the report was delivered and whether it was
+// given up (past the delivery time-out). An error means "retry later".
+func (o *Orchestrator) sendReport(ctx context.Context, task *domain.Task, assigner, assignee domain.Employee) (delivered, gaveUp bool, err error) {
 	report, err := o.supervisor.BuildReport(ctx, ports.ReportInput{
 		Task: *task, Assigner: assigner, Assignee: assignee, Now: o.clock.Now(),
 	})
 	if err != nil {
-		return fmt.Errorf("build report of task %s: %w", task.ID, err)
+		return false, false, fmt.Errorf("build report of task %s: %w", task.ID, err)
 	}
-	if _, err := o.sendTo(ctx, task, assigner, domain.ReportMessage(report)); err != nil {
-		return fmt.Errorf("report task %s: %w", task.ID, err)
+	msg := domain.ReportMessage(report).WithIdempotencyKey(reportKey(task))
+	if _, err := o.sendTo(ctx, task, assigner, msg); err != nil {
+		cause := fmt.Errorf("report task %s: %w", task.ID, err)
+		failing, expired, err := o.noteDeliveryFailure(ctx, task.ID)
+		if err != nil {
+			return false, false, errors.Join(cause, err)
+		}
+		if !expired {
+			return false, false, cause
+		}
+		o.recordAbandoned(ctx, failing, "closing_report", assigner.ID, cause)
+		return false, true, nil
 	}
-	if _, err := o.sendTo(ctx, task, assignee, domain.TextMessage(msgClosingNotice(*task, assigner))); err != nil {
-		return fmt.Errorf("notify assignee of task %s: %w", task.ID, err)
+	// Mark it at once: from here on a failure elsewhere must not send it
+	// again. Should the mark itself fail, the retry re-sends under the same
+	// idempotency key, which LINE de-duplicates.
+	if err := o.tasks.MarkReportDelivered(ctx, task.ID, o.clock.Now()); err != nil {
+		return false, false, fmt.Errorf("mark report of task %s delivered: %w", task.ID, err)
 	}
-	if err := o.tasks.MarkClosureNotified(ctx, task.ID, o.clock.Now()); err != nil {
-		return fmt.Errorf("mark task %s notified: %w", task.ID, err)
-	}
-	return o.recordEvent(ctx, domain.TaskEvent{
-		TaskID:  task.ID,
-		Type:    domain.TaskEventNotified,
-		Actor:   domain.ActorSystem,
-		Payload: jsonPayload(map[string]any{"status": task.Status, "assigner": assigner.ID, "assignee": assignee.ID}),
-	})
+	return true, false, nil
 }

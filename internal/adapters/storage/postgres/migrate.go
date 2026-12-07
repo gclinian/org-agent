@@ -261,15 +261,72 @@ func seedDay(today time.Time) string {
 	return today.Format(time.DateOnly)
 }
 
+// seedTimeZone returns a time zone specification PostgreSQL understands
+// for loc, so the SQL seed computes its wall-clock times in the same zone as
+// the Go fixtures (package demodata) and the tools. An IANA name (what
+// time.LoadLocation accepts, with the same offsets as loc) is passed
+// through. A zone with one fixed offset (time.FixedZone) becomes a POSIX
+// specification such as "<+0800>-08:00", whose sign PostgreSQL reads
+// west-positive. Anything else (time.Local with daylight saving time, an
+// unknown name) is rejected, because PostgreSQL could only guess its rules.
+func seedTimeZone(loc *time.Location, today time.Time) (string, error) {
+	if loc == nil || loc == time.UTC {
+		return "UTC", nil
+	}
+	name := loc.String()
+	if name != "Local" && name != "" {
+		if named, err := time.LoadLocation(name); err == nil && sameOffsets(named, loc, today) {
+			return name, nil
+		}
+	}
+	_, offset := today.In(loc).Zone()
+	if !sameOffsets(time.FixedZone("", offset), loc, today) {
+		return "", fmt.Errorf("time zone %q is neither an IANA name nor a fixed offset; load the location by name", name)
+	}
+	sign, posix := '+', '-' // POSIX offsets are positive west of Greenwich
+	if offset < 0 {
+		sign, posix, offset = '-', '+', -offset
+	}
+	hh, mm := offset/3600, offset%3600/60
+	return fmt.Sprintf("<%c%02d%02d>%c%02d:%02d", sign, hh, mm, posix, hh, mm), nil
+}
+
+// sameOffsets reports whether a and b have the same UTC offset throughout
+// the 400 days before and after today, which covers every date the seed
+// computes.
+func sameOffsets(a, b *time.Location, today time.Time) bool {
+	for d := -400; d <= 400; d += 5 {
+		at := today.AddDate(0, 0, d)
+		_, oa := at.In(a).Zone()
+		_, ob := at.In(b).Zone()
+		if oa != ob {
+			return false
+		}
+	}
+	return true
+}
+
 // SeedDemoData (re)loads the demo quotations and calendar seed for the
-// reference day today (its calendar date in today's location; pass a time
-// in Asia/Taipei). It runs the repeatable script R__demo_data.sql in one
-// transaction under the schema advisory lock. Quotations are upserted by
-// id, seed meetings are replaced, and meetings created by agents are left
-// alone. Migrate must have run first.
+// reference day today: its calendar date in today's location, which is also
+// the time zone every seeded date and wall-clock time is computed in (pass
+// a time in the application time zone, APP_TIMEZONE). The rows then equal
+// the Go fixtures of package demodata for the same day and zone.
+//
+// It runs the repeatable script R__demo_data.sql in one transaction under
+// the schema advisory lock. Quotations are upserted by id, seed meetings are
+// replaced, and meetings created by agents are left alone. It is meant to be
+// re-run whenever the local date changes while the service keeps running:
+// a run writes about twenty rows, readers see either the previous or the
+// new seed (never a mix), and concurrent runs from several replicas are
+// serialised by the lock, so they neither deadlock nor duplicate rows.
+// Migrate must have run first.
 func SeedDemoData(ctx context.Context, pool *pgxpool.Pool, today time.Time) error {
 	if today.IsZero() {
 		return errors.New("postgres: seed demo data: zero reference day")
+	}
+	zone, err := seedTimeZone(today.Location(), today)
+	if err != nil {
+		return fmt.Errorf("postgres: seed demo data: %w", err)
 	}
 	script, err := fs.ReadFile(migrations.FS, migrations.DemoSeedFile)
 	if err != nil {
@@ -281,7 +338,8 @@ func SeedDemoData(ctx context.Context, pool *pgxpool.Pool, today time.Time) erro
 			return fmt.Errorf("begin: %w", err)
 		}
 		defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }() // no-op after Commit
-		if _, err := tx.Exec(ctx, `SELECT set_config('org_agent.seed_today', $1, true)`, seedDay(today)); err != nil {
+		if _, err := tx.Exec(ctx, `SELECT set_config('org_agent.seed_today', $1, true), set_config('org_agent.seed_tz', $2, true)`,
+			seedDay(today), zone); err != nil {
 			return fmt.Errorf("set reference day: %w", err)
 		}
 		if _, err := tx.Exec(ctx, string(script)); err != nil {
@@ -293,7 +351,7 @@ func SeedDemoData(ctx context.Context, pool *pgxpool.Pool, today time.Time) erro
 		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("postgres: seed demo data for %s: %w", seedDay(today), err)
+		return fmt.Errorf("postgres: seed demo data for %s in %s: %w", seedDay(today), zone, err)
 	}
 	return nil
 }

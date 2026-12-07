@@ -4,20 +4,23 @@ import (
 	"cmp"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gclinian/org-agent/internal/domain"
 )
 
 // Every user-facing string of the orchestrator lives in this file, written
-// in Traditional Chinese as used in Taiwan.
+// in Traditional Chinese as used in Taiwan. Terms are used consistently:
+// 助理 (the AI agent), 承辦人 (the assignee who reviews the draft), 交辦主管
+// (the assigner), 審批卡片 (the approval card), 交辦 (to dispatch work).
 
 const (
 	msgUnsupportedDefault = "抱歉，目前只看得懂文字與語音訊息，請改用文字或語音告訴我。"
-	msgTaskNotFound       = "找不到這張卡片對應的任務，可能已被移除。如有疑問請聯絡交辦主管。"
-	msgPlanFailed         = "抱歉，我暫時無法處理這則訊息，請稍後再試一次。"
+	msgTaskNotFound       = "找不到這張審批卡片對應的任務，可能已被移除。如有疑問，請聯絡交辦主管。"
+	msgPlanFailed         = "抱歉，我暫時無法處理這則訊息，請稍後再傳一次。"
 	msgNothingToDispatch  = "我沒有看出需要交辦的工作。請告訴我要請哪位同仁做什麼事，例如：「請小明整理大安科技上季的報價」。"
 
-	msgReasonDraftAttempts = "助理多次處理逾時，已停止重試。"
+	msgReasonDraftAttempts = "助理多次處理都沒有完成，已停止重試。"
 	msgReasonDraftFailed   = "助理多次草擬失敗，已停止重試。"
 	msgReasonExecuteFailed = "核准後的動作多次執行失敗，已停止重試。"
 )
@@ -25,6 +28,17 @@ const (
 // taskRef renders a task for humans: 「標題」（#7F3A2B）.
 func taskRef(t domain.Task) string {
 	return fmt.Sprintf("「%s」（#%s）", t.Title, domain.ShortID(t.ID))
+}
+
+// joinParagraphs joins the non-empty parts with a blank line.
+func joinParagraphs(parts ...string) string {
+	kept := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			kept = append(kept, p)
+		}
+	}
+	return strings.Join(kept, "\n\n")
 }
 
 func msgUnboundAccount(channel domain.ChannelType, externalUserID string) string {
@@ -58,6 +72,25 @@ func msgAskForFeedback(t domain.Task) string {
 	return fmt.Sprintf("已退回%s。請直接輸入需要修改的地方，例如：「改成下週四早上」，助理會依您的意見重新草擬。", taskRef(t))
 }
 
+// msgFeedbackEmpty asks again for feedback that arrived without content.
+func msgFeedbackEmpty(t domain.Task) string {
+	return fmt.Sprintf("沒有收到修改內容。%s正在等您的修改意見，請直接輸入需要修改的地方，例如：「改成下週四早上」。", taskRef(t))
+}
+
+// msgFeedbackStillPending reminds a supervisor, whose text was taken as a
+// new instruction, that one of their own tasks still waits for feedback.
+func msgFeedbackStillPending(t domain.Task) string {
+	return fmt.Sprintf("提醒您：%s仍在等您的修改意見。如需補充，請在那張審批卡片上再按一次「%s」，再輸入修改意見。",
+		taskRef(t), domain.LabelReject)
+}
+
+// msgRedraftInProgress answers text sent while the sender's task is being
+// redrafted: the text is not added to the running redraft.
+func msgRedraftInProgress(t domain.Task) string {
+	return fmt.Sprintf("助理正在重新草擬%s，這則訊息不會併入這次修改。"+
+		"請等新的審批卡片送達；如果還需要調整，請在新卡片上按「%s」並說明。", taskRef(t), domain.LabelReject)
+}
+
 // msgStaleAction explains why a click on a card changed nothing.
 func msgStaleAction(t domain.Task, a domain.CardAction) string {
 	ref := taskRef(t)
@@ -81,17 +114,37 @@ func msgStaleAction(t domain.Task, a domain.CardAction) string {
 	}
 }
 
-// msgDispatchAck acknowledges every created task in one message.
-func msgDispatchAck(created []dispatched, agentReply string) string {
+// msgDispatchAck acknowledges every created task in one message. Its
+// wording 「已交辦給…的助理處理」 is relied on by the supervisor agent's
+// prompt to recognise requests that were already dispatched; keep it.
+func msgDispatchAck(created []dispatched, unreachable []domain.Employee, agentReply string) string {
 	var b strings.Builder
 	b.WriteString("收到！\n")
 	for _, d := range created {
 		fmt.Fprintf(&b, "・已交辦給%s的助理處理：%s\n", d.assignee.Name, taskRef(d.task))
 	}
 	b.WriteString("助理整理好後會先請承辦人確認，確認後再向您回報結果。")
-	if reply := strings.TrimSpace(agentReply); reply != "" {
-		b.WriteString("\n\n" + reply)
+	return joinParagraphs(b.String(), unreachableNote(unreachable), agentReply)
+}
+
+// msgUnreachableAssignees answers a message whose every assignee is
+// unreachable.
+func msgUnreachableAssignees(unreachable []domain.Employee) string {
+	return "這次沒有交辦任何工作。\n" + unreachableNote(unreachable)
+}
+
+// unreachableNote explains, per person, why a dispatch was not made. Being
+// unbound is a lasting condition, so it says what has to change rather than
+// "try again later".
+func unreachableNote(unreachable []domain.Employee) string {
+	if len(unreachable) == 0 {
+		return ""
 	}
+	var b strings.Builder
+	for _, e := range unreachable {
+		fmt.Fprintf(&b, "・%s還沒有綁定可用的聊天帳號，助理聯絡不到，這項工作沒有交辦。\n", e.Name)
+	}
+	b.WriteString("請先請系統管理員完成帳號綁定，再重新交辦。")
 	return b.String()
 }
 
@@ -107,15 +160,21 @@ func msgStaffGuidance(waiting []domain.Task) string {
 	return b.String()
 }
 
-// msgClosingNotice is the assignee's notice that a task is closed.
-func msgClosingNotice(t domain.Task, assigner domain.Employee) string {
+// msgClosingNotice is the assignee's notice that a task is closed. reported
+// says whether the closing report reached the assigner; the notice never
+// claims a report that was not delivered.
+func msgClosingNotice(t domain.Task, assigner domain.Employee, reported bool) string {
 	var b strings.Builder
 	if t.Status == domain.StatusFailed {
 		fmt.Fprintf(&b, "很抱歉，%s處理失敗，已終止。", taskRef(t))
 		if t.FailureReason != "" {
 			fmt.Fprintf(&b, "\n原因：%s", t.FailureReason)
 		}
-		fmt.Fprintf(&b, "\n已通知交辦主管%s。", assigner.Name)
+		if reported {
+			fmt.Fprintf(&b, "\n已通知交辦主管%s。", assigner.Name)
+		} else {
+			fmt.Fprintf(&b, "\n結案回報無法送達交辦主管%s，請您直接告知。", assigner.Name)
+		}
 		return b.String()
 	}
 	fmt.Fprintf(&b, "%s已結案。", taskRef(t))
@@ -125,6 +184,77 @@ func msgClosingNotice(t domain.Task, assigner domain.Employee) string {
 			fmt.Fprintf(&b, "\n・%s", cmp.Or(a.Summary, a.Tool))
 		}
 	}
-	fmt.Fprintf(&b, "\n已同步回報給%s。", assigner.Name)
+	if reported {
+		fmt.Fprintf(&b, "\n已同步回報給%s。", assigner.Name)
+	} else {
+		fmt.Fprintf(&b, "\n結案回報無法送達%s，請您直接告知。", assigner.Name)
+	}
 	return b.String()
+}
+
+// msgReasonCardUndeliverable is the failure reason of a task whose approval
+// card could not reach the assignee in time.
+func msgReasonCardUndeliverable(assignee domain.Employee) string {
+	return fmt.Sprintf("審批卡片一直無法送達承辦人%s，已停止處理。請確認對方的聊天帳號可以收到訊息後，再重新交辦。", assignee.Name)
+}
+
+// msgActionRejectedFeedback is the feedback entry the system appends when
+// an approved action turned out to be impossible as planned; the redraft
+// addresses it and the new card quotes it.
+func msgActionRejectedFeedback(problem string) string {
+	return fmt.Sprintf("（系統通知，非承辦人意見）核准後執行時發現原方案無法執行：%s請重新查詢，提出可行的新方案。",
+		sentence(problem))
+}
+
+// msgActionRejected tells the assignee that their approval could not be
+// carried out and a new card is coming.
+func msgActionRejected(t domain.Task, problem string) string {
+	return fmt.Sprintf("您核准的%s無法照原方案執行：%s\n助理會重新草擬，稍後送上新的審批卡片，請再確認一次。",
+		taskRef(t), sentence(problem))
+}
+
+// msgReasonActionRejected is the failure reason when an approved action was
+// impossible after earlier actions of the same approval already ran.
+func msgReasonActionRejected(done []string, action, problem string) string {
+	return fmt.Sprintf("核准後已完成：%s；但「%s」無法執行：%s已停止處理，請確認後重新交辦剩下的部分。",
+		strings.Join(done, "、"), action, sentence(problem))
+}
+
+// sentence trims s and ends it with a full-width full stop unless it already
+// ends with sentence punctuation, so it can be followed directly by another
+// sentence (Chinese puts no space between sentences).
+func sentence(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return s
+	}
+	r, _ := utf8.DecodeLastRuneInString(s)
+	if strings.ContainsRune("。！？.!?", r) {
+		return s
+	}
+	return s + "。"
+}
+
+// maxQuotedRunes caps how much of a message is quoted back to its sender.
+const maxQuotedRunes = 40
+
+// msgEventAbandoned asks the sender of an event that could not be processed
+// to send it again. It reports false for events nobody needs to redo.
+func msgEventAbandoned(ev domain.IncomingEvent) (string, bool) {
+	switch ev.Kind {
+	case domain.EventText:
+		text := strings.TrimSpace(ev.Text)
+		if text == "" {
+			break
+		}
+		if utf8.RuneCountInString(text) > maxQuotedRunes {
+			text = string([]rune(text)[:maxQuotedRunes]) + "…"
+		}
+		return fmt.Sprintf("抱歉，您稍早傳來的訊息「%s」沒有處理成功，請再傳送一次。", text), true
+	case domain.EventAction:
+		return "抱歉，您稍早在審批卡片上的操作沒有處理成功，請在最新的審批卡片上再操作一次。", true
+	case domain.EventFollow:
+		return "", false
+	}
+	return "抱歉，您稍早傳來的訊息沒有處理成功，請再傳送一次。", true
 }

@@ -1,0 +1,112 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// unsetEnv clears key for this test and restores it afterwards.
+func unsetEnv(t *testing.T, key string) {
+	t.Helper()
+	t.Setenv(key, "")
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// tokenServer serves an empty outbox to requests carrying token and 401 to
+// the rest, like the mock channel does.
+func tokenServer(t *testing.T, token string) (*httptest.Server, *[]string) {
+	t.Helper()
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Header.Get(tokenHeader))
+		if r.Header.Get(tokenHeader) != token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = io.WriteString(w, `{"messages":[],"last_seq":0}`)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &seen
+}
+
+// TestDotEnvSuppliesTheToken: after `cp .env.example .env` and setting a
+// token there, mockcli authenticates without -token, as `make demo` needs.
+func TestDotEnvSuppliesTheToken(t *testing.T) {
+	for _, k := range []string{"MOCK_CHANNEL_TOKEN", "HTTP_ADDR", "ORG_AGENT_URL"} {
+		unsetEnv(t, k)
+	}
+	dir := t.TempDir()
+	env := "# comment\nHTTP_ADDR=:9123\nMOCK_CHANNEL_TOKEN=s3cret   # the server's token\n"
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(env), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+
+	srv, seen := tokenServer(t, "s3cret")
+	var out bytes.Buffer
+	if err := run(context.Background(), []string{"-url", srv.URL, "outbox"}, strings.NewReader(""), &out); err != nil {
+		t.Fatalf("outbox with the token from .env: %v", err)
+	}
+	if len(*seen) == 0 || (*seen)[0] != "s3cret" {
+		t.Fatalf("server saw tokens %q, want the one from .env", *seen)
+	}
+	if got := defaultURL(); got != "http://localhost:9123" {
+		t.Errorf("defaultURL() = %q, want the port of HTTP_ADDR from .env", got)
+	}
+}
+
+// TestRealEnvironmentWinsOverDotEnv mirrors the server's precedence.
+func TestRealEnvironmentWinsOverDotEnv(t *testing.T) {
+	unsetEnv(t, "HTTP_ADDR")
+	unsetEnv(t, "ORG_AGENT_URL")
+	t.Setenv("MOCK_CHANNEL_TOKEN", "from-env")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("MOCK_CHANNEL_TOKEN=from-file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+
+	srv, seen := tokenServer(t, "from-env")
+	if err := run(context.Background(), []string{"-url", srv.URL, "outbox"}, strings.NewReader(""), io.Discard); err != nil {
+		t.Fatalf("outbox: %v (server saw %q)", err, *seen)
+	}
+	if got := defaultURL(); got != "http://localhost:8080" {
+		t.Errorf("defaultURL() = %q without HTTP_ADDR, want http://localhost:8080", got)
+	}
+}
+
+// TestMalformedDotEnvOnlyWarns: a broken .env must not stop the CLI.
+func TestMalformedDotEnvOnlyWarns(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("this is not a variable\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	var stderr bytes.Buffer
+	loadDotEnv(".env", &stderr)
+	if !strings.Contains(stderr.String(), "警告") {
+		t.Fatalf("stderr = %q, want a warning", stderr.String())
+	}
+}
+
+// TestIdempotencyKeyIsShown: re-sent deliveries are recognisable in the
+// CLI output.
+func TestIdempotencyKeyIsShown(t *testing.T) {
+	var out bytes.Buffer
+	printIncoming(&out, outboxMessage{
+		Seq: 7, Recipient: "mock-boss", Kind: kindTaskReport, Text: "結案回報",
+		IdempotencyKey: "0a1b2c3d-4e5f-6789-abcd-ef0123456789:report",
+	})
+	if !strings.Contains(out.String(), "冪等鍵 #0A1B2C:report") {
+		t.Fatalf("output = %q", out.String())
+	}
+}

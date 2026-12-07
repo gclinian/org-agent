@@ -11,7 +11,11 @@ resources:
   - ingress.yaml
   - pdb.yaml
   - hpa.yaml
+# 請使用不可變的標籤（版本號或 git SHA），不要用 latest：
+# Deployment 的 imagePullPolicy 是 IfNotPresent，節點上若已快取同名標籤就不會重新拉取，
+# 用 latest 重新部署會默默跑到舊版程式。
+#   kustomize edit set image org-agent=ghcr.io/<your-org>/org-agent:<git-sha>
 images:
   - name: org-agent
     newName: ghcr.io/your-org/org-agent
-    newTag: latest
+    newTag: v0.1.0

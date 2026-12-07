@@ -472,6 +472,54 @@
             "type": "text"
           }
         ]
+      },
+      {
+        "layout": "vertical",
+        "flex": 0,
+        "spacing": "sm",
+        "type": "box",
+        "contents": [
+          {
+            "flex": 0,
+            "text": "其他可行時段",
+            "size": "sm",
+            "color": "#1F2A44",
+            "weight": "bold",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "sm",
+            "type": "box",
+            "contents": [
+              {
+                "flex": 0,
+                "text": "○",
+                "size": "xxs",
+                "color": "#4A5B78",
+                "wrap": false,
+                "offsetTop": "3px",
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              },
+              {
+                "flex": 1,
+                "text": "12/17（四）14:00–15:00",
+                "size": "sm",
+                "color": "#1F2937",
+                "wrap": true,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          }
+        ]
       }
     ]
   },

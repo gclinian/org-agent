@@ -2,8 +2,10 @@ package line
 
 import (
 	"context"
+	"crypto/sha1"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/line/line-bot-sdk-go/v8/linebot/messaging_api"
@@ -25,9 +27,22 @@ const fallbackAltText = "您有一則新訊息"
 
 // SendMessage implements ports.ChannelAdapter. Approval cards and task
 // reports become one Flex Message each; everything else is sent as text.
-// When msg.ReplyToken is set a reply is tried first and any failure falls
-// back to a push, which carries a fresh retry key so that LINE de-duplicates
-// platform-level retries of the same push.
+//
+// Delivery rules:
+//   - When msg.IdempotencyKey is set the message is always pushed, with an
+//     X-Line-Retry-Key derived from the recipient and the key (see
+//     retryKeyFor), and msg.ReplyToken is ignored: LINE de-duplicates pushes
+//     by retry key but has no such guarantee for replies, so a reply whose
+//     response was lost could otherwise be followed by a second copy. A push
+//     LINE answers with 409 ("the retry key is already accepted") was
+//     delivered earlier and counts as success.
+//   - Otherwise, when msg.ReplyToken is set a reply is tried first. It falls
+//     back to a push only when LINE rejected the request with HTTP 400 (an
+//     invalid, expired or used reply token); on a transport error, a timeout
+//     or a 5xx the reply may have been delivered, so the error is returned
+//     instead of risking a second copy.
+//   - A push without an IdempotencyKey carries a random retry key: LINE
+//     cannot de-duplicate it across SendMessage calls.
 func (a *Adapter) SendMessage(ctx context.Context, recipientExternalID string, msg domain.OutboundMessage) error {
 	if recipientExternalID == "" {
 		return errors.New("line: send message: empty recipient")
@@ -38,21 +53,58 @@ func (a *Adapter) SendMessage(ctx context.Context, recipientExternalID string, m
 	}
 	log := a.log.With("kind", string(msg.Kind), "messages", len(messages))
 
-	if msg.ReplyToken != "" {
+	if msg.ReplyToken != "" && msg.IdempotencyKey == "" {
 		err := a.reply(ctx, msg.ReplyToken, messages)
 		if err == nil {
 			log.DebugContext(ctx, "line reply sent")
 			return nil
 		}
-		log.WarnContext(ctx, "line reply failed, falling back to push", "status", statusOf(err), "error", err)
+		if statusOf(err) != http.StatusBadRequest {
+			return fmt.Errorf("line: send message: %w", err)
+		}
+		log.InfoContext(ctx, "line reply token rejected, falling back to push", "error", err)
 	}
 
-	retryKey := domain.NewID()
-	if err := a.push(ctx, recipientExternalID, retryKey, messages); err != nil {
+	retryKey := retryKeyFor(recipientExternalID, msg.IdempotencyKey)
+	accepted, err := a.push(ctx, recipientExternalID, retryKey, messages)
+	if err != nil {
 		return fmt.Errorf("line: send message: %w", err)
 	}
-	log.DebugContext(ctx, "line push sent", "retry_key", retryKey)
+	if accepted != "" {
+		log.InfoContext(ctx, "line push already accepted under this retry key",
+			"retry_key", retryKey, "accepted_request_id", accepted)
+		return nil
+	}
+	log.DebugContext(ctx, "line push sent", "retry_key", retryKey, "keyed", msg.IdempotencyKey != "")
 	return nil
+}
+
+// retryKeyNamespace is the UUID namespace of derived X-Line-Retry-Keys. It
+// is an arbitrary constant; changing it changes every derived key.
+var retryKeyNamespace = [16]byte{
+	0x6f, 0x72, 0x67, 0x2d, 0x61, 0x67, 0x65, 0x6e,
+	0x74, 0x2e, 0x6c, 0x69, 0x6e, 0x65, 0x2e, 0x72,
+}
+
+// retryKeyFor returns the X-Line-Retry-Key of a push. LINE requires a
+// hexadecimal UUID. For an idempotency key it is a name-based (version 5,
+// RFC 9562) UUID of the recipient and the key, so every attempt at the same
+// logical delivery carries the same retry key, while the same key sent to two
+// recipients never collides. Without an idempotency key it is random.
+func retryKeyFor(recipient, idempotencyKey string) string {
+	if idempotencyKey == "" {
+		return domain.NewID()
+	}
+	h := sha1.New()
+	h.Write(retryKeyNamespace[:])
+	h.Write([]byte(recipient))
+	h.Write([]byte{0})
+	h.Write([]byte(idempotencyKey))
+	var u [16]byte
+	copy(u[:], h.Sum(nil))
+	u[6] = (u[6] & 0x0f) | 0x50 // version 5
+	u[8] = (u[8] & 0x3f) | 0x80 // RFC 9562 variant
+	return fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
 }
 
 func (a *Adapter) reply(ctx context.Context, token string, messages []messaging_api.MessageInterface) error {
@@ -70,20 +122,35 @@ func (a *Adapter) reply(ctx context.Context, token string, messages []messaging_
 	return nil
 }
 
-func (a *Adapter) push(ctx context.Context, to, retryKey string, messages []messaging_api.MessageInterface) error {
+// push sends messages under retryKey. When LINE answers 409 because a
+// request with this retry key was already accepted, push returns that
+// request's ID (header x-line-accepted-request-id, or "unknown") and no
+// error; it returns "" for a fresh delivery.
+func (a *Adapter) push(ctx context.Context, to, retryKey string, messages []messaging_api.MessageInterface) (string, error) {
 	client, err := a.api(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	res, _, err := client.PushMessageWithHttpInfo(&messaging_api.PushMessageRequest{
 		To:       to,
 		Messages: messages,
 	}, retryKey)
 	if err != nil {
-		return newAPIError("push", res, err)
+		if res != nil && res.StatusCode == http.StatusConflict {
+			accepted := res.Header.Get(acceptedRequestIDHeader)
+			if accepted == "" {
+				accepted = "unknown"
+			}
+			return accepted, nil
+		}
+		return "", newAPIError("push", res, err)
 	}
-	return nil
+	return "", nil
 }
+
+// acceptedRequestIDHeader names the request LINE accepted earlier under the
+// same retry key (sent with a 409).
+const acceptedRequestIDHeader = "X-Line-Accepted-Request-Id"
 
 // statusOf extracts the HTTP status of a failed call, or 0.
 func statusOf(err error) int {

@@ -269,22 +269,62 @@ func TestParseWebhookText(t *testing.T) {
 	}
 }
 
+// Only one-to-one chats are handled: group and multi-person chat events
+// are dropped without any event (so nothing is answered in the group).
 func TestParseWebhookSources(t *testing.T) {
 	a := newTestAdapter(t, nil)
-	for name, fixture := range map[string]string{"group": groupTextEvent, "room": roomTextEvent} {
+	groupPostback := strings.Replace(postbackEvent("01PBGROUP", "v=1&a=approve&t=t1&r=1"),
+		`"source": {"type": "user", "userId": "`+testUserID+`"}`,
+		`"source": {"type": "group", "groupId": "Ca56f94637cc4347f90a25382909b24b9", "userId": "`+testUserID+`"}`, 1)
+	if !strings.Contains(groupPostback, `"group"`) {
+		t.Fatal("fixture rewrite failed")
+	}
+	for name, fixture := range map[string]string{
+		"group":                 groupTextEvent,
+		"room":                  roomTextEvent,
+		"group without user id": groupNoUserEvent,
+		"group postback":        groupPostback,
+		"unknown source":        strings.Replace(textEvent, `"type": "user"`, `"type": "somethingNew"`, 1),
+		"user without user id":  strings.Replace(textEvent, `"userId": "U4af4980629f0c3f5a0e0e2d6c6e0b6d1"`, `"userId": ""`, 1),
+	} {
 		t.Run(name, func(t *testing.T) {
-			ev := parseOne(t, a, fixture)
-			if ev.ExternalUserID != testUserID || ev.Kind != domain.EventText {
-				t.Fatalf("got %+v", ev)
+			events, err := a.ParseWebhook(signedRequest(t, callback(fixture, textEvent)))
+			if err != nil {
+				t.Fatalf("ParseWebhook: %v", err)
+			}
+			if len(events) != 1 || events[0].ID != "01HJ7Q1V8XEXAMPLETEXT0001" {
+				t.Fatalf("events = %+v, want only the one-to-one text event", events)
 			}
 		})
 	}
-	t.Run("group without user id is skipped", func(t *testing.T) {
-		events, err := a.ParseWebhook(signedRequest(t, callback(groupNoUserEvent)))
-		if err != nil || len(events) != 0 {
-			t.Fatalf("events=%+v err=%v", events, err)
-		}
-	})
+}
+
+// LINE: a bot that receives an event in standby mode shouldn't send any
+// messages, so such events never reach the core.
+func TestParseWebhookSkipsStandbyEvents(t *testing.T) {
+	tr := &fakeTranscriber{text: "x"}
+	a := newTestAdapter(t, func(c *Config) { c.Transcriber = tr; c.DataEndpoint = "http://127.0.0.1:1" })
+	standby := func(ev string) string { return strings.Replace(ev, `"mode": "active"`, `"mode": "standby"`, 1) }
+	body := callback(
+		standby(textEvent),
+		standby(followEvent),
+		standby(postbackEvent("01PBSTANDBY", "v=1&a=approve&t=t1&r=1")),
+		standby(audioEvent("01AUDIOSTANDBY", "100001")),
+		postbackEvent("01PBACTIVE", "v=1&a=approve&t=t1&r=1"),
+	)
+	if !strings.Contains(body, `"mode": "standby"`) {
+		t.Fatal("fixture rewrite failed")
+	}
+	events, err := a.ParseWebhook(signedRequest(t, body))
+	if err != nil {
+		t.Fatalf("ParseWebhook: %v", err)
+	}
+	if len(events) != 1 || events[0].ID != "01PBACTIVE" {
+		t.Fatalf("events = %+v, want only the active postback", events)
+	}
+	if n := len(tr.Calls()); n != 0 {
+		t.Fatalf("standby voice message transcribed %d times", n)
+	}
 }
 
 func TestParseWebhookMissingTimestampUsesClock(t *testing.T) {

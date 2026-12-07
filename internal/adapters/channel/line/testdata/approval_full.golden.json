@@ -437,6 +437,113 @@
             "type": "text"
           }
         ]
+      },
+      {
+        "layout": "vertical",
+        "flex": 0,
+        "spacing": "sm",
+        "type": "box",
+        "contents": [
+          {
+            "flex": 0,
+            "text": "其他可行時段",
+            "size": "sm",
+            "color": "#1F2A44",
+            "weight": "bold",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "sm",
+            "type": "box",
+            "contents": [
+              {
+                "flex": 0,
+                "text": "○",
+                "size": "xxs",
+                "color": "#4A5B78",
+                "wrap": false,
+                "offsetTop": "3px",
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              },
+              {
+                "flex": 1,
+                "text": "12/17（四）10:00–11:00",
+                "size": "sm",
+                "color": "#1F2937",
+                "wrap": true,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          },
+          {
+            "layout": "horizontal",
+            "flex": 0,
+            "spacing": "sm",
+            "type": "box",
+            "contents": [
+              {
+                "flex": 0,
+                "text": "○",
+                "size": "xxs",
+                "color": "#4A5B78",
+                "wrap": false,
+                "offsetTop": "3px",
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              },
+              {
+                "flex": 1,
+                "text": "12/18（五）15:30–16:30",
+                "size": "sm",
+                "color": "#1F2937",
+                "wrap": true,
+                "maxLines": 0,
+                "scaling": false,
+                "type": "text"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "layout": "vertical",
+        "flex": 0,
+        "spacing": "xs",
+        "type": "box",
+        "contents": [
+          {
+            "flex": 0,
+            "text": "備註",
+            "size": "xs",
+            "color": "#6B7280",
+            "weight": "bold",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "flex": 0,
+            "text": "林總指定的週三 10:00 已有其他會議，改提同日下午的空檔。",
+            "size": "sm",
+            "color": "#6B7280",
+            "wrap": true,
+            "lineSpacing": "4px",
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          }
+        ]
       }
     ]
   },

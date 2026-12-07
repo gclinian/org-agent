@@ -1,7 +1,9 @@
 // Package llm is an OpenAI-compatible HTTP client implementing
 // ports.LLMProvider. It speaks the chat-completions and audio-transcriptions
-// endpoints, so OpenAI, Google Gemini's OpenAI-compatible endpoint and a
-// LiteLLM proxy are interchangeable through configuration alone.
+// endpoints (or, for providers without the latter, transcribes through chat
+// completions with an audio input), so OpenAI, Google Gemini's
+// OpenAI-compatible endpoint and a LiteLLM proxy are interchangeable through
+// configuration alone.
 //
 // The client is strict in what it sends (only standard fields, omitted when
 // unset) and liberal in what it accepts (content as string, null or parts;
@@ -42,8 +44,30 @@ const (
 	maxResponseBytes = 16 << 20
 )
 
-// ErrSTTNotConfigured is returned by Transcribe when Config.STTModel is empty.
-var ErrSTTNotConfigured = errors.New("llm: speech-to-text is not configured")
+// ErrSTTNotConfigured is returned by Transcribe when Config.STTModel is
+// empty. It wraps ports.ErrTranscriptionUnavailable, so channel adapters can
+// tell the user that voice is not available rather than to try again.
+var ErrSTTNotConfigured = fmt.Errorf("llm: speech-to-text is not configured: %w", ports.ErrTranscriptionUnavailable)
+
+// Values of Config.STTMode: how Transcribe reaches the provider.
+const (
+	// STTModeAuto picks STTModeChat when the speech-to-text base URL is
+	// Google's Generative Language API (whose OpenAI-compatible layer has no
+	// /audio/transcriptions) and STTModeTranscriptions otherwise. It is the
+	// default, also for an empty Config.STTMode.
+	STTModeAuto = "auto"
+	// STTModeTranscriptions posts the audio as multipart/form-data to
+	// {STTBaseURL}/audio/transcriptions (OpenAI, LiteLLM, most proxies).
+	STTModeTranscriptions = "transcriptions"
+	// STTModeChat sends the audio as an input_audio content part to
+	// {STTBaseURL}/chat/completions together with a transcription
+	// instruction, and returns the model's text (Gemini).
+	STTModeChat = "chat"
+)
+
+// geminiAPIHost is the host of Google's Generative Language API, whose
+// OpenAI-compatible endpoint only accepts audio inside chat completions.
+const geminiAPIHost = "generativelanguage.googleapis.com"
 
 // Config configures a Client.
 type Config struct {
@@ -58,10 +82,14 @@ type Config struct {
 	STTBaseURL string
 	// STTAPIKey is the speech-to-text key; empty means APIKey.
 	STTAPIKey string
-	// STTModel is the transcription model, e.g. whisper-1. Empty means
-	// speech-to-text is not configured and Transcribe returns
+	// STTModel is the transcription model, e.g. whisper-1, or in
+	// STTModeChat an audio-capable chat model such as a Gemini model. Empty
+	// means speech-to-text is not configured and Transcribe returns
 	// ErrSTTNotConfigured.
 	STTModel string
+	// STTMode is STTModeAuto (also when empty), STTModeTranscriptions or
+	// STTModeChat; any other value is rejected by New.
+	STTMode string
 	// DefaultTemperature is applied when ChatRequest.Temperature is nil.
 	// Nil means the field is omitted and the provider default applies.
 	DefaultTemperature *float64
@@ -84,6 +112,7 @@ type Client struct {
 	apiKey     string
 	model      string
 	sttURL     string
+	sttMode    string
 	sttAPIKey  string
 	sttModel   string
 	temp       *float64
@@ -114,6 +143,10 @@ func New(cfg Config) (*Client, error) {
 		if sttBase, err = normaliseBaseURL("STTBaseURL", cfg.STTBaseURL); err != nil {
 			return nil, err
 		}
+	}
+	sttMode, err := resolveSTTMode(cfg.STTMode, sttBase)
+	if err != nil {
+		return nil, err
 	}
 	sttKey := cfg.STTAPIKey
 	if sttKey == "" {
@@ -147,7 +180,8 @@ func New(cfg Config) (*Client, error) {
 		chatURL:     base + "/chat/completions",
 		apiKey:      cfg.APIKey,
 		model:       strings.TrimSpace(cfg.Model),
-		sttURL:      sttBase + "/audio/transcriptions",
+		sttURL:      sttEndpoint(sttBase, sttMode),
+		sttMode:     sttMode,
 		sttAPIKey:   sttKey,
 		sttModel:    strings.TrimSpace(cfg.STTModel),
 		temp:        temp,
@@ -159,6 +193,36 @@ func New(cfg Config) (*Client, error) {
 		maxBackoff:  defaultMaxBackoff,
 		wait:        sleepCtx,
 	}, nil
+}
+
+// STTMode reports the resolved speech-to-text mode: STTModeTranscriptions or
+// STTModeChat, never STTModeAuto. It lets the application log how voice
+// messages will be transcribed.
+func (c *Client) STTMode() string { return c.sttMode }
+
+// resolveSTTMode validates mode and resolves STTModeAuto by the host of the
+// (already normalised) speech-to-text base URL.
+func resolveSTTMode(mode, sttBase string) (string, error) {
+	switch m := strings.ToLower(strings.TrimSpace(mode)); m {
+	case STTModeTranscriptions, STTModeChat:
+		return m, nil
+	case "", STTModeAuto:
+		if u, err := url.Parse(sttBase); err == nil && strings.EqualFold(u.Hostname(), geminiAPIHost) {
+			return STTModeChat, nil
+		}
+		return STTModeTranscriptions, nil
+	default:
+		return "", fmt.Errorf("llm: config: STTMode must be %q, %q or %q, got %q",
+			STTModeAuto, STTModeTranscriptions, STTModeChat, mode)
+	}
+}
+
+// sttEndpoint is the URL Transcribe posts to in mode.
+func sttEndpoint(sttBase, mode string) string {
+	if mode == STTModeChat {
+		return sttBase + "/chat/completions"
+	}
+	return sttBase + "/audio/transcriptions"
 }
 
 // normaliseBaseURL validates an absolute http(s) URL and strips trailing

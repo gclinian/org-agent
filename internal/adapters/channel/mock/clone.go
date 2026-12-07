@@ -19,6 +19,7 @@ func cloneMessage(m domain.OutboundMessage) domain.OutboundMessage {
 		c := *m.Card
 		c.Sections = cloneSections(c.Sections)
 		c.Meeting = cloneMeeting(c.Meeting)
+		c.AlternativeSlots = slices.Clone(c.AlternativeSlots)
 		c.Actions = slices.Clone(c.Actions)
 		m.Card = &c
 	}

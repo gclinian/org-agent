@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -397,9 +398,16 @@ func TestBrainEmployeeDemoFlow(t *testing.T) {
 			t.Errorf("quote bullet %q lacks %q", quotes.Items[0], want)
 		}
 	}
-	alt, ok := section(draft, "其他可行時段")
-	if !ok || len(alt.Items) != 2 || alt.Items[0] != "12/16（三）14:30–15:30" {
-		t.Errorf("alternatives = %+v", alt)
+	// Other workable slots are structured data, not a card section.
+	wantAlt := []ports.SlotArgs{
+		{Start: "2026-12-16T14:30:00+08:00", End: "2026-12-16T15:30:00+08:00"},
+		{Start: "2026-12-16T15:00:00+08:00", End: "2026-12-16T16:00:00+08:00"},
+	}
+	if !reflect.DeepEqual(draft.Meeting.Alternatives, wantAlt) {
+		t.Errorf("meeting.alternatives = %+v, want %+v", draft.Meeting.Alternatives, wantAlt)
+	}
+	if _, ok := section(draft, "其他可行時段"); ok {
+		t.Error("alternatives must not be duplicated as a 其他可行時段 section")
 	}
 	for _, want := range []string{"大安科技", "上一季", "12/16（三）14:00–15:00"} {
 		if !strings.Contains(draft.Summary, want) {
@@ -460,9 +468,10 @@ func TestBrainEmployeeFeedbackWithHour(t *testing.T) {
 	if draft.Meeting == nil || draft.Meeting.Start != "2026-12-17T10:00:00+08:00" {
 		t.Fatalf("meeting = %+v, want the 10:00 slot", draft.Meeting)
 	}
-	alt, _ := section(draft, "其他可行時段")
-	if len(alt.Items) != 2 || alt.Items[0] != "12/17（四）09:00–10:00" {
-		t.Errorf("alternatives = %+v", alt.Items)
+	alt := draft.Meeting.Alternatives
+	if len(alt) != 2 || alt[0] != (ports.SlotArgs{Start: "2026-12-17T09:00:00+08:00", End: "2026-12-17T10:00:00+08:00"}) ||
+		alt[1].Start != "2026-12-17T09:30:00+08:00" {
+		t.Errorf("meeting.alternatives = %+v", alt)
 	}
 }
 
@@ -637,17 +646,22 @@ func TestBrainPlainReply(t *testing.T) {
 }
 
 func TestBrainTranscribe(t *testing.T) {
-	got, err := quietBrain().Transcribe(context.Background(), ports.TranscribeRequest{})
-	if err != nil || got != DemoTranscript {
-		t.Errorf("default transcript = %q, %v", got, err)
+	// Without a configured transcript the fake must not invent words: a
+	// voice message would otherwise turn into the demo request.
+	audio := ports.TranscribeRequest{Audio: strings.NewReader("小明的語音回饋"), Filename: "voice.m4a"}
+	for _, b := range []*Brain{quietBrain(), quietBrain(WithTranscript(""))} {
+		got, err := b.Transcribe(context.Background(), audio)
+		if !errors.Is(err, ports.ErrTranscriptionUnavailable) || got != "" {
+			t.Errorf("unconfigured transcript = %q, %v; want ErrTranscriptionUnavailable", got, err)
+		}
 	}
-	got, err = quietBrain(WithTranscript("請美華整理名單")).Transcribe(context.Background(), ports.TranscribeRequest{})
+	got, err := quietBrain(WithTranscript("請美華整理名單")).Transcribe(context.Background(), ports.TranscribeRequest{})
 	if err != nil || got != "請美華整理名單" {
 		t.Errorf("custom transcript = %q, %v", got, err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := quietBrain().Transcribe(ctx, ports.TranscribeRequest{}); !errors.Is(err, context.Canceled) {
+	if _, err := quietBrain(WithTranscript(DemoTranscript)).Transcribe(ctx, ports.TranscribeRequest{}); !errors.Is(err, context.Canceled) {
 		t.Errorf("err = %v", err)
 	}
 	if _, err := quietBrain().Chat(ctx, ports.ChatRequest{}); !errors.Is(err, context.Canceled) {

@@ -30,6 +30,7 @@ import (
 
 	"github.com/gclinian/org-agent/internal/adapters/channel/mock"
 	"github.com/gclinian/org-agent/internal/adapters/storage/demodata"
+	"github.com/gclinian/org-agent/internal/adapters/storage/memory"
 	"github.com/gclinian/org-agent/internal/app"
 	"github.com/gclinian/org-agent/internal/config"
 	"github.com/gclinian/org-agent/internal/domain"
@@ -46,35 +47,97 @@ const (
 	stepTimeout = 20 * time.Second
 )
 
-type fixedClock struct{ now time.Time }
+// testClock is a clock the scenarios can move forward.
+type testClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
 
-func (c fixedClock) Now() time.Time { return c.now }
+func (c *testClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *testClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+func (c *testClock) Set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = t
+}
 
 // harness is one fully wired application behind a real HTTP server.
 type harness struct {
-	t    *testing.T
-	app  *app.App
-	mock *mock.Adapter
-	url  string
-	loc  *time.Location
-	now  time.Time
+	t     *testing.T
+	app   *app.App
+	mock  *mock.Adapter
+	url   string
+	loc   *time.Location
+	now   time.Time
+	clock *testClock
+	dbURL string // empty with the memory backend
+}
+
+// harnessOptions adjust one harness.
+type harnessOptions struct {
+	// start is the clock's starting time (default Tuesday 2026-12-08 10:00).
+	start func(loc *time.Location) time.Time
+	// llm replaces the default offline mock LLM.
+	llm         ports.LLMProvider
+	wrapBus     func(ports.EventBus) ports.EventBus
+	wrapChannel func(ports.ChannelAdapter) ports.ChannelAdapter
+}
+
+type harnessOption func(*harnessOptions)
+
+func withStart(start func(loc *time.Location) time.Time) harnessOption {
+	return func(o *harnessOptions) { o.start = start }
+}
+
+func withLLM(m ports.LLMProvider) harnessOption {
+	return func(o *harnessOptions) { o.llm = m }
+}
+
+func withWrapBus(w func(ports.EventBus) ports.EventBus) harnessOption {
+	return func(o *harnessOptions) { o.wrapBus = w }
+}
+
+func withWrapChannel(w func(ports.ChannelAdapter) ports.ChannelAdapter) harnessOption {
+	return func(o *harnessOptions) { o.wrapChannel = w }
 }
 
 // backends lists the storage backends to run a scenario on.
 func backends() []string { return []string{config.StorageMemory, config.StoragePostgres} }
 
+// forEachBackend runs scenario once per backend on a default harness.
 func forEachBackend(t *testing.T, scenario func(t *testing.T, h *harness)) {
+	t.Helper()
+	onEachBackend(t, func(t *testing.T, backend string) { scenario(t, newHarness(t, backend)) })
+}
+
+// onEachBackend runs scenario once per backend, in parallel subtests; the
+// scenario builds its own harness (to install hooks with per-run state).
+func onEachBackend(t *testing.T, scenario func(t *testing.T, backend string)) {
 	t.Helper()
 	for _, backend := range backends() {
 		t.Run(backend, func(t *testing.T) {
 			t.Parallel()
-			scenario(t, newHarness(t, backend))
+			scenario(t, backend)
 		})
 	}
 }
 
-func newHarness(t *testing.T, backend string) *harness {
+func newHarness(t *testing.T, backend string, opts ...harnessOption) *harness {
 	t.Helper()
+	var o harnessOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	env := map[string]string{
 		"APP_ENV":              config.EnvDevelopment,
 		"APP_TIMEZONE":         "Asia/Taipei",
@@ -95,6 +158,10 @@ func newHarness(t *testing.T, backend string) *harness {
 	// Tuesday 2026-12-08 10:00 in Taipei: "下週三" is 12/16, "下週四" is 12/17
 	// and "上季" is 2026 Q3.
 	now := time.Date(2026, 12, 8, 10, 0, 0, 0, cfg.Location)
+	if o.start != nil {
+		now = o.start(cfg.Location)
+	}
+	clock := &testClock{now: now}
 
 	logOut := io.Discard
 	if os.Getenv("E2E_LOG") != "" {
@@ -104,7 +171,10 @@ func newHarness(t *testing.T, backend string) *harness {
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	a, err := app.New(ctx, app.Options{Config: cfg, Logger: logger, Clock: fixedClock{now}})
+	a, err := app.New(ctx, app.Options{
+		Config: cfg, Logger: logger, Clock: clock, LLM: o.llm,
+		WrapBus: o.wrapBus, WrapChannel: o.wrapChannel,
+	})
 	if err != nil {
 		t.Fatalf("app.New: %v", err)
 	}
@@ -123,7 +193,43 @@ func newHarness(t *testing.T, backend string) *harness {
 	if a.MockChannel == nil {
 		t.Fatal("mock channel is not enabled")
 	}
-	return &harness{t: t, app: a, mock: a.MockChannel, url: srv.URL, loc: cfg.Location, now: now}
+	return &harness{t: t, app: a, mock: a.MockChannel, url: srv.URL, loc: cfg.Location, now: now, clock: clock, dbURL: env["DATABASE_URL"]}
+}
+
+// addEmployee adds e to the organisation and, when mockID is not empty,
+// binds that mock-channel account to it. The storage ports have no write
+// access to the directory, so this goes to the backend itself.
+func (h *harness) addEmployee(e domain.Employee, mockID string) {
+	h.t.Helper()
+	ctx := context.Background()
+	if h.dbURL == "" {
+		repo, ok := h.app.Employees.(*memory.EmployeeRepository)
+		if !ok {
+			h.t.Fatalf("employees are a %T, not the memory repository", h.app.Employees)
+		}
+		if err := repo.Upsert(e); err != nil {
+			h.t.Fatalf("add employee: %v", err)
+		}
+	} else {
+		conn, err := pgx.Connect(ctx, h.dbURL)
+		if err != nil {
+			h.t.Fatalf("connect: %v", err)
+		}
+		defer conn.Close(ctx)
+		_, err = conn.Exec(ctx, `INSERT INTO employees (id, name, aliases, role, title, department, manager_id, active)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+			e.ID, e.Name, e.Aliases, string(e.Role), e.Title, e.Department, e.ManagerID, e.Active)
+		if err != nil {
+			h.t.Fatalf("add employee: %v", err)
+		}
+	}
+	if mockID == "" {
+		return
+	}
+	err := h.app.Employees.BindIdentity(ctx, domain.Identity{EmployeeID: e.ID, Channel: domain.ChannelMock, ExternalUserID: mockID})
+	if err != nil {
+		h.t.Fatalf("bind %s: %v", mockID, err)
+	}
 }
 
 // isolatedSchemaURL creates a private schema in the test database and
@@ -358,6 +464,11 @@ func TestFullApprovalLoop(t *testing.T) {
 		if card.Meeting == nil || !card.Meeting.Start.Equal(nextWed) || !card.Meeting.End.Equal(nextWed.Add(time.Hour)) {
 			t.Fatalf("proposed meeting = %+v, want %s (first free slot next Wednesday afternoon)", card.Meeting, nextWed)
 		}
+		// Cards, reports and closing notices carry one stable key per logical
+		// delivery, so a platform that de-duplicates (LINE) drops re-sends.
+		if want := card.TaskID + ":card:r1"; first.IdempotencyKey != want {
+			t.Errorf("first card idempotency key = %q, want %q", first.IdempotencyKey, want)
+		}
 		approveV1 := mustAction(t, card, domain.ActionApprove)
 		rejectV1 := mustAction(t, card, domain.ActionReject)
 		if approveV1.Label != domain.LabelApprove || rejectV1.Label != domain.LabelReject || approveV1.Revision != 1 {
@@ -379,6 +490,9 @@ func TestFullApprovalLoop(t *testing.T) {
 		revised := second.Message.Card
 		if revised.TaskID != card.TaskID {
 			t.Fatalf("revised card belongs to another task: %s vs %s", revised.TaskID, card.TaskID)
+		}
+		if want := card.TaskID + ":card:r2"; second.IdempotencyKey != want {
+			t.Errorf("revised card idempotency key = %q, want %q", second.IdempotencyKey, want)
 		}
 		if !strings.Contains(revised.RevisionNote, demoFeedback) {
 			t.Errorf("revision note = %q", revised.RevisionNote)
@@ -418,6 +532,9 @@ func TestFullApprovalLoop(t *testing.T) {
 		if rep.Meeting == nil || !rep.Meeting.Start.Equal(nextThu) {
 			t.Errorf("report meeting = %+v", rep.Meeting)
 		}
+		if report.IdempotencyKey != card.TaskID+":report" {
+			t.Errorf("report idempotency key = %q", report.IdempotencyKey)
+		}
 		if len(rep.Outcomes) != 1 || !strings.Contains(rep.Outcomes[0], "已建立會議") {
 			t.Errorf("report outcomes = %q", rep.Outcomes)
 		}
@@ -427,6 +544,9 @@ func TestFullApprovalLoop(t *testing.T) {
 		closing := h.wait(xiaoming, stale.Seq, "the closing notice", func(r mock.Record) bool {
 			return r.Message.Kind == domain.MessageText && strings.Contains(r.Text, "結案")
 		})
+		if closing.IdempotencyKey != card.TaskID+":closing-notice" {
+			t.Errorf("closing notice idempotency key = %q", closing.IdempotencyKey)
+		}
 
 		task = h.waitStatus(card.TaskID, domain.StatusCompleted)
 		if task.ClosedAt == nil || task.Result == nil || len(task.Result.Actions) != 1 {
@@ -524,8 +644,11 @@ func TestFullApprovalLoop(t *testing.T) {
 	})
 }
 
-// TestVoiceDispatchAndInlineReject covers a voice message from the boss and a
-// rejection that carries its feedback together with the click.
+// TestVoiceDispatchAndInlineReject covers a voice message that arrives
+// already transcribed (the mock channel's "text" field on a voice event) and
+// a rejection that carries its feedback together with the click. Recorded
+// audio is covered by TestVoiceAudioIsTranscribedAndDispatched and
+// TestVoiceWithoutTranscriberIsDeclined.
 func TestVoiceDispatchAndInlineReject(t *testing.T) {
 	forEachBackend(t, func(t *testing.T, h *harness) {
 		h.webhook(map[string]any{"user_id": boss, "type": "voice", "text": demoRequest})

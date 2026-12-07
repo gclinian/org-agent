@@ -17,13 +17,19 @@ type Record struct {
 	Recipient string
 	Message   domain.OutboundMessage
 	// Text is Message.PlainText().
-	Text   string
-	SentAt time.Time
+	Text string
+	// IdempotencyKey is Message.IdempotencyKey, the name of the logical
+	// delivery ("" when the sender set none). The mock channel keeps every
+	// send, even one repeating a key, so tests can assert both that a
+	// retried delivery re-used its key and how many copies were sent.
+	IdempotencyKey string
+	SentAt         time.Time
 }
 
 // SendMessage implements ports.ChannelAdapter: it appends a Record to the
 // outbox. While FailNext is armed it returns the configured error instead
-// and records nothing.
+// and records nothing. msg.IdempotencyKey is recorded but deliberately not
+// used for de-duplication, which makes duplicate deliveries visible.
 func (a *Adapter) SendMessage(ctx context.Context, recipientExternalID string, msg domain.OutboundMessage) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("mock send: %w", err)
@@ -32,10 +38,11 @@ func (a *Adapter) SendMessage(ctx context.Context, recipientExternalID string, m
 		return errors.New("mock send: empty recipient")
 	}
 	rec := Record{
-		Recipient: recipientExternalID,
-		Message:   cloneMessage(msg),
-		Text:      msg.PlainText(),
-		SentAt:    a.clock.Now(),
+		Recipient:      recipientExternalID,
+		Message:        cloneMessage(msg),
+		Text:           msg.PlainText(),
+		IdempotencyKey: msg.IdempotencyKey,
+		SentAt:         a.clock.Now(),
 	}
 
 	a.mu.Lock()
@@ -65,7 +72,8 @@ func (a *Adapter) SendMessage(ctx context.Context, recipientExternalID string, m
 	a.log.Info("mock message sent",
 		slog.String("recipient", recipientExternalID),
 		slog.String("kind", string(msg.Kind)),
-		slog.Int64("seq", rec.Seq))
+		slog.Int64("seq", rec.Seq),
+		slog.String("idempotency_key", msg.IdempotencyKey))
 	a.log.Debug("mock message body", slog.Int64("seq", rec.Seq), slog.String("text", rec.Text))
 	return nil
 }

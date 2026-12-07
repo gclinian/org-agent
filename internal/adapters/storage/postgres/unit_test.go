@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io/fs"
 	"log/slog"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -115,6 +116,57 @@ func TestSeedDayUsesTheTimesOwnLocation(t *testing.T) {
 	if got := seedDay(at.UTC()); got != "2026-12-07" {
 		t.Fatalf("seedDay(UTC) = %s, want 2026-12-07", got)
 	}
+}
+
+func TestSeedTimeZone(t *testing.T) {
+	day := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	newYork, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skipf("tz database unavailable: %v", err)
+	}
+	taipei, err := time.LoadLocation("Asia/Taipei")
+	if err != nil {
+		t.Skipf("tz database unavailable: %v", err)
+	}
+	for _, c := range []struct {
+		loc  *time.Location
+		want string
+	}{
+		{time.UTC, "UTC"},
+		{taipei, "Asia/Taipei"},
+		{newYork, "America/New_York"},
+		// A fixed zone whose name PostgreSQL would misread (CST is US
+		// Central there) becomes an unambiguous POSIX offset.
+		{time.FixedZone("CST", 8*3600), "<+0800>-08:00"},
+		{time.FixedZone("NST", -(3*3600 + 30*60)), "<-0330>+03:30"},
+		{time.FixedZone("", 0), "<+0000>-00:00"},
+	} {
+		got, err := seedTimeZone(c.loc, day)
+		if err != nil || got != c.want {
+			t.Errorf("seedTimeZone(%v) = %q, %v; want %q", c.loc, got, err, c.want)
+		}
+	}
+
+	// A zone with daylight saving time and no usable name cannot be passed on.
+	unnamed, err := time.LoadLocationFromTZData("Local", mustTZData(t, "America/New_York"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := seedTimeZone(unnamed, day); err == nil {
+		t.Fatalf("seedTimeZone(unnamed DST zone) = %q, want an error", got)
+	}
+}
+
+// mustTZData reads a zone file of the Go tz database.
+func mustTZData(t *testing.T, name string) []byte {
+	t.Helper()
+	for _, dir := range []string{"/usr/share/zoneinfo/", "/usr/lib/zoneinfo/", "/etc/zoneinfo/"} {
+		if data, err := os.ReadFile(dir + name); err == nil {
+			return data
+		}
+	}
+	t.Skipf("zone file %s not found", name)
+	return nil
 }
 
 // syncBuffer is a goroutine-safe log sink.

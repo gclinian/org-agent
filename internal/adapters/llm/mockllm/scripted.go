@@ -168,6 +168,11 @@ func cloneRequest(r ports.ChatRequest) ports.ChatRequest {
 		out.Messages = make([]domain.ChatMessage, len(r.Messages))
 		for i, m := range r.Messages {
 			m.ToolCalls = slices.Clone(m.ToolCalls)
+			for j := range m.ToolCalls {
+				if m.ToolCalls[j].Extra != nil {
+					m.ToolCalls[j].Extra = slices.Clone(m.ToolCalls[j].Extra)
+				}
+			}
 			out.Messages[i] = m
 		}
 	}

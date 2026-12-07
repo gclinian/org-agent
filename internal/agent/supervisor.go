@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -56,15 +57,18 @@ func NewSupervisor(cfg SupervisorConfig) (*Supervisor, error) {
 // the model says, and a plan without dispatches always carries a Reply.
 func (s *Supervisor) Plan(ctx context.Context, in ports.SupervisorInput) (*ports.SupervisorPlan, error) {
 	loc := resolveLocation(s.loc, in.Now)
+	history := conversationHistory(in.History)
+	messages := make([]domain.ChatMessage, 0, len(history)+2)
+	messages = append(messages, domain.ChatMessage{Role: domain.ChatRoleSystem, Content: supervisorSystemPrompt(in, loc)})
+	messages = append(messages, history...)
+	messages = append(messages, domain.ChatMessage{Role: domain.ChatRoleUser, Content: in.Text})
 	req := ports.ChatRequest{
-		Messages: []domain.ChatMessage{
-			{Role: domain.ChatRoleSystem, Content: supervisorSystemPrompt(in, loc)},
-			{Role: domain.ChatRoleUser, Content: in.Text},
-		},
+		Messages:   messages,
 		Tools:      []ports.ToolSpec{dispatchTaskSpec()},
 		ToolChoice: ports.ToolChoiceAuto,
 	}
-	s.log.DebugContext(ctx, "supervisor planning", "sender_id", in.Sender.ID, "text", in.Text, "team_size", len(in.Team))
+	s.log.DebugContext(ctx, "supervisor planning", "sender_id", in.Sender.ID, "text", in.Text,
+		"team_size", len(in.Team), "history_turns", len(history))
 
 	resp, err := s.llm.Chat(ctx, req)
 	if err != nil {
@@ -89,6 +93,23 @@ func (s *Supervisor) Plan(ctx context.Context, in ports.SupervisorInput) (*ports
 		"dispatches", len(plan.Dispatches),
 		"unresolved", len(unresolved))
 	return plan, nil
+}
+
+// conversationHistory keeps the plain user and assistant turns of h, in
+// order, as text only: empty turns and every other role are dropped, and so
+// are tool calls, which a supervisor conversation never replays (an
+// assistant message with tool calls but no tool answers is invalid).
+func conversationHistory(h []domain.ChatMessage) []domain.ChatMessage {
+	out := make([]domain.ChatMessage, 0, len(h))
+	for _, m := range h {
+		if m.Role != domain.ChatRoleUser && m.Role != domain.ChatRoleAssistant {
+			continue
+		}
+		if content := strings.TrimSpace(m.Content); content != "" {
+			out = append(out, domain.ChatMessage{Role: m.Role, Content: content})
+		}
+	}
+	return out
 }
 
 // unresolvedName is an assignee the model named that could not be mapped to
@@ -293,7 +314,10 @@ func assignableLine(team []domain.Employee) string {
 }
 
 // BuildReport summarises a closed task deterministically, without calling
-// the model.
+// the model. A completed task reads as an outcome: the meeting is the one
+// that was booked (only when the create-meeting action ran), the executed
+// outcomes are listed, and sections that merely offered other slots are left
+// out. The draft's notes are carried over; its alternative slots never are.
 func (s *Supervisor) BuildReport(ctx context.Context, in ports.ReportInput) (domain.TaskReport, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.TaskReport{}, fmt.Errorf("agent: build report: %w", err)
@@ -314,12 +338,14 @@ func (s *Supervisor) BuildReport(ctx context.Context, in ports.ReportInput) (dom
 	if t.ClosedAt != nil && !t.ClosedAt.IsZero() {
 		report.ClosedAt = t.ClosedAt.In(loc)
 	}
+	completed := t.Status == domain.StatusCompleted
 	if d := t.Draft; d != nil {
 		report.Summary = d.Summary
 		report.Sections = cloneSections(d.Sections)
-		if t.Status == domain.StatusCompleted && d.Meeting != nil {
-			report.Meeting = meetingIn(*d.Meeting, loc)
+		if completed {
+			report.Sections = withoutSlotOffers(report.Sections)
 		}
+		report.Notes = strings.TrimSpace(d.Notes)
 	}
 	if t.Result != nil {
 		for _, a := range t.Result.Actions {
@@ -328,8 +354,55 @@ func (s *Supervisor) BuildReport(ctx context.Context, in ports.ReportInput) (dom
 			}
 		}
 	}
+	if completed {
+		report.Meeting = bookedMeeting(t, loc)
+	}
 	s.log.DebugContext(ctx, "task report built", "task_id", t.ID, "status", t.Status)
 	return report, nil
+}
+
+// bookedMeeting returns the meeting the create-meeting action wrote, as the
+// tool reported it, falling back to the approved proposal when the output
+// cannot be read. Without an executed create-meeting action nothing was
+// booked and it returns nil, so the report never claims a meeting that is
+// still only a proposal.
+func bookedMeeting(t domain.Task, loc *time.Location) *domain.MeetingProposal {
+	if t.Result == nil {
+		return nil
+	}
+	for _, a := range t.Result.Actions {
+		if a.Tool != ports.ToolCalendarCreateMeeting {
+			continue
+		}
+		var out ports.CreateMeetingResult
+		if len(a.Output) > 0 && json.Unmarshal(a.Output, &out) == nil && !out.Meeting.Start.IsZero() && out.Meeting.End.After(out.Meeting.Start) {
+			m := out.Meeting
+			return meetingIn(domain.MeetingProposal{
+				Title: m.Title, Start: m.Start, End: m.End,
+				Attendees: m.Attendees, Location: m.Location, Agenda: m.Agenda,
+			}, loc)
+		}
+		if t.Draft != nil && t.Draft.Meeting != nil {
+			return meetingIn(*t.Draft.Meeting, loc)
+		}
+	}
+	return nil
+}
+
+// slotOfferTitles mark a section that lists other possible meeting slots.
+// Drafts keep alternatives in Draft.AlternativeSlots now, but a model may
+// still write them as a section; once a meeting is booked they are noise.
+var slotOfferTitles = []string{"可行時段", "替代時段", "備選時段", "其他時段", "候選時段"}
+
+// withoutSlotOffers drops sections whose title marks them as slot offers.
+func withoutSlotOffers(sections []domain.CardSection) []domain.CardSection {
+	var out []domain.CardSection
+	for _, s := range sections {
+		if !slices.ContainsFunc(slotOfferTitles, func(k string) bool { return strings.Contains(s.Title, k) }) {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func cloneSections(in []domain.CardSection) []domain.CardSection {

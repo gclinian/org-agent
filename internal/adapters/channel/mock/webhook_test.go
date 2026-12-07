@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -149,8 +150,8 @@ func TestParseWebhookValidationErrors(t *testing.T) {
 		{"events null", `{"events":null}`, "events"},
 		{"missing user_id", `{"text":"x"}`, "user_id is required"},
 		{"blank user_id", `{"user_id":"  ","text":"x"}`, "user_id is required"},
-		{"missing text", `{"user_id":"u","type":"text"}`, "text is required"},
-		{"blank text", `{"user_id":"u","text":"   "}`, "text is required"},
+		{"missing text without type", `{"user_id":"u"}`, "text is required"},
+		{"blank text without type", `{"user_id":"u","text":"   "}`, "text is required"},
 		{"unknown type", `{"user_id":"u","type":"sticker"}`, `unknown event type "sticker"`},
 		{"wrong field type", `{"user_id":123}`, "invalid event"},
 		{"action missing", `{"user_id":"u","type":"action"}`, "needs action or action_data"},
@@ -291,6 +292,14 @@ func TestParseWebhookVoice(t *testing.T) {
 			t.Fatalf("transcriber called %d times, want 0", tr.calls)
 		}
 	})
+	t.Run("transcription unavailable", func(t *testing.T) {
+		err := fmt.Errorf("llm: %w", ports.ErrTranscriptionUnavailable)
+		a := newTestAdapter(t, Config{Transcriber: &fakeTranscriber{err: err}})
+		ev := parseOne(t, a, body)
+		if ev.Kind != domain.EventUnsupported || ev.Notice != noticeNoTranscriber {
+			t.Fatalf("event = %+v, want the voice-not-available notice", ev)
+		}
+	})
 	t.Run("one failed voice does not fail the webhook", func(t *testing.T) {
 		a := newTestAdapter(t, Config{Transcriber: &fakeTranscriber{err: errors.New("boom")}})
 		events := parse(t, a, `{"events":[`+body+`,{"user_id":"u","text":"後續文字"}]}`)
@@ -330,5 +339,17 @@ func TestNewDefaults(t *testing.T) {
 	}
 	if New(Config{}).log == nil {
 		t.Fatal("nil logger not defaulted")
+	}
+}
+
+// An explicit text event may be empty: it simulates a message that held
+// nothing but a stripped prompt, which the core answers by asking again.
+func TestParseWebhookExplicitEmptyText(t *testing.T) {
+	a := newTestAdapter(t, Config{})
+	for _, body := range []string{`{"user_id":"u","type":"text"}`, `{"user_id":"u","type":"text","text":"  "}`} {
+		ev := parseOne(t, a, body)
+		if ev.Kind != domain.EventText || ev.Text != "" || ev.ExternalUserID != "u" {
+			t.Fatalf("%s: event = %+v", body, ev)
+		}
 	}
 }

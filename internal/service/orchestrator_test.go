@@ -16,7 +16,7 @@ import (
 func TestNewValidatesDependencies(t *testing.T) {
 	h := newHarness(t)
 	full := Deps{
-		Tasks: h.store.Tasks, Employees: h.store.Employees, Inbox: h.store.Inbox,
+		Tasks: h.store.Tasks, Employees: h.store.Employees, Inbox: h.store.Inbox, Conversations: h.store.Conversations,
 		Channels: h.channels, Bus: h.bus, Supervisor: h.sup, Employee: h.agent, Tools: h.tools, Clock: h.clock,
 	}
 	o, err := New(Config{}, full)
@@ -26,6 +26,10 @@ func TestNewValidatesDependencies(t *testing.T) {
 	want := Config{
 		Lease: DefaultLease, MaxAttempts: DefaultMaxAttempts, ReconcileGrace: DefaultReconcileGrace,
 		ReconcileBatch: DefaultReconcileBatch, RecentTasks: DefaultRecentTasks,
+		IncomingGrace: DefaultIncomingGrace, MaxIncomingDeliveries: DefaultMaxIncomingDeliveries,
+		InboxRetention: DefaultInboxRetention, DeliveryTimeout: DefaultDeliveryTimeout,
+		FeedbackWindow: DefaultFeedbackWindow, ConversationWindow: DefaultConversationWindow,
+		ConversationTurns: DefaultConversationTurns,
 	}
 	if o.cfg != want || o.log == nil {
 		t.Fatalf("defaults = %+v", o.cfg)
@@ -34,7 +38,7 @@ func TestNewValidatesDependencies(t *testing.T) {
 	if _, err := New(Config{}, Deps{}); err == nil {
 		t.Fatal("empty deps accepted")
 	} else {
-		for _, name := range []string{"Tasks", "Employees", "Inbox", "Channels", "Bus", "Supervisor", "Employee", "Tools", "Clock"} {
+		for _, name := range []string{"Tasks", "Employees", "Inbox", "Conversations", "Channels", "Bus", "Supervisor", "Employee", "Tools", "Clock"} {
 			if !strings.Contains(err.Error(), name) {
 				t.Errorf("error does not name %s: %v", name, err)
 			}
@@ -72,20 +76,30 @@ func TestAccept(t *testing.T) {
 	}
 }
 
-func TestAcceptForgetsWhenTheBusIsFull(t *testing.T) {
+// The event is durable before the webhook is acknowledged: a full bus is
+// no longer the platform's problem (no error, no forgetting); the
+// reconciler hands the event out once the grace period has passed.
+func TestAcceptKeepsTheEventWhenTheBusIsFull(t *testing.T) {
 	h := newHarness(t)
-	ev := domain.IncomingEvent{ID: "evt-b", Channel: domain.ChannelMock, ExternalUserID: boss, Kind: domain.EventText, Text: "x"}
+	ev := domain.IncomingEvent{ID: "evt-b", Channel: domain.ChannelMock, ExternalUserID: boss, Kind: domain.EventText, Text: demoRequest}
 	h.bus.failNext(1, ports.ErrBusFull)
-	err := h.o.Accept(h.ctx, ev)
-	if !errors.Is(err, ports.ErrBusFull) {
-		t.Fatalf("err = %v, want ErrBusFull", err)
+	if err := h.o.Accept(h.ctx, ev); err != nil {
+		t.Fatalf("err = %v, want nil: the event is stored", err)
 	}
-	// The platform redelivers; this time it is accepted, not dropped.
+	// A platform redelivery is a duplicate now.
 	if err := h.o.Accept(h.ctx, ev); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(h.bus.history(ports.TopicIncomingEvent)); n != 1 {
+	if n := len(h.bus.history(ports.TopicIncomingEvent)); n != 0 {
 		t.Fatalf("published = %d", n)
+	}
+	h.clock.Advance(DefaultIncomingGrace)
+	if n, err := h.o.Reconcile(h.ctx); err != nil || n != 1 {
+		t.Fatalf("reconcile: n=%d err=%v", n, err)
+	}
+	h.drain()
+	if len(h.bossTasks()) != 1 || len(h.texts(boss)) != 1 {
+		t.Fatalf("tasks %d boss texts %q", len(h.bossTasks()), h.texts(boss))
 	}
 }
 

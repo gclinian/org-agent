@@ -17,11 +17,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/gclinian/org-agent/internal/config"
 )
 
 const usage = `mockcli — 免 LINE 的本機測試工具（透過 mock channel 驅動 org-agent）
@@ -30,8 +33,12 @@ const usage = `mockcli — 免 LINE 的本機測試工具（透過 mock channel 
   mockcli [全域選項] <指令> [指令選項]
 
 全域選項：
-  -url string     服務位址（預設 http://localhost:8080，或環境變數 ORG_AGENT_URL）
-  -token string   MOCK_CHANNEL_TOKEN（或環境變數 MOCK_CHANNEL_TOKEN）
+  -url string     服務位址（預設取自環境變數 ORG_AGENT_URL；否則依 HTTP_ADDR 的埠號
+                  連到 http://localhost:<埠號>，都沒有時為 http://localhost:8080）
+  -token string   MOCK_CHANNEL_TOKEN（預設取自環境變數 MOCK_CHANNEL_TOKEN）
+
+目前目錄下的 .env 會和伺服器一樣自動讀取（已設定的環境變數優先），
+所以 cp .env.example .env 之後不需要另外指定 -url 或 -token。
 
 指令：
   demo      自動跑完整劇本：老闆派工 → 助理查資料 → 審批卡片 → 退回修改 → 重擬 → 核准 → 回報
@@ -57,6 +64,16 @@ func main() {
 	}
 }
 
+// loadDotEnv applies a .env file the way the server does (config.LoadDotEnv:
+// variables already set in the environment win, a missing file is fine), so
+// the MOCK_CHANNEL_TOKEN and HTTP_ADDR the server was started with are found
+// without repeating them on the command line. A malformed file only warns.
+func loadDotEnv(path string, stderr io.Writer) {
+	if _, err := config.LoadDotEnv(path); err != nil {
+		fmt.Fprintln(stderr, "警告：無法讀取 .env：", err)
+	}
+}
+
 func envOr(key, def string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
@@ -64,11 +81,24 @@ func envOr(key, def string) string {
 	return def
 }
 
+// defaultURL is ORG_AGENT_URL, else the local server on HTTP_ADDR's port,
+// else http://localhost:8080.
+func defaultURL() string {
+	if v := envOr("ORG_AGENT_URL", ""); v != "" {
+		return v
+	}
+	if _, port, err := net.SplitHostPort(envOr("HTTP_ADDR", "")); err == nil && port != "" {
+		return "http://localhost:" + port
+	}
+	return "http://localhost:8080"
+}
+
 func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) error {
+	loadDotEnv(".env", os.Stderr)
 	global := flag.NewFlagSet("mockcli", flag.ContinueOnError)
 	global.SetOutput(stdout)
 	global.Usage = func() { fmt.Fprint(stdout, usage) }
-	baseURL := global.String("url", envOr("ORG_AGENT_URL", "http://localhost:8080"), "")
+	baseURL := global.String("url", defaultURL(), "")
 	token := global.String("token", envOr("MOCK_CHANNEL_TOKEN", ""), "")
 	if err := global.Parse(args); err != nil {
 		return err

@@ -67,21 +67,33 @@ const submitDraftSchema = `{
       "description": "建議的會議（任務需要開會時才填）。承辦人核准後才會建立。",
       "properties": {
         "title": {"type": "string", "description": "會議名稱。"},
-        "start": {"type": "string", "description": "開始時間，RFC 3339 格式並帶時區位移，例如 2026-12-16T14:00:00+08:00。"},
-        "end": {"type": "string", "description": "結束時間，RFC 3339 格式並帶時區位移，必須晚於開始時間。"},
+        "start": {"type": "string", "description": "開始時間：公司當地時間，RFC 3339 格式並帶公司時區的位移（與 current_time 相同，例如 2026-12-16T14:00:00+08:00），不要用 Z；必須晚於 current_time。"},
+        "end": {"type": "string", "description": "結束時間：格式同 start，必須晚於開始時間。"},
         "attendees": {
           "type": "array",
           "description": "與會者姓名。",
           "items": {"type": "string"}
         },
         "location": {"type": "string", "description": "地點或線上會議方式。"},
-        "agenda": {"type": "string", "description": "會議議程。"}
+        "agenda": {"type": "string", "description": "會議議程。"},
+        "alternatives": {
+          "type": "array",
+          "description": "其他也可行的時段（最多 5 個，例如查到的其他空檔），供承辦人改選。其他可行時段一律放在這裡，不要寫進 sections 或 summary。",
+          "items": {
+            "type": "object",
+            "properties": {
+              "start": {"type": "string", "description": "開始時間，格式同 meeting.start。"},
+              "end": {"type": "string", "description": "結束時間，格式同 meeting.end。"}
+            },
+            "required": ["start", "end"]
+          }
+        }
       },
       "required": ["title", "start", "end"]
     },
     "notes": {
       "type": "string",
-      "description": "給承辦人的補充說明，例如找不到的資料或替代方案。"
+      "description": "給承辦人的補充說明，會顯示在審核卡片上給承辦人看，核准後也會附在給主管的結案回報中。例如找不到的資料，或為何提議的時段和要求的不同。"
     }
   },
   "required": ["summary"]
@@ -128,7 +140,10 @@ func supervisorSystemPrompt(in ports.SupervisorInput, loc *time.Location) string
 	b.WriteString("5. 如果主管提到的人不在名單中，或要求含糊不清（不確定交給誰、要做什麼），不要呼叫 dispatch_task，改用一句簡短的問題向主管確認。\n")
 	b.WriteString("6. 如果訊息是在詢問進度，請根據 recent_tasks 回答（說明任務標題、承辦人與目前狀態），不要建立新任務。\n")
 	b.WriteString("7. 其他情況請簡短回覆。\n")
-	b.WriteString("8. 一律使用台灣繁體中文，語氣專業、精簡。\n\n")
+	b.WriteString("8. 一律使用台灣繁體中文，語氣專業、精簡。\n")
+	b.WriteString("9. 系統訊息之後可能有你和主管先前的對話紀錄（由舊到新）。對話紀錄只是理解最新訊息的背景；你只需要處理最後一則主管訊息。\n")
+	b.WriteString("10. 如果最後一則訊息是在回答你先前的確認問題（例如你問要交給哪一位、主管回覆一個名字），請把回答和原本的要求合併：對主管現在指名的人呼叫 dispatch_task，instructions 寫出原本的要求的完整工作內容，而不是只寫主管的回答。\n")
+	b.WriteString("11. 對話紀錄中已經回覆過「已交辦給…的助理處理」的要求都已經建立任務，不要再次交辦；只有最後一則訊息中的新要求才需要呼叫 dispatch_task。\n\n")
 
 	b.WriteString("目前時間：" + dateLine(now) + "\n")
 	b.WriteString(ports.WrapTag(ports.TagCurrentTime, now.Format(time.RFC3339)) + "\n\n")
@@ -179,17 +194,24 @@ func employeeSystemPrompt(in ports.DraftInput, loc *time.Location) string {
 	b.WriteString("規則：\n")
 	b.WriteString("1. 事實一律用工具查詢，絕不可捏造報價、金額或行事曆資料；查不到就如實說明。\n")
 	b.WriteString("2. 相對日期一律以 current_time 換算：一週從星期一到星期日，「下週三」指下一個日曆週的星期三。\n")
-	fmt.Fprintf(&b, "3. 任務需要安排會議時，先呼叫 %s 查詢指定日期與時段（上午 morning、下午 afternoon）的空檔，再從空檔中挑一個時段；若沒有空檔，請提議最接近的替代時段並在摘要中說明。\n", ports.ToolCalendarFindFreeSlots)
-	b.WriteString("4. 你無法直接建立會議：請把會議提案放在 submit_draft 的 meeting 欄位，承辦人核准後系統才會建立。\n")
-	b.WriteString("5. 看完所有工具結果後，最後呼叫 submit_draft 一次完成草稿；不要在同一輪同時呼叫 submit_draft 與其他工具。\n")
-	b.WriteString("6. sections 用簡短條列，每個區塊最多 6 點；報價資料請列出報價單號、日期、金額、狀態、主要條件與值得注意的備註。\n")
-	b.WriteString("7. 一律使用台灣繁體中文。\n\n")
+	fmt.Fprintf(&b, "3. 任務需要安排會議時，先呼叫 %s 查詢指定日期與時段（上午 morning、下午 afternoon）的空檔，再從空檔中挑一個時段；若沒有空檔，請提議最接近的替代時段，並在 notes 說明原因。其他也可行的時段放在 meeting.alternatives，不要寫進 sections。\n", ports.ToolCalendarFindFreeSlots)
+	fmt.Fprintf(&b, "4. 會議時間一律用公司當地時間並帶公司時區位移（目前為 %s，與 current_time 相同），不要用 Z；開始時間必須晚於 current_time。\n", formatOffset(utcOffset(now)))
+	b.WriteString("5. 你無法直接建立會議：請把會議提案放在 submit_draft 的 meeting 欄位，承辦人核准後系統才會建立。\n")
+	b.WriteString("6. 看完所有工具結果後，最後呼叫 submit_draft 一次完成草稿；不要在同一輪同時呼叫 submit_draft 與其他工具。\n")
+	b.WriteString("7. sections 用簡短條列，每個區塊最多 6 點；報價資料請列出報價單號、日期、金額、狀態、主要條件與值得注意的備註。\n")
+	b.WriteString("8. 一律使用台灣繁體中文。\n\n")
 
 	b.WriteString("目前時間：" + dateLine(now) + "\n")
 	b.WriteString(ports.WrapTag(ports.TagCurrentTime, now.Format(time.RFC3339)) + "\n\n")
 	b.WriteString("你服務的承辦人（JSON）：\n")
 	b.WriteString(ports.WrapTag(ports.TagAssignee, mustJSON(rosterEntry(in.Assignee))))
 	return b.String()
+}
+
+// utcOffset returns t's UTC offset in seconds.
+func utcOffset(t time.Time) int {
+	_, off := t.Zone()
+	return off
 }
 
 // taskBriefMessage is the first user message of a drafting conversation.
@@ -212,6 +234,51 @@ func feedbackMessage(fb domain.Feedback, reviewer string) string {
 		"請依這個回饋修改，需要時重新呼叫工具查詢（例如改了日期就重新查空檔），"+
 		"最後用 submit_draft 提交一份完整的新草稿（不是只寫修改的部分）。",
 		reviewer, fb.Revision, ports.WrapTag(ports.TagFeedback, strings.TrimSpace(fb.Text)))
+}
+
+// maxEarlierFeedback caps the earlier feedback quoted in a compact redraft.
+const maxEarlierFeedback = 5
+
+// compactRedraftMessage restates a task for a redraft whose stored
+// conversation is too long to replay: the brief, the latest draft as compact
+// JSON and the earlier feedback. The latest feedback follows it.
+func compactRedraftMessage(in ports.DraftInput, loc *time.Location) string {
+	t := in.Task
+	var b strings.Builder
+	b.WriteString(taskBriefMessage(in))
+	b.WriteString("\n\n先前的對話紀錄過長，已改為以下重點；先前查到的資料若需要沿用，請重新呼叫工具確認。")
+	if t.Draft != nil {
+		fmt.Fprintf(&b, "\n\n目前最新的第 %d 版草稿（JSON）：\n%s", t.Revision, mustJSON(compactDraft(*t.Draft, loc)))
+	}
+	earlier := t.Feedback
+	if len(earlier) > 0 {
+		earlier = earlier[:len(earlier)-1] // the latest is quoted separately
+	}
+	if len(earlier) > maxEarlierFeedback {
+		earlier = earlier[len(earlier)-maxEarlierFeedback:]
+	}
+	if len(earlier) > 0 {
+		b.WriteString("\n\n先前各版的回饋（由舊到新）：")
+		for _, f := range earlier {
+			fmt.Fprintf(&b, "\n・第 %d 版：%s", f.Revision, strings.TrimSpace(f.Text))
+		}
+	}
+	return b.String()
+}
+
+// compactDraft is d as the model needs to see it again: without the planned
+// actions, which merely repeat the meeting, and with times in loc.
+func compactDraft(d domain.Draft, loc *time.Location) domain.Draft {
+	d.PlannedActions = nil
+	if d.Meeting != nil {
+		d.Meeting = meetingIn(*d.Meeting, loc)
+	}
+	slots := make([]domain.TimeSlot, 0, len(d.AlternativeSlots))
+	for _, s := range d.AlternativeSlots {
+		slots = append(slots, domain.TimeSlot{Start: s.Start.In(loc), End: s.End.In(loc)})
+	}
+	d.AlternativeSlots = slots
+	return d
 }
 
 // nudgeMessage reminds a model that answered in prose to finish properly.

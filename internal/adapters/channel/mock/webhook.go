@@ -50,7 +50,9 @@ type WebhookEvent struct {
 	// Action or ActionData is present, else text.
 	Type string `json:"type,omitempty"`
 	// Text is the message; for voice it is what the user "said" when no
-	// audio is supplied.
+	// audio is supplied. An explicit "type":"text" may carry empty text, the
+	// way a chat platform can deliver a message that holds nothing but a
+	// stripped prompt; an event without a type needs text.
 	Text string `json:"text,omitempty"`
 	// AudioBase64 is optional voice audio, transcribed with Config.Transcriber.
 	AudioBase64 string `json:"audio_base64,omitempty"`
@@ -159,6 +161,7 @@ func (a *Adapter) convert(ctx context.Context, we WebhookEvent, now time.Time) (
 	}
 
 	typ := we.Type
+	explicitText := typ == TypeText
 	if typ == "" {
 		typ = TypeText
 		if we.Action != nil || we.ActionData != "" {
@@ -169,8 +172,8 @@ func (a *Adapter) convert(ctx context.Context, we WebhookEvent, now time.Time) (
 	switch typ {
 	case TypeText:
 		text := strings.TrimSpace(we.Text)
-		if text == "" {
-			return domain.IncomingEvent{}, errors.New("text is required for a text event")
+		if text == "" && !explicitText {
+			return domain.IncomingEvent{}, errors.New(`text is required (send "type":"text" to simulate an empty message)`)
 		}
 		ev.Kind = domain.EventText
 		ev.Text = text
@@ -231,6 +234,12 @@ func (a *Adapter) convertVoice(ctx context.Context, ev domain.IncomingEvent, we 
 			ev.Notice = noticeNoTranscriber
 			a.log.Warn("mock voice message dropped: no transcriber configured",
 				slog.String("user_id", ev.ExternalUserID), slog.String("event_id", ev.ID))
+		case errors.Is(err, ports.ErrTranscriptionUnavailable):
+			// Retrying cannot help, so do not ask the user to try again.
+			ev.Notice = noticeNoTranscriber
+			a.log.Error("mock voice message dropped: speech-to-text is not available",
+				slog.String("user_id", ev.ExternalUserID), slog.String("event_id", ev.ID),
+				slog.Any("error", err))
 		case errors.Is(err, errNoSpeech):
 			ev.Notice = noticeNoSpeech
 			a.log.Info("mock voice message produced no text",

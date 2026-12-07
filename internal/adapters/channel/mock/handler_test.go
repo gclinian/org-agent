@@ -242,3 +242,18 @@ func TestOutboxHandlerClientGone(t *testing.T) {
 		t.Fatalf("wrote %q to a departed client", w.Body)
 	}
 }
+
+func TestOutboxHandlerIdempotencyKey(t *testing.T) {
+	a := newTestAdapter(t, Config{})
+	send(t, a, "mock-boss", domain.ReportMessage(domain.TaskReport{TaskID: "t1", Title: "結案"}).WithIdempotencyKey("t1:report"))
+	send(t, a, "mock-boss", domain.TextMessage("收到"))
+
+	w := getOutbox(t, a.OutboxHandler(), "/debug/mock/outbox", nil)
+	if raw := w.Body.String(); !strings.Contains(raw, `"idempotency_key":"t1:report"`) {
+		t.Fatalf("response lacks idempotency_key: %s", raw)
+	}
+	resp := decodeOutbox(t, w)
+	if resp.Messages[0].IdempotencyKey != "t1:report" || resp.Messages[1].IdempotencyKey != "" {
+		t.Fatalf("messages = %+v", resp.Messages)
+	}
+}

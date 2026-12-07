@@ -54,6 +54,7 @@ func cloneDraft(d *domain.Draft) *domain.Draft {
 	v := *d
 	v.Sections = cloneSections(d.Sections)
 	v.Meeting = cloneMeetingProposal(d.Meeting)
+	v.AlternativeSlots = slices.Clone(d.AlternativeSlots)
 	if d.PlannedActions != nil {
 		v.PlannedActions = make([]domain.PlannedAction, len(d.PlannedActions))
 		for i, a := range d.PlannedActions {
@@ -85,7 +86,14 @@ func cloneTranscript(msgs []domain.ChatMessage) []domain.ChatMessage {
 	}
 	out := make([]domain.ChatMessage, len(msgs))
 	for i, m := range msgs {
-		m.ToolCalls = slices.Clone(m.ToolCalls)
+		if m.ToolCalls != nil {
+			calls := make([]domain.ToolCall, len(m.ToolCalls))
+			for j, c := range m.ToolCalls {
+				c.Extra = cloneRaw(c.Extra)
+				calls[j] = c
+			}
+			m.ToolCalls = calls
+		}
 		out[i] = m
 	}
 	return out
@@ -99,9 +107,19 @@ func cloneTask(t *domain.Task) *domain.Task {
 	v.Transcript = cloneTranscript(t.Transcript)
 	v.Result = cloneResult(t.Result)
 	v.LeaseExpiresAt = cloneTimePtr(t.LeaseExpiresAt)
+	v.ReportDeliveredAt = cloneTimePtr(t.ReportDeliveredAt)
 	v.ClosureNotifiedAt = cloneTimePtr(t.ClosureNotifiedAt)
+	v.DeliveryFailedSince = cloneTimePtr(t.DeliveryFailedSince)
 	v.ClosedAt = cloneTimePtr(t.ClosedAt)
 	return &v
+}
+
+func cloneIncomingEvent(e domain.IncomingEvent) domain.IncomingEvent {
+	if e.Action != nil {
+		a := *e.Action
+		e.Action = &a
+	}
+	return e
 }
 
 func cloneEvent(e domain.TaskEvent) domain.TaskEvent {

@@ -129,6 +129,10 @@ func (r *TaskRepository) Transition(ctx context.Context, tr ports.TaskTransition
 	if next.Status != domain.StatusInProgress {
 		next.LeaseExpiresAt = nil
 	}
+	if from != tr.To {
+		// A failed delivery belongs to the state it was attempted in.
+		next.DeliveryFailedSince = nil
+	}
 	next.UpdatedAt = tr.Now
 	if tr.To.Terminal() {
 		closed := tr.Now
@@ -268,11 +272,53 @@ func (r *TaskRepository) MarkCardDelivered(ctx context.Context, taskID string, r
 	if revision > t.CardDeliveredRevision {
 		t.CardDeliveredRevision = revision
 	}
+	t.DeliveryFailedSince = nil
 	return nil
 }
 
-// MarkClosureNotified implements ports.TaskRepository. It returns
-// ErrNotFound for an unknown task and does not change UpdatedAt.
+// MarkReportDelivered implements ports.TaskRepository. The first recorded
+// time is kept; DeliveryFailedSince is cleared even when it was already set,
+// since a delivery just succeeded. It returns ErrNotFound for an unknown
+// task and does not change UpdatedAt.
+func (r *TaskRepository) MarkReportDelivered(ctx context.Context, taskID string, at time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t, ok := r.tasks[taskID]
+	if !ok {
+		return fmt.Errorf("memory: mark report delivered on task %s: %w", taskID, ports.ErrNotFound)
+	}
+	if t.ReportDeliveredAt == nil {
+		t.ReportDeliveredAt = &at
+	}
+	t.DeliveryFailedSince = nil
+	return nil
+}
+
+// RecordDeliveryFailure implements ports.TaskRepository.
+func (r *TaskRepository) RecordDeliveryFailure(ctx context.Context, taskID string, at time.Time) (*domain.Task, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t, ok := r.tasks[taskID]
+	if !ok {
+		return nil, fmt.Errorf("memory: record delivery failure on task %s: %w", taskID, ports.ErrNotFound)
+	}
+	if t.DeliveryFailedSince == nil {
+		since := at
+		t.DeliveryFailedSince = &since
+	}
+	t.UpdatedAt = at
+	return cloneTask(t), nil
+}
+
+// MarkClosureNotified implements ports.TaskRepository. The first recorded
+// time is kept and DeliveryFailedSince is cleared. It returns ErrNotFound
+// for an unknown task and does not change UpdatedAt.
 func (r *TaskRepository) MarkClosureNotified(ctx context.Context, taskID string, at time.Time) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -286,6 +332,7 @@ func (r *TaskRepository) MarkClosureNotified(ctx context.Context, taskID string,
 	if t.ClosureNotifiedAt == nil {
 		t.ClosureNotifiedAt = &at
 	}
+	t.DeliveryFailedSince = nil
 	return nil
 }
 

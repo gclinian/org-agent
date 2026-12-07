@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"github.com/gclinian/org-agent/internal/domain"
@@ -27,7 +28,8 @@ func (o *Orchestrator) newReplier(ev domain.IncomingEvent, log *slog.Logger) *re
 	return &replier{o: o, ev: ev, log: log}
 }
 
-func (r *replier) text(ctx context.Context, text string) {
+// text sends text and reports whether it was delivered.
+func (r *replier) text(ctx context.Context, text string) bool {
 	msg := domain.TextMessage(text)
 	if !r.tokenUsed && r.ev.ReplyToken != "" {
 		msg = msg.WithReplyToken(r.ev.ReplyToken)
@@ -37,19 +39,28 @@ func (r *replier) text(ctx context.Context, text string) {
 	adapter, ok := r.o.channels.Get(r.ev.Channel)
 	if !ok {
 		r.log.Error("cannot reply: channel adapter not registered")
-		return
+		return false
 	}
 	if err := adapter.SendMessage(ctx, r.ev.ExternalUserID, msg); err != nil {
 		r.log.Warn("reply failed", slog.Any("error", err))
-		return
+		return false
 	}
 	r.log.Debug("reply sent", slog.String("text", text))
+	return true
 }
 
 // HandleIncoming reacts to one inbound event synchronously. Replies go back
 // on the event's channel. It returns an error only for infrastructure
-// failures worth a redelivery; everything the user did wrong is answered in
-// the chat instead.
+// failures worth a redelivery, and when ctx ended before the event was dealt
+// with (shutdown, handler time-out): then nothing is answered, so the event
+// can be processed again. Everything the user did wrong is answered in the
+// chat instead.
+//
+// Processing the same event again is harmless: tasks are created with a
+// per-event key and card actions are compare-and-swap. What a repeat can
+// still do is answer a second time (a second acknowledgement, or "already
+// approved" for a repeated click) and store the exchange in the supervisor's
+// conversation history twice.
 func (o *Orchestrator) HandleIncoming(ctx context.Context, ev domain.IncomingEvent) error {
 	log := o.log.With(
 		slog.String("channel", ev.Channel.String()),
@@ -98,28 +109,63 @@ func (o *Orchestrator) HandleIncoming(ctx context.Context, ev domain.IncomingEve
 func (o *Orchestrator) handleText(ctx context.Context, r *replier, sender domain.Employee, ev domain.IncomingEvent) error {
 	text := strings.TrimSpace(ev.Text)
 	if text == "" {
-		r.text(ctx, msgUnsupportedDefault)
-		return nil
+		return o.answerEmptyText(ctx, r, sender)
 	}
-	handled, err := o.takeFeedback(ctx, r, sender, text)
+	handled, pending, err := o.takeFeedback(ctx, r, sender, text)
 	if err != nil || handled {
 		return err
 	}
 	if sender.CanDispatch() {
-		return o.dispatch(ctx, r, sender, ev, text)
+		redrafting, err := o.repeatedFeedback(ctx, sender, text)
+		if err != nil {
+			return err
+		}
+		if redrafting != nil {
+			// The same text was just taken as feedback: this is that message
+			// again (a repeat of the event), not a new instruction.
+			r.text(ctx, msgRedraftInProgress(*redrafting))
+			return nil
+		}
+		return o.dispatch(ctx, r, sender, ev, text, pending)
 	}
 	return o.guide(ctx, r, sender)
 }
 
+// answerEmptyText answers a text message without content: a LINE fill-in
+// such as 「修改意見：」 sent as it is. Whoever owes feedback is asked for it
+// again; everybody else gets the generic help.
+func (o *Orchestrator) answerEmptyText(ctx context.Context, r *replier, sender domain.Employee) error {
+	task, err := o.tasks.LatestAwaitingFeedback(ctx, sender.ID)
+	switch {
+	case errors.Is(err, ports.ErrNotFound):
+		r.text(ctx, msgUnsupportedDefault)
+		return nil
+	case err != nil:
+		return fmt.Errorf("find task awaiting feedback from %s: %w", sender.ID, err)
+	}
+	r.text(ctx, msgFeedbackEmpty(*task))
+	return nil
+}
+
 // takeFeedback treats text as the revision feedback of the sender's task in
-// REVISION_REQUESTED, if there is one. It reports whether it consumed text.
-func (o *Orchestrator) takeFeedback(ctx context.Context, r *replier, sender domain.Employee, text string) (bool, error) {
+// REVISION_REQUESTED, if there is one, and reports whether it consumed text.
+//
+// For a sender who can also dispatch work the text is feedback only within
+// Config.FeedbackWindow of the rejection: later it is far more likely a new
+// instruction. The task keeps waiting and is returned as pending, so the
+// answer can remind the sender of it.
+func (o *Orchestrator) takeFeedback(ctx context.Context, r *replier, sender domain.Employee, text string) (handled bool, pending *domain.Task, err error) {
 	task, err := o.tasks.LatestAwaitingFeedback(ctx, sender.ID)
 	if errors.Is(err, ports.ErrNotFound) {
-		return false, nil
+		return false, nil, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("find task awaiting feedback from %s: %w", sender.ID, err)
+		return false, nil, fmt.Errorf("find task awaiting feedback from %s: %w", sender.ID, err)
+	}
+	if sender.CanDispatch() && o.clock.Now().Sub(task.UpdatedAt) > o.cfg.FeedbackWindow {
+		r.log.Info("feedback window passed; treating text as a new instruction",
+			slog.String("task_id", task.ID), slog.Time("rejected_at", task.UpdatedAt))
+		return false, task, nil
 	}
 	updated, err := o.transition(ctx, ports.TaskTransition{
 		TaskID: task.ID,
@@ -137,20 +183,58 @@ func (o *Orchestrator) takeFeedback(ctx context.Context, r *replier, sender doma
 	})
 	if errors.Is(err, ports.ErrConflict) {
 		r.log.Info("task stopped awaiting feedback meanwhile; treating text normally", slog.String("task_id", task.ID))
-		return false, nil
+		return false, nil, nil
 	}
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	r.log.Info("feedback received", slog.String("task_id", task.ID))
 	r.text(ctx, msgRedrafting(*updated))
 	o.nudge(ctx, task.ID)
-	return true, nil
+	return true, nil, nil
+}
+
+// redraftStatuses are the statuses of a task whose agent is (or will soon
+// be) redrafting; with Revision > 0 they mean a redraft, not a first draft.
+var redraftStatuses = []domain.TaskStatus{domain.StatusRevising, domain.StatusInProgress}
+
+// redraftingTasks returns the assignee's tasks that are being redrafted,
+// newest first.
+func (o *Orchestrator) redraftingTasks(ctx context.Context, assigneeID string) ([]domain.Task, error) {
+	tasks, err := o.tasks.List(ctx, ports.TaskFilter{AssigneeID: assigneeID, Statuses: redraftStatuses, Limit: 5})
+	if err != nil {
+		return nil, fmt.Errorf("list tasks being redrafted for %s: %w", assigneeID, err)
+	}
+	out := tasks[:0]
+	for _, t := range tasks {
+		if t.Revision > 0 {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+// repeatedFeedback returns the sender's task that is being redrafted on
+// exactly text, given within Config.FeedbackWindow, if any.
+func (o *Orchestrator) repeatedFeedback(ctx context.Context, sender domain.Employee, text string) (*domain.Task, error) {
+	tasks, err := o.redraftingTasks(ctx, sender.ID)
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range tasks {
+		fb, ok := t.LatestFeedback()
+		if ok && fb.Text == text && o.clock.Now().Sub(fb.At) <= o.cfg.FeedbackWindow {
+			return &t, nil
+		}
+	}
+	return nil, nil
 }
 
 // dispatch lets the supervisor agent turn text into tasks and acknowledges
-// them in one message.
-func (o *Orchestrator) dispatch(ctx context.Context, r *replier, sender domain.Employee, ev domain.IncomingEvent, text string) error {
+// them in one message. pending is the sender's own task still waiting for
+// their feedback, if any; the answer reminds them of it.
+func (o *Orchestrator) dispatch(ctx context.Context, r *replier, sender domain.Employee, ev domain.IncomingEvent, text string,
+	pending *domain.Task) error {
 	team, err := o.employees.ListSubordinates(ctx, sender.ID)
 	if err != nil {
 		return fmt.Errorf("list team of %s: %w", sender.ID, err)
@@ -160,9 +244,15 @@ func (o *Orchestrator) dispatch(ctx context.Context, r *replier, sender domain.E
 		return fmt.Errorf("list recent tasks of %s: %w", sender.ID, err)
 	}
 	plan, err := o.supervisor.Plan(ctx, ports.SupervisorInput{
-		Sender: sender, Team: team, Text: text, RecentTasks: recent, Now: o.clock.Now(),
+		Sender: sender, Team: team, Text: text, History: o.loadHistory(ctx, r.log, sender.ID),
+		RecentTasks: recent, Now: o.clock.Now(),
 	})
 	if err != nil {
+		if ctx.Err() != nil {
+			// Interrupted, not failed: answer nothing and let the event be
+			// processed again.
+			return fmt.Errorf("plan event %s: %w", ev.ID, err)
+		}
 		r.log.Error("supervisor agent failed to plan", slog.Any("error", err))
 		r.text(ctx, msgPlanFailed)
 		return nil
@@ -171,27 +261,106 @@ func (o *Orchestrator) dispatch(ctx context.Context, r *replier, sender domain.E
 		plan = &ports.SupervisorPlan{}
 	}
 
-	var created []dispatched
-	for i, d := range plan.Dispatches {
+	var (
+		created     []dispatched
+		unreachable []domain.Employee
+		perAssignee = map[string]int{}
+	)
+	for _, d := range plan.Dispatches {
 		assignee, ok := findEmployee(team, d.AssigneeID)
 		if !ok {
 			r.log.Warn("supervisor agent picked someone outside the team; dispatch skipped",
 				slog.String("assignee_id", d.AssigneeID))
 			continue
 		}
-		task, err := o.createTask(ctx, sender, assignee, d, ev, text, i)
+		reachable, err := o.reachable(ctx, ev.Channel, assignee)
+		if err != nil {
+			return err
+		}
+		if !reachable {
+			r.log.Warn("assignee has no reachable chat account; dispatch skipped",
+				slog.String("assignee_id", assignee.ID))
+			if !slices.ContainsFunc(unreachable, func(e domain.Employee) bool { return e.ID == assignee.ID }) {
+				unreachable = append(unreachable, assignee)
+			}
+			continue
+		}
+		k := perAssignee[assignee.ID]
+		perAssignee[assignee.ID]++
+		task, err := o.createTask(ctx, sender, assignee, d, ev, text, k)
 		if err != nil {
 			return err
 		}
 		created = append(created, dispatched{task: task, assignee: assignee})
 	}
 
-	if len(created) == 0 {
-		r.text(ctx, cmp.Or(strings.TrimSpace(plan.Reply), msgNothingToDispatch))
+	reply := dispatchReply(created, unreachable, plan.Reply)
+	if pending != nil {
+		reply += "\n\n" + msgFeedbackStillPending(*pending)
+	}
+	delivered := r.text(ctx, reply)
+	o.storeTurns(ctx, r.log, sender.ID, text, reply, delivered)
+	return nil
+}
+
+// dispatchReply is the answer to a supervisor's message: the
+// acknowledgement of the created tasks, why some could not be dispatched,
+// and the agent's own reply.
+func dispatchReply(created []dispatched, unreachable []domain.Employee, agentReply string) string {
+	agentReply = strings.TrimSpace(agentReply)
+	switch {
+	case len(created) > 0:
+		return msgDispatchAck(created, unreachable, agentReply)
+	case len(unreachable) > 0:
+		return joinParagraphs(msgUnreachableAssignees(unreachable), agentReply)
+	default:
+		return cmp.Or(agentReply, msgNothingToDispatch)
+	}
+}
+
+// reachable reports whether some registered channel reaches emp. Only
+// ErrNoRoute means "no"; any other error is returned.
+func (o *Orchestrator) reachable(ctx context.Context, preferred domain.ChannelType, emp domain.Employee) (bool, error) {
+	_, _, err := o.route(ctx, preferred, emp)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, ErrNoRoute):
+		return false, nil
+	default:
+		return false, err
+	}
+}
+
+// loadHistory returns the sender's recent exchange with the supervisor
+// agent, oldest first. History only improves the answer, so a failure to
+// load it is logged and planning goes on without it.
+func (o *Orchestrator) loadHistory(ctx context.Context, log *slog.Logger, senderID string) []domain.ChatMessage {
+	since := o.clock.Now().Add(-o.cfg.ConversationWindow)
+	turns, err := o.convos.RecentTurns(ctx, senderID, since, o.cfg.ConversationTurns)
+	if err != nil {
+		log.Warn("cannot load conversation history; planning without it", slog.Any("error", err))
 		return nil
 	}
-	r.text(ctx, msgDispatchAck(created, plan.Reply))
-	return nil
+	history := make([]domain.ChatMessage, 0, len(turns))
+	for _, t := range turns {
+		history = append(history, domain.ChatMessage{Role: t.Role, Content: t.Content})
+	}
+	return history
+}
+
+// storeTurns appends the supervisor's message and, when it reached them,
+// the answer to the conversation history. A failure is logged: the dispatch
+// itself already stands.
+func (o *Orchestrator) storeTurns(ctx context.Context, log *slog.Logger, senderID, text, reply string, delivered bool) {
+	now := o.clock.Now()
+	turns := []domain.ConversationTurn{{EmployeeID: senderID, Role: domain.ChatRoleUser, Content: text, At: now}}
+	if delivered {
+		turns = append(turns, domain.ConversationTurn{EmployeeID: senderID, Role: domain.ChatRoleAssistant, Content: reply, At: now})
+	}
+	if err := o.convos.AppendTurns(ctx, turns...); err != nil {
+		log.Warn("cannot store conversation turns", slog.Any("error", err))
+	}
 }
 
 // dispatched is one task created from a supervisor message.
@@ -200,11 +369,19 @@ type dispatched struct {
 	assignee domain.Employee
 }
 
+// dedupKey identifies the k-th task (from 0) a supervisor message gives one
+// assignee. Keying by assignee rather than by position in the plan maps a
+// re-planned redelivery, whose dispatches may come in another order, onto
+// the tasks created the first time.
+func dedupKey(ev domain.IncomingEvent, assigneeID string, k int) string {
+	return fmt.Sprintf("%s:%s:%s:%d", ev.Channel, ev.ID, assigneeID, k)
+}
+
 // createTask stores one dispatched task (idempotently, by DedupKey) and
 // queues it. On a redelivered event it returns the task created the first
-// time.
+// time, as stored.
 func (o *Orchestrator) createTask(ctx context.Context, sender, assignee domain.Employee, d ports.DispatchPlan,
-	ev domain.IncomingEvent, text string, index int) (domain.Task, error) {
+	ev domain.IncomingEvent, text string, k int) (domain.Task, error) {
 	now := o.clock.Now()
 	task := domain.Task{
 		ID:              domain.NewID(),
@@ -219,7 +396,7 @@ func (o *Orchestrator) createTask(ctx context.Context, sender, assignee domain.E
 		UpdatedAt:       now,
 	}
 	if ev.ID != "" {
-		task.DedupKey = fmt.Sprintf("%s:%s:%d", ev.Channel, ev.ID, index)
+		task.DedupKey = dedupKey(ev, assignee.ID, k)
 	}
 	created, err := o.tasks.Create(ctx, &task)
 	if err != nil {
@@ -247,8 +424,18 @@ func (o *Orchestrator) createTask(ctx context.Context, sender, assignee domain.E
 	return task, nil
 }
 
-// guide answers someone who cannot dispatch and owes no feedback.
+// guide answers someone who cannot dispatch and owes no feedback. While
+// one of their tasks is being redrafted the text is not taken anywhere, and
+// they are told so instead of being told nothing needs their feedback.
 func (o *Orchestrator) guide(ctx context.Context, r *replier, sender domain.Employee) error {
+	redrafting, err := o.redraftingTasks(ctx, sender.ID)
+	if err != nil {
+		return err
+	}
+	if len(redrafting) > 0 {
+		r.text(ctx, msgRedraftInProgress(redrafting[0]))
+		return nil
+	}
 	waiting, err := o.tasks.List(ctx, ports.TaskFilter{
 		AssigneeID: sender.ID,
 		Statuses:   []domain.TaskStatus{domain.StatusWaitingApproval},

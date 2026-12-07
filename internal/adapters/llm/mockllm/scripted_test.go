@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -46,7 +47,7 @@ func TestScriptedRunsStepsInOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("step 2: %v", err)
 	}
-	if len(resp.Message.ToolCalls) != 1 || resp.Message.ToolCalls[0] != call || resp.FinishReason != "tool_calls" {
+	if len(resp.Message.ToolCalls) != 1 || !reflect.DeepEqual(resp.Message.ToolCalls[0], call) || resp.FinishReason != "tool_calls" {
 		t.Errorf("step 2 response = %+v", resp)
 	}
 
@@ -78,7 +79,7 @@ func TestScriptedRecordsDeepCopies(t *testing.T) {
 	req := userRequest("原文")
 	req.Messages = append(req.Messages, domain.ChatMessage{
 		Role:      domain.ChatRoleAssistant,
-		ToolCalls: []domain.ToolCall{{ID: "c1", Name: "n", Arguments: "{}"}},
+		ToolCalls: []domain.ToolCall{{ID: "c1", Name: "n", Arguments: "{}", Extra: json.RawMessage(`{"sig":"A"}`)}},
 	})
 	if _, err := s.Chat(context.Background(), req); err != nil {
 		t.Fatal(err)
@@ -86,11 +87,13 @@ func TestScriptedRecordsDeepCopies(t *testing.T) {
 
 	req.Messages[1].Content = "被改掉"
 	req.Messages[2].ToolCalls[0].Name = "changed"
+	req.Messages[2].ToolCalls[0].Extra[2] = 'X'
 	req.Tools[0].Parameters[0] = 'X'
 	*req.Temperature = 9
 
 	got := s.Requests()[0]
 	if got.Messages[1].Content != "原文" || got.Messages[2].ToolCalls[0].Name != "n" ||
+		string(got.Messages[2].ToolCalls[0].Extra) != `{"sig":"A"}` ||
 		string(got.Tools[0].Parameters) != `{"type":"object"}` || *got.Temperature != 0.2 {
 		t.Errorf("recorded request was mutated through the caller's copy: %+v", got)
 	}

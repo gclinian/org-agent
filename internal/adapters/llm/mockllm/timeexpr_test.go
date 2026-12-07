@@ -111,3 +111,37 @@ func TestHanziNumber(t *testing.T) {
 		}
 	}
 }
+
+// TestParseTimeExpressionPastDays checks that days before the reference
+// date are recognised as past instead of being rolled into the future.
+func TestParseTimeExpressionPastDays(t *testing.T) {
+	tests := []struct {
+		text string
+		day  string
+		past bool
+	}{
+		{"昨天下午", "2026-12-07", true},
+		{"昨日", "2026-12-07", true},
+		{"前天", "2026-12-06", true},
+		{"大前天早上", "2026-12-05", true},
+		{"上週三下午", "2026-12-02", true},
+		{"上星期一", "2026-11-30", true},
+		{"上禮拜天", "2026-12-06", true},
+		{"上上週五", "2026-11-27", true},
+		// Another, current date wins over a past one wherever it appears.
+		{"昨天客戶來電，約下週三下午開會", "2026-12-16", false},
+		{"上週三談過，這週五再約", "2026-12-11", false},
+		// Unchanged: a bare weekday is this week's or next week's.
+		{"週三", "2026-12-09", false},
+	}
+	for _, tc := range tests {
+		e := ParseTimeExpression(tc.text, demoNow)
+		if !e.DateFound || e.Past != tc.past || e.DateFromString() != tc.day || e.DateToString() != tc.day {
+			t.Errorf("%q: from %s to %s found %v past %v, want %s past %v",
+				tc.text, e.DateFromString(), e.DateToString(), e.DateFound, e.Past, tc.day, tc.past)
+		}
+	}
+	if e := ParseTimeExpression("下週三", demoNow); e.Past {
+		t.Error("下週三 must not be past")
+	}
+}

@@ -402,6 +402,36 @@
             ]
           }
         ]
+      },
+      {
+        "layout": "vertical",
+        "flex": 0,
+        "spacing": "xs",
+        "type": "box",
+        "contents": [
+          {
+            "flex": 0,
+            "text": "備註",
+            "size": "xs",
+            "color": "#6B7280",
+            "weight": "bold",
+            "wrap": true,
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          },
+          {
+            "flex": 0,
+            "text": "議價中的報價尚待客戶回覆，結果出來後會再更新。",
+            "size": "sm",
+            "color": "#6B7280",
+            "wrap": true,
+            "lineSpacing": "4px",
+            "maxLines": 0,
+            "scaling": false,
+            "type": "text"
+          }
+        ]
       }
     ]
   },

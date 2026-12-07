@@ -148,6 +148,13 @@ func TestLogValueHidesSecrets(t *testing.T) {
 			t.Errorf("LogValue leaks %q: %s", secret, rendered)
 		}
 	}
+	// Operators need to see how voice is transcribed and whether the mock
+	// channel is open (it is off by default once LINE is configured).
+	for _, want := range []string{"stt_mode=auto", "mock_channel_enabled=false", "mock_channel_token_set=true"} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("LogValue lacks %q: %s", want, rendered)
+		}
+	}
 }
 
 func TestLoadDotEnv(t *testing.T) {

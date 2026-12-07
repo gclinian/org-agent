@@ -41,7 +41,10 @@ services:
       postgres:
         condition: service_healthy
     ports:
-      - "${APP_PORT:-8080}:8080"
+      # Bound to localhost by default: ngrok / cloudflared run on this machine
+      # and reach it there, while nobody else on the network can. Set
+      # APP_BIND=0.0.0.0 to expose it deliberately.
+      - "${APP_BIND:-127.0.0.1}:${APP_PORT:-8080}:8080"
     healthcheck:
       test: ["CMD", "/app/org-agent", "healthcheck"]
       interval: 10s

@@ -1,5 +1,6 @@
 // Package memory provides in-memory implementations of every storage port:
-// tasks, employees, the event inbox, the mock CRM and the mock calendar.
+// tasks, employees, the event inbox, the supervisor conversation log, the
+// mock CRM and the mock calendar.
 // They are semantically identical to the PostgreSQL adapter (both pass the
 // storagetest conformance suite) and back the demo mode, unit tests and
 // local development. Nothing survives a restart.
@@ -7,6 +8,7 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -26,29 +28,34 @@ func (Pinger) Ping(ctx context.Context) error {
 
 // Backend bundles one in-memory implementation of each storage port.
 type Backend struct {
-	Tasks     *TaskRepository
-	Employees *EmployeeRepository
-	Inbox     *EventInbox
-	CRM       *CRM
-	Calendar  *Calendar
+	Tasks         *TaskRepository
+	Employees     *EmployeeRepository
+	Inbox         *EventInbox
+	Conversations *ConversationRepository
+	CRM           *CRM
+	Calendar      *Calendar
 }
 
-// NewBackend returns empty in-memory stores. The calendar stamps CreatedAt
-// from clock (the system clock when nil).
+// NewBackend returns empty in-memory stores. The calendar stamps CreatedAt,
+// and the conversation log the time of an undated turn, from clock (the
+// system clock when nil). The conversation log only accepts turns of
+// employees in Employees.
 func NewBackend(clock ports.Clock) *Backend {
+	employees := NewEmployeeRepository()
 	return &Backend{
-		Tasks:     NewTaskRepository(),
-		Employees: NewEmployeeRepository(),
-		Inbox:     NewEventInbox(),
-		CRM:       NewCRM(),
-		Calendar:  NewCalendar(clock),
+		Tasks:         NewTaskRepository(),
+		Employees:     employees,
+		Inbox:         NewEventInbox(),
+		Conversations: NewConversationRepository(employees, clock),
+		CRM:           NewCRM(),
+		Calendar:      NewCalendar(clock),
 	}
 }
 
 // NewDemoBackend returns in-memory stores loaded with the demo dataset
 // (employees, mock-channel identities, quotations and calendar seed)
 // computed for today, which is interpreted in its own location; pass a time
-// in demodata.Timezone.
+// in the application time zone (APP_TIMEZONE).
 func NewDemoBackend(today time.Time, clock ports.Clock) *Backend {
 	b := NewBackend(clock)
 	if err := b.LoadDemo(today); err != nil {
@@ -74,9 +81,24 @@ func (b *Backend) LoadDemo(today time.Time) error {
 			return fmt.Errorf("seed identity %s/%s: %w", id.Channel, id.ExternalUserID, err)
 		}
 	}
-	b.CRM.ReplaceQuotes(demodata.Quotes(today))
+	return b.RefreshDemoData(today)
+}
+
+// RefreshDemoData moves the demo quotations and the calendar seed to the
+// reference day today (interpreted in its own location; pass a time in the
+// application time zone), like postgres.SeedDemoData. Employees, identities,
+// tasks, events and agent-created meetings are left untouched, so it is the
+// one to call when the local date changes while the service keeps running.
+// It is safe while requests are served: each store swaps its seed under its
+// own lock, so a reader sees the old or the new quotations, and the old or
+// the new seed meetings, never a partial set.
+func (b *Backend) RefreshDemoData(today time.Time) error {
+	if today.IsZero() {
+		return errors.New("memory: refresh demo data: zero reference day")
+	}
 	if err := b.Calendar.ReplaceSeed(demodata.Meetings(today)); err != nil {
 		return fmt.Errorf("seed calendar: %w", err)
 	}
+	b.CRM.ReplaceQuotes(demodata.Quotes(today))
 	return nil
 }

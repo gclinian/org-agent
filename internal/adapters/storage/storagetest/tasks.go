@@ -46,7 +46,11 @@ func sampleDraft(summary string) *domain.Draft {
 			Location:  "3F 小會議室",
 			Agenda:    "確認折扣與交期",
 		},
-		Notes: "交期需與生產部確認。",
+		AlternativeSlots: []domain.TimeSlot{
+			{Start: demodata.At(wed, "16:00"), End: demodata.At(wed, "17:00")},
+			{Start: demodata.At(wed.AddDate(0, 0, 1), "10:00"), End: demodata.At(wed.AddDate(0, 0, 1), "11:00")},
+		},
+		Notes: "交期需與生產部確認。指定的 15:00 沒有空檔，改提 14:00。",
 		PlannedActions: []domain.PlannedAction{{
 			Tool:        "calendar_create_meeting",
 			Arguments:   json.RawMessage(`{"title":"大安科技報價討論","start":"2026-12-16T14:00:00+08:00","end":"2026-12-16T15:00:00+08:00","attendees":["王小明"]}`),
@@ -60,7 +64,10 @@ func sampleTranscript() []domain.ChatMessage {
 		{Role: domain.ChatRoleSystem, Content: "你是王小明的助理。"},
 		{Role: domain.ChatRoleUser, Content: "整理大安科技報價"},
 		{Role: domain.ChatRoleAssistant, ToolCalls: []domain.ToolCall{
-			{ID: "call-1", Name: "crm_search_quotes", Arguments: `{"customer_name":"大安科技"}`},
+			// Extra carries a provider's opaque metadata (a Gemini thought
+			// signature) that must come back with the transcript.
+			{ID: "call-1", Name: "crm_search_quotes", Arguments: `{"customer_name":"大安科技"}`,
+				Extra: json.RawMessage(`{"google": {"thought_signature": "c2lnLTE="}}`)},
 			{ID: "call-2", Name: "calendar_list_meetings", Arguments: `{"from":"2026-12-14"}`},
 		}},
 		{Role: domain.ChatRoleTool, ToolCallID: "call-1", Name: "crm_search_quotes", Content: `[{"id":"quote-daan-02"}]`},
@@ -109,6 +116,8 @@ func runTasks(t *testing.T, factory Factory) {
 		lease := Today.Add(5 * time.Minute)
 		closed := Today.Add(-30 * time.Minute)
 		notified := Today.Add(-20 * time.Minute)
+		reported := Today.Add(-25 * time.Minute)
+		failing := Today.Add(-10 * time.Minute)
 
 		waiting := newTask(domain.StatusWaitingApproval, base)
 		waiting.DedupKey = "mock:evt-roundtrip:0"
@@ -119,6 +128,7 @@ func runTasks(t *testing.T, factory Factory) {
 		}
 		waiting.Transcript = sampleTranscript()
 		waiting.CardDeliveredRevision = 1
+		waiting.DeliveryFailedSince = &failing
 		waiting.UpdatedAt = base.Add(15 * time.Minute)
 
 		inProgress := newTask(domain.StatusInProgress, base.Add(time.Minute))
@@ -135,6 +145,7 @@ func runTasks(t *testing.T, factory Factory) {
 		completed.Result = sampleResult(closed)
 		completed.CardDeliveredRevision = 1
 		completed.ClosedAt = &closed
+		completed.ReportDeliveredAt = &reported
 		completed.ClosureNotifiedAt = &notified
 		completed.UpdatedAt = closed
 
@@ -142,6 +153,8 @@ func runTasks(t *testing.T, factory Factory) {
 		failed.FailureReason = "模型多次逾時，已放棄。"
 		failed.Attempt = 3
 		failed.ClosedAt = &closed
+		failed.ReportDeliveredAt = &reported
+		failed.DeliveryFailedSince = &failing
 		failed.UpdatedAt = closed
 
 		for _, task := range []*domain.Task{waiting, inProgress, completed, failed} {

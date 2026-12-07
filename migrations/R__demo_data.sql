@@ -1,13 +1,15 @@
 -- R__demo_data: the mock CRM quotations and the calendar seed of the demo.
 --
 -- Repeatable: run it as often as you like, inside one transaction, after
---   SELECT set_config('org_agent.seed_today', 'YYYY-MM-DD', true);
--- Every date is computed from that reference day (a calendar day in
--- Asia/Taipei), which keeps "last quarter" and "next Wednesday" meaningful
--- whenever the demo is run:
+--   SELECT set_config('org_agent.seed_today', 'YYYY-MM-DD', true),
+--          set_config('org_agent.seed_tz', 'Asia/Taipei', true);
+-- seed_tz is the organisation time zone (APP_TIMEZONE; any zone PostgreSQL
+-- accepts after AT TIME ZONE). Every date is computed from the reference day
+-- (a calendar day in seed_tz), which keeps "last quarter" and "next
+-- Wednesday" meaningful whenever the demo is run:
 --   W0 = Monday of the reference week, W1 = W0 + 7 days,
 --   Q  = first day of the reference quarter, LQ = Q - 3 months.
--- Dates and wall-clock times are Asia/Taipei and stored as instants.
+-- Dates and wall-clock times are in seed_tz and stored as instants.
 --
 -- Quotations are upserted by id. Seed meetings (source = 'seed') are
 -- replaced; meetings created by agents are never touched.
@@ -70,8 +72,8 @@ INSERT INTO mock_quotes (id, quote_no, customer_name, contact_name, sales_owner_
 SELECT id,
        'Q-' || to_char(quote_day, 'YYYYMM') || '-' || suffix,
        customer_name, contact_name, sales_owner_id, sales_owner,
-       quote_day::timestamp AT TIME ZONE 'Asia/Taipei',
-       (quote_day + 90)::timestamp AT TIME ZONE 'Asia/Taipei',
+       quote_day::timestamp AT TIME ZONE current_setting('org_agent.seed_tz'),
+       (quote_day + 90)::timestamp AT TIME ZONE current_setting('org_agent.seed_tz'),
        status, 'TWD', subtotal, subtotal * 5 / 100, subtotal + subtotal * 5 / 100,
        payment_terms, delivery_terms, items, notes
 FROM priced
@@ -102,8 +104,8 @@ WITH ref AS (
 )
 INSERT INTO mock_meetings (id, owner_id, title, starts_at, ends_at, location, source)
 SELECT spec.id, spec.owner_id, spec.title,
-       ((ref.w0 + spec.day) + spec.starts)::timestamp AT TIME ZONE 'Asia/Taipei',
-       ((ref.w0 + spec.day) + spec.ends)::timestamp AT TIME ZONE 'Asia/Taipei',
+       ((ref.w0 + spec.day) + spec.starts)::timestamp AT TIME ZONE current_setting('org_agent.seed_tz'),
+       ((ref.w0 + spec.day) + spec.ends)::timestamp AT TIME ZONE current_setting('org_agent.seed_tz'),
        spec.location, 'seed'
 FROM ref,
      (VALUES

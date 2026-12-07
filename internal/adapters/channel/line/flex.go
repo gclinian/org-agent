@@ -108,6 +108,8 @@ func approvalBubble(card domain.ApprovalCard, l flexLimits) *mapi.FlexBubble {
 	main = appendIf(main, paragraphBlock("任務摘要", card.Summary, l))
 	main = append(main, sectionBlocks(card.Sections, l)...)
 	main = appendIf(main, meetingBlock("建議會議時段", card.Meeting, l))
+	main = appendIf(main, slotsBlock("其他可行時段", card.AlternativeSlots, l))
+	main = appendIf(main, notesBlock(card.Notes, l))
 
 	bubble := &mapi.FlexBubble{
 		Size:   mapi.FlexBubbleSIZE_GIGA,
@@ -149,6 +151,7 @@ func reportBubble(report domain.TaskReport, l flexLimits) *mapi.FlexBubble {
 	main = append(main, sectionBlocks(report.Sections, l)...)
 	main = appendIf(main, meetingBlock("已排定會議", report.Meeting, l))
 	main = appendIf(main, listBlock("執行結果", report.Outcomes, "✓", colorReportGreen, l))
+	main = appendIf(main, notesBlock(report.Notes, l))
 
 	return &mapi.FlexBubble{
 		Size:   mapi.FlexBubbleSIZE_GIGA,
@@ -420,6 +423,38 @@ func meetingBlock(title string, m *domain.MeetingProposal, l flexLimits) *mapi.F
 		PaddingAll:      "14px",
 		Spacing:         "sm",
 		Contents:        contents,
+	}
+}
+
+// slotsBlock lists alternative meeting slots under a heading, in the same
+// muted, compact style as a section, right after the proposed meeting.
+// Slots without both ends are skipped; it returns nil when none remains.
+func slotsBlock(title string, slots []domain.TimeSlot, l flexLimits) *mapi.FlexBox {
+	items := make([]string, 0, len(slots))
+	for _, s := range slots {
+		if s.Start.IsZero() || s.End.IsZero() {
+			continue
+		}
+		items = append(items, domain.FormatTimeRange(s.Start, s.End))
+	}
+	return listBlock(title, items, "○", colorMeetingHeader, l)
+}
+
+// notesBlock renders the agent's caveats as secondary text: a small muted
+// caption over a wrapped muted paragraph, truncated by runes to the
+// paragraph limit so the bubble stays within LINE's size limit.
+func notesBlock(notes string, l flexLimits) *mapi.FlexBox {
+	notes = truncateRunes(notes, l.paragraph)
+	if notes == "" {
+		return nil
+	}
+	return &mapi.FlexBox{
+		Layout:  mapi.FlexBoxLAYOUT_VERTICAL,
+		Spacing: "xs",
+		Contents: []mapi.FlexComponentInterface{
+			smallLabel("備註", colorMuted),
+			paragraph(notes, colorMuted),
+		},
 	}
 }
 

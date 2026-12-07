@@ -1,18 +1,24 @@
 package memory
 
 import (
+	"cmp"
 	"context"
+	"errors"
+	"fmt"
+	"slices"
 	"sync"
+	"time"
 
 	"github.com/gclinian/org-agent/internal/domain"
 	"github.com/gclinian/org-agent/internal/ports"
 )
 
 // EventInbox is an in-memory ports.EventInbox. It is safe for concurrent
-// use. Records are kept for the lifetime of the value.
+// use; events are deep-copied on the way in and out. Records are kept until
+// Purge removes them.
 type EventInbox struct {
-	mu   sync.Mutex
-	seen map[inboxKey]struct{}
+	mu      sync.Mutex
+	records map[inboxKey]*inboxRecord
 }
 
 type inboxKey struct {
@@ -20,38 +26,103 @@ type inboxKey struct {
 	eventID string
 }
 
+// inboxRecord is one stored event and its processing state.
+type inboxRecord struct {
+	event       domain.IncomingEvent
+	receivedAt  time.Time
+	handedOutAt time.Time
+	processedAt *time.Time
+	deliveries  int
+}
+
 var _ ports.EventInbox = (*EventInbox)(nil)
 
 // NewEventInbox returns an empty inbox.
 func NewEventInbox() *EventInbox {
-	return &EventInbox{seen: make(map[inboxKey]struct{})}
+	return &EventInbox{records: make(map[inboxKey]*inboxRecord)}
 }
 
-// MarkSeen implements ports.EventInbox.
-func (b *EventInbox) MarkSeen(ctx context.Context, channel domain.ChannelType, eventID string) (bool, error) {
+// errEmptyEventID rejects events the inbox cannot identify.
+var errEmptyEventID = errors.New("event has no id")
+
+// Record implements ports.EventInbox.
+func (b *EventInbox) Record(ctx context.Context, ev domain.IncomingEvent, now time.Time) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if eventID == "" {
-		return true, nil
+	if ev.ID == "" {
+		return false, fmt.Errorf("memory: record %s event: %w", ev.Channel, errEmptyEventID)
 	}
-	k := inboxKey{channel, eventID}
+	k := inboxKey{ev.Channel, ev.ID}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if _, ok := b.seen[k]; ok {
+	if _, ok := b.records[k]; ok {
 		return false, nil
 	}
-	b.seen[k] = struct{}{}
+	b.records[k] = &inboxRecord{event: cloneIncomingEvent(ev), receivedAt: now, handedOutAt: now, deliveries: 1}
 	return true, nil
 }
 
-// Forget implements ports.EventInbox. Forgetting an unknown event is a no-op.
-func (b *EventInbox) Forget(ctx context.Context, channel domain.ChannelType, eventID string) error {
+// MarkProcessed implements ports.EventInbox. The first processing time is
+// kept.
+func (b *EventInbox) MarkProcessed(ctx context.Context, channel domain.ChannelType, eventID string, now time.Time) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	delete(b.seen, inboxKey{channel, eventID})
+	if r, ok := b.records[inboxKey{channel, eventID}]; ok && r.processedAt == nil {
+		r.processedAt = &now
+	}
 	return nil
+}
+
+// ClaimStale implements ports.EventInbox. "Oldest first" means the least
+// recently handed out first, ties broken by receive time and then by
+// (channel, event id). A limit of zero or less means no limit.
+func (b *EventInbox) ClaimStale(ctx context.Context, now time.Time, staleAfter time.Duration, limit int) ([]ports.InboxEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cutoff := now.Add(-staleAfter)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	due := make([]*inboxRecord, 0)
+	for _, r := range b.records {
+		if r.processedAt == nil && !r.handedOutAt.After(cutoff) {
+			due = append(due, r)
+		}
+	}
+	slices.SortFunc(due, func(x, y *inboxRecord) int {
+		return cmp.Or(x.handedOutAt.Compare(y.handedOutAt), x.receivedAt.Compare(y.receivedAt),
+			cmp.Compare(x.event.Channel, y.event.Channel), cmp.Compare(x.event.ID, y.event.ID))
+	})
+	if limit > 0 && len(due) > limit {
+		due = due[:limit]
+	}
+	out := make([]ports.InboxEntry, len(due))
+	for i, r := range due {
+		r.handedOutAt = now
+		r.deliveries++
+		out[i] = ports.InboxEntry{Event: cloneIncomingEvent(r.event), Deliveries: r.deliveries}
+	}
+	return out, nil
+}
+
+// Purge implements ports.EventInbox.
+func (b *EventInbox) Purge(ctx context.Context, cutoff time.Time) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var n int64
+	for k, r := range b.records {
+		if r.processedAt != nil && r.receivedAt.Before(cutoff) {
+			delete(b.records, k)
+			n++
+		}
+	}
+	return n, nil
 }

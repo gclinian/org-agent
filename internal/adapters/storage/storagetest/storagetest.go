@@ -24,11 +24,12 @@ import (
 
 // Backend is the set of ports under test.
 type Backend struct {
-	Tasks     ports.TaskRepository
-	Employees ports.EmployeeRepository
-	Inbox     ports.EventInbox
-	CRM       ports.CRMGateway
-	Calendar  ports.CalendarGateway
+	Tasks         ports.TaskRepository
+	Employees     ports.EmployeeRepository
+	Inbox         ports.EventInbox
+	Conversations ports.ConversationRepository
+	CRM           ports.CRMGateway
+	Calendar      ports.CalendarGateway
 
 	// SetEmployeeActive, when non-nil, changes an employee's Active flag.
 	// The ports offer no way to do that, so the subtests that need an
@@ -38,11 +39,17 @@ type Backend struct {
 	// ones. Subtests that need quotations outside the demo dataset are
 	// skipped when it is nil.
 	AddQuotes func(ctx context.Context, quotes ...domain.Quote) error
+	// Reseed, when non-nil, moves the demo quotations and calendar seed to
+	// the reference day today while the backend is in use (what the
+	// application does when the local date changes). The Reseed subtests
+	// are skipped when it is nil.
+	Reseed func(ctx context.Context, today time.Time) error
 }
 
 // Factory returns a fresh, isolated backend that already holds the demo
-// dataset for Today and nothing else (no tasks, events or inbox records).
-// It registers its own cleanup with t.
+// dataset for Today and nothing else (no tasks, events, inbox records or
+// conversation turns). Repositories that default a missing time must take
+// it from a clock fixed at Today. It registers its own cleanup with t.
 type Factory func(t *testing.T) Backend
 
 // Today is the reference day the demo dataset is loaded for: Tuesday
@@ -69,7 +76,10 @@ func Run(t *testing.T, factory Factory) {
 	t.Run("TaskQueries", func(t *testing.T) { runTaskQueries(t, factory) })
 	t.Run("Events", func(t *testing.T) { runEvents(t, factory) })
 	t.Run("Employees", func(t *testing.T) { runEmployees(t, factory) })
+	t.Run("Delivery", func(t *testing.T) { runDelivery(t, factory) })
 	t.Run("Inbox", func(t *testing.T) { runInbox(t, factory) })
+	t.Run("Conversations", func(t *testing.T) { runConversations(t, factory) })
+	t.Run("Reseed", func(t *testing.T) { runReseed(t, factory) })
 	t.Run("CRM", func(t *testing.T) { runCRM(t, factory) })
 	t.Run("Calendar", func(t *testing.T) { runCalendar(t, factory) })
 }
@@ -155,12 +165,18 @@ func proposalEqual(a, b *domain.MeetingProposal) bool {
 		stringsEqual(a.Attendees, b.Attendees) && a.Location == b.Location && a.Agenda == b.Agenda
 }
 
+func slotsEqual(a, b []domain.TimeSlot) bool {
+	return sliceEqual(a, b, func(x, y domain.TimeSlot) bool {
+		return sameTime(x.Start, y.Start) && sameTime(x.End, y.End)
+	})
+}
+
 func draftEqual(a, b *domain.Draft) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
 	return a.Summary == b.Summary && a.Notes == b.Notes && sectionsEqual(a.Sections, b.Sections) &&
-		proposalEqual(a.Meeting, b.Meeting) &&
+		proposalEqual(a.Meeting, b.Meeting) && slotsEqual(a.AlternativeSlots, b.AlternativeSlots) &&
 		sliceEqual(a.PlannedActions, b.PlannedActions, func(x, y domain.PlannedAction) bool {
 			return x.Tool == y.Tool && x.Description == y.Description && jsonEqual(x.Arguments, y.Arguments)
 		})
@@ -175,8 +191,14 @@ func feedbackEqual(a, b []domain.Feedback) bool {
 func transcriptEqual(a, b []domain.ChatMessage) bool {
 	return sliceEqual(a, b, func(x, y domain.ChatMessage) bool {
 		return x.Role == y.Role && x.Content == y.Content && x.ToolCallID == y.ToolCallID &&
-			x.Name == y.Name && sliceEqual(x.ToolCalls, y.ToolCalls, equal[domain.ToolCall])
+			x.Name == y.Name && sliceEqual(x.ToolCalls, y.ToolCalls, toolCallEqual)
 	})
+}
+
+// toolCallEqual compares tool calls; Extra is opaque provider JSON and only
+// has to keep its meaning (PostgreSQL normalises whitespace and key order).
+func toolCallEqual(x, y domain.ToolCall) bool {
+	return x.ID == y.ID && x.Name == y.Name && x.Arguments == y.Arguments && jsonEqual(x.Extra, y.Extra)
 }
 
 func resultEqual(a, b *domain.TaskResult) bool {
@@ -215,7 +237,9 @@ func taskDiff(want, got *domain.Task) []string {
 	check("Attempt", want.Attempt == got.Attempt)
 	check("LeaseExpiresAt", sameTimePtr(want.LeaseExpiresAt, got.LeaseExpiresAt))
 	check("CardDeliveredRevision", want.CardDeliveredRevision == got.CardDeliveredRevision)
+	check("ReportDeliveredAt", sameTimePtr(want.ReportDeliveredAt, got.ReportDeliveredAt))
 	check("ClosureNotifiedAt", sameTimePtr(want.ClosureNotifiedAt, got.ClosureNotifiedAt))
+	check("DeliveryFailedSince", sameTimePtr(want.DeliveryFailedSince, got.DeliveryFailedSince))
 	check("CreatedAt", sameTime(want.CreatedAt, got.CreatedAt))
 	check("UpdatedAt", sameTime(want.UpdatedAt, got.UpdatedAt))
 	check("ClosedAt", sameTimePtr(want.ClosedAt, got.ClosedAt))

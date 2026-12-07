@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,11 +28,12 @@ func TestConformance(t *testing.T) {
 	storagetest.Run(t, func(t *testing.T) storagetest.Backend {
 		b := newDemo()
 		return storagetest.Backend{
-			Tasks:     b.Tasks,
-			Employees: b.Employees,
-			Inbox:     b.Inbox,
-			CRM:       b.CRM,
-			Calendar:  b.Calendar,
+			Tasks:         b.Tasks,
+			Employees:     b.Employees,
+			Inbox:         b.Inbox,
+			Conversations: b.Conversations,
+			CRM:           b.CRM,
+			Calendar:      b.Calendar,
 			SetEmployeeActive: func(ctx context.Context, id string, active bool) error {
 				e, err := b.Employees.Get(ctx, id)
 				if err != nil {
@@ -42,6 +46,12 @@ func TestConformance(t *testing.T) {
 				b.CRM.AddQuotes(quotes...)
 				return ctx.Err()
 			},
+			Reseed: func(ctx context.Context, today time.Time) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				return b.RefreshDemoData(today)
+			},
 		}
 	})
 }
@@ -53,15 +63,20 @@ func richTask() *domain.Task {
 		ID: domain.NewID(), Title: "任務", AssignerID: demodata.EmpBoss, AssigneeID: demodata.EmpXiaoming,
 		Status: domain.StatusInProgress, Revision: 1, Attempt: 1, LeaseExpiresAt: &lease,
 		Draft: &domain.Draft{
-			Summary:        "摘要",
-			Sections:       []domain.CardSection{{Title: "重點", Items: []string{"a", "b"}}},
-			Meeting:        &domain.MeetingProposal{Title: "會議", Attendees: []string{"王小明"}},
-			PlannedActions: []domain.PlannedAction{{Tool: "t", Arguments: json.RawMessage(`{"a":1}`)}},
+			Summary:          "摘要",
+			Sections:         []domain.CardSection{{Title: "重點", Items: []string{"a", "b"}}},
+			Meeting:          &domain.MeetingProposal{Title: "會議", Attendees: []string{"王小明"}},
+			AlternativeSlots: []domain.TimeSlot{{Start: now, End: now.Add(time.Hour)}},
+			Notes:            "備註",
+			PlannedActions:   []domain.PlannedAction{{Tool: "t", Arguments: json.RawMessage(`{"a":1}`)}},
 		},
-		Feedback:   []domain.Feedback{{Revision: 1, Text: "回饋"}},
-		Transcript: []domain.ChatMessage{{Role: domain.ChatRoleAssistant, ToolCalls: []domain.ToolCall{{ID: "c1", Name: "n"}}}},
-		Result:     &domain.TaskResult{Actions: []domain.ActionResult{{Tool: "t", Output: json.RawMessage(`{"ok":true}`)}}},
-		CreatedAt:  now, UpdatedAt: now,
+		Feedback: []domain.Feedback{{Revision: 1, Text: "回饋"}},
+		Transcript: []domain.ChatMessage{{Role: domain.ChatRoleAssistant, ToolCalls: []domain.ToolCall{
+			{ID: "c1", Name: "n", Extra: json.RawMessage(`{"sig":"s"}`)},
+		}}},
+		Result:            &domain.TaskResult{Actions: []domain.ActionResult{{Tool: "t", Output: json.RawMessage(`{"ok":true}`)}}},
+		ReportDeliveredAt: &now, DeliveryFailedSince: &now,
+		CreatedAt: now, UpdatedAt: now,
 	}
 }
 
@@ -74,6 +89,14 @@ func scribble(t *domain.Task) {
 	t.Draft.PlannedActions[0].Arguments[1] = 'X'
 	t.Feedback[0].Text = "x"
 	t.Transcript[0].ToolCalls[0].Name = "x"
+	t.Transcript[0].ToolCalls[0].Extra[1] = 'X'
+	t.Draft.AlternativeSlots[0].Start = time.Time{}
+	if t.ReportDeliveredAt != nil {
+		*t.ReportDeliveredAt = time.Time{}
+	}
+	if t.DeliveryFailedSince != nil {
+		*t.DeliveryFailedSince = time.Time{}
+	}
 	t.Result.Actions[0].Output[1] = 'X'
 	if t.LeaseExpiresAt != nil {
 		*t.LeaseExpiresAt = time.Time{}
@@ -86,6 +109,9 @@ func assertPristine(t *testing.T, got *domain.Task) {
 	ok := got.Title == want.Title && got.Draft.Summary == "摘要" && got.Draft.Sections[0].Items[0] == "a" &&
 		got.Draft.Meeting.Attendees[0] == "王小明" && string(got.Draft.PlannedActions[0].Arguments) == `{"a":1}` &&
 		got.Feedback[0].Text == "回饋" && got.Transcript[0].ToolCalls[0].Name == "n" &&
+		string(got.Transcript[0].ToolCalls[0].Extra) == `{"sig":"s"}` &&
+		got.Draft.AlternativeSlots[0].Start.Equal(want.Draft.AlternativeSlots[0].Start) &&
+		got.ReportDeliveredAt.Equal(*want.ReportDeliveredAt) && got.DeliveryFailedSince.Equal(*want.DeliveryFailedSince) &&
 		string(got.Result.Actions[0].Output) == `{"ok":true}` &&
 		(got.LeaseExpiresAt == nil || got.LeaseExpiresAt.Equal(*want.LeaseExpiresAt))
 	if !ok {
@@ -263,6 +289,8 @@ func TestCancelledContext(t *testing.T) {
 	_, errs["LatestAwaitingFeedback"] = b.Tasks.LatestAwaitingFeedback(ctx, "x")
 	errs["MarkCardDelivered"] = b.Tasks.MarkCardDelivered(ctx, "x", 1)
 	errs["MarkClosureNotified"] = b.Tasks.MarkClosureNotified(ctx, "x", now)
+	errs["MarkReportDelivered"] = b.Tasks.MarkReportDelivered(ctx, "x", now)
+	_, errs["RecordDeliveryFailure"] = b.Tasks.RecordDeliveryFailure(ctx, "x", now)
 	_, errs["List"] = b.Tasks.List(ctx, ports.TaskFilter{})
 	_, errs["ListNeedingAttention"] = b.Tasks.ListNeedingAttention(ctx, now, time.Minute, 1)
 	errs["AppendEvent"] = b.Tasks.AppendEvent(ctx, domain.TaskEvent{TaskID: "x"})
@@ -272,8 +300,12 @@ func TestCancelledContext(t *testing.T) {
 	_, errs["ListSubordinates"] = b.Employees.ListSubordinates(ctx, demodata.EmpBoss)
 	_, errs["ListIdentities"] = b.Employees.ListIdentities(ctx, demodata.EmpBoss)
 	errs["BindIdentity"] = b.Employees.BindIdentity(ctx, demodata.MockIdentities()[0])
-	_, errs["MarkSeen"] = b.Inbox.MarkSeen(ctx, domain.ChannelMock, "e")
-	errs["Forget"] = b.Inbox.Forget(ctx, domain.ChannelMock, "e")
+	_, errs["Record"] = b.Inbox.Record(ctx, domain.IncomingEvent{ID: "e", Channel: domain.ChannelMock}, now)
+	errs["MarkProcessed"] = b.Inbox.MarkProcessed(ctx, domain.ChannelMock, "e", now)
+	_, errs["ClaimStale"] = b.Inbox.ClaimStale(ctx, now, time.Minute, 1)
+	_, errs["Purge"] = b.Inbox.Purge(ctx, now)
+	errs["AppendTurns"] = b.Conversations.AppendTurns(ctx, domain.ConversationTurn{EmployeeID: demodata.EmpBoss, Role: domain.ChatRoleUser})
+	_, errs["RecentTurns"] = b.Conversations.RecentTurns(ctx, demodata.EmpBoss, time.Time{}, 1)
 	_, errs["SearchQuotes"] = b.CRM.SearchQuotes(ctx, domain.QuoteQuery{})
 	_, errs["ListMeetings"] = b.Calendar.ListMeetings(ctx, demodata.EmpXiaoming, now, now.Add(time.Hour))
 	_, _, errs["CreateMeeting"] = b.Calendar.CreateMeeting(ctx, domain.Meeting{OwnerID: "x", Start: now, End: now.Add(time.Hour)})
@@ -461,4 +493,78 @@ func TestNewDemoBackend(t *testing.T) {
 		t.Fatalf("after reload: %d quotes, %d boss identities", len(quotes), len(ids))
 	}
 	var _ ports.Pinger = Pinger{}
+}
+
+// TestLoadDemoWhileServing reloads the whole demo dataset (employees,
+// identities, quotations, seed meetings) while requests hit every store; run
+// it with -race.
+func TestLoadDemoWhileServing(t *testing.T) {
+	ctx := t.Context()
+	b := newDemo()
+	var (
+		stop atomic.Bool
+		wg   sync.WaitGroup
+	)
+	errs := make(chan error, 64)
+	report := func(err error) {
+		select {
+		case errs <- err:
+		default:
+		}
+	}
+	wg.Go(func() {
+		for !stop.Load() {
+			if _, err := b.Employees.FindByIdentity(ctx, domain.ChannelMock, demodata.MockBoss); err != nil {
+				report(fmt.Errorf("FindByIdentity: %w", err))
+				return
+			}
+			if _, err := b.Employees.ListSubordinates(ctx, demodata.EmpBoss); err != nil {
+				report(fmt.Errorf("ListSubordinates: %w", err))
+				return
+			}
+			if q, err := b.CRM.SearchQuotes(ctx, domain.QuoteQuery{}); err != nil || len(q) != 5 {
+				report(fmt.Errorf("SearchQuotes = %d, %w", len(q), err))
+				return
+			}
+		}
+	})
+	wg.Go(func() {
+		for i := 0; !stop.Load(); i++ {
+			start := storagetest.Today.Add(time.Duration(i) * time.Minute)
+			if _, _, err := b.Calendar.CreateMeeting(ctx, domain.Meeting{OwnerID: demodata.EmpXiaohua, Start: start, End: start.Add(time.Minute)}); err != nil {
+				report(fmt.Errorf("CreateMeeting: %w", err))
+				return
+			}
+		}
+	})
+	for i := range 50 {
+		if err := b.LoadDemo(storagetest.Today.AddDate(0, 0, 7*(i%2))); err != nil {
+			t.Fatalf("LoadDemo: %v", err)
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+}
+
+// TestRefreshDemoDataLeavesTheDirectoryAlone: the periodic reseed must not
+// undo changes to employees or identities made since startup.
+func TestRefreshDemoDataLeavesTheDirectoryAlone(t *testing.T) {
+	ctx := t.Context()
+	b := newDemo()
+	if err := b.Employees.BindIdentity(ctx, domain.Identity{EmployeeID: demodata.EmpXiaoming, Channel: domain.ChannelMock, ExternalUserID: "mock-renamed"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RefreshDemoData(storagetest.Today.AddDate(0, 0, 7)); err != nil {
+		t.Fatal(err)
+	}
+	if e, err := b.Employees.FindByIdentity(ctx, domain.ChannelMock, "mock-renamed"); err != nil || e.ID != demodata.EmpXiaoming {
+		t.Fatalf("identity bound after startup was undone: %v, %v", e, err)
+	}
+	if err := b.RefreshDemoData(time.Time{}); err == nil {
+		t.Fatal("RefreshDemoData accepted a zero day")
+	}
 }

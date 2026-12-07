@@ -39,6 +39,9 @@ type toolCallWire struct {
 	ID       string           `json:"id"`
 	Type     string           `json:"type"`
 	Function functionCallWire `json:"function"`
+	// ExtraContent echoes the provider metadata the call came with (see
+	// responseToolCallWire), byte for byte.
+	ExtraContent json.RawMessage `json:"extra_content,omitempty"`
 }
 
 type functionCallWire struct {
@@ -85,6 +88,11 @@ type responseToolCallWire struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
 	} `json:"function"`
+	// ExtraContent is provider-specific metadata attached to the call, such
+	// as Gemini's {"google":{"thought_signature":"..."}}. Gemini 3 rejects
+	// a replayed call without it (HTTP 400), so it is kept opaque in
+	// domain.ToolCall.Extra and sent back unchanged.
+	ExtraContent json.RawMessage `json:"extra_content"`
 }
 
 type usageWire struct {
@@ -223,10 +231,15 @@ func toWireMessage(m domain.ChatMessage) (messageWire, error) {
 			if len(bytes.TrimSpace([]byte(args))) == 0 {
 				args = "{}"
 			}
+			extra, err := extraContent(tc.Extra)
+			if err != nil {
+				return messageWire{}, fmt.Errorf("tool call %s: %w", tc.ID, err)
+			}
 			wm.ToolCalls = append(wm.ToolCalls, toolCallWire{
-				ID:       tc.ID,
-				Type:     "function",
-				Function: functionCallWire{Name: tc.Name, Arguments: args},
+				ID:           tc.ID,
+				Type:         "function",
+				Function:     functionCallWire{Name: tc.Name, Arguments: args},
+				ExtraContent: extra,
 			})
 		}
 		if m.Content == "" {
@@ -299,10 +312,32 @@ func parseChatResponse(status int, body []byte, requestedModel string) (*ports.C
 				ID:        id,
 				Name:      tc.Function.Name,
 				Arguments: normaliseArguments(tc.Function.Arguments),
+				Extra:     keepExtra(tc.ExtraContent),
 			})
 		}
 	}
 	return out, nil
+}
+
+// keepExtra returns a tool call's provider metadata unchanged, or nil when
+// there is none (absent or JSON null).
+func keepExtra(raw json.RawMessage) json.RawMessage {
+	if t := bytes.TrimSpace(raw); len(t) == 0 || string(t) == "null" {
+		return nil
+	}
+	return raw
+}
+
+// extraContent validates stored provider metadata before it is replayed;
+// nil means there is none to send.
+func extraContent(extra json.RawMessage) (json.RawMessage, error) {
+	if t := bytes.TrimSpace(extra); len(t) == 0 || string(t) == "null" {
+		return nil, nil
+	}
+	if !json.Valid(extra) {
+		return nil, errors.New("extra provider metadata is not valid JSON")
+	}
+	return extra, nil
 }
 
 // normaliseContent turns a string, null, absent or array-of-parts content

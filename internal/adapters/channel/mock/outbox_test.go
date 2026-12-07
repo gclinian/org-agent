@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gclinian/org-agent/internal/domain"
 )
@@ -353,5 +354,38 @@ func TestConcurrentSenders(t *testing.T) {
 				t.Fatalf("u%d record %d text %q, want %q (per-sender order lost)", i, j, r.Text, want)
 			}
 		}
+	}
+}
+
+// A retried delivery is recorded again (the mock never de-duplicates), and
+// each record carries the sender's idempotency key so tests can tell a
+// retry of the same logical message from a new one.
+func TestSendMessageRecordsIdempotencyKey(t *testing.T) {
+	a := newTestAdapter(t, Config{})
+	card := domain.CardMessage(sampleCard()).WithIdempotencyKey("t1:card:r1")
+	send(t, a, "mock-xiaoming", card)
+	send(t, a, "mock-xiaoming", card)
+	send(t, a, "mock-boss", domain.TextMessage("已交辦"))
+
+	all := a.All()
+	if len(all) != 3 {
+		t.Fatalf("records = %d, want every send kept", len(all))
+	}
+	for i, want := range []string{"t1:card:r1", "t1:card:r1", ""} {
+		if all[i].IdempotencyKey != want || all[i].Message.IdempotencyKey != want {
+			t.Fatalf("record %d key = %q / %q, want %q", i, all[i].IdempotencyKey, all[i].Message.IdempotencyKey, want)
+		}
+	}
+}
+
+func TestRecordsCopyAlternativeSlots(t *testing.T) {
+	a := newTestAdapter(t, Config{})
+	card := sampleCard()
+	card.AlternativeSlots = []domain.TimeSlot{{Start: testNow, End: testNow.Add(time.Hour)}}
+	msg := domain.CardMessage(card)
+	send(t, a, "u", msg)
+	msg.Card.AlternativeSlots[0].Start = time.Time{}
+	if got := a.All()[0].Message.Card.AlternativeSlots[0].Start; !got.Equal(testNow) {
+		t.Fatalf("stored alternative slot was mutated: %v", got)
 	}
 }

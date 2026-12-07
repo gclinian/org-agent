@@ -33,7 +33,10 @@ type OutboxMessage struct {
 	Report     *domain.TaskReport   `json:"report,omitempty"`
 	Actions    []OutboxAction       `json:"actions,omitempty"`
 	ReplyToken string               `json:"reply_token,omitempty"`
-	SentAt     string               `json:"sent_at"`
+	// IdempotencyKey is the sender's name for this logical delivery; a
+	// retried delivery repeats it.
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	SentAt         string `json:"sent_at"`
 }
 
 // OutboxAction is a card button, with Data ready to be posted back to the
@@ -113,14 +116,15 @@ func (a *Adapter) serveOutbox(w http.ResponseWriter, r *http.Request) {
 
 func toOutboxMessage(rec Record) OutboxMessage {
 	m := OutboxMessage{
-		Seq:        rec.Seq,
-		Recipient:  rec.Recipient,
-		Kind:       rec.Message.Kind,
-		Text:       rec.Text,
-		Card:       rec.Message.Card,
-		Report:     rec.Message.Report,
-		ReplyToken: rec.Message.ReplyToken,
-		SentAt:     rec.SentAt.Format(time.RFC3339Nano),
+		Seq:            rec.Seq,
+		Recipient:      rec.Recipient,
+		Kind:           rec.Message.Kind,
+		Text:           rec.Text,
+		Card:           rec.Message.Card,
+		Report:         rec.Message.Report,
+		ReplyToken:     rec.Message.ReplyToken,
+		IdempotencyKey: rec.IdempotencyKey,
+		SentAt:         rec.SentAt.Format(time.RFC3339Nano),
 	}
 	if rec.Message.Card != nil {
 		for _, act := range rec.Message.Card.Actions {

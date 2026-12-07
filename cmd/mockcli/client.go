@@ -37,7 +37,10 @@ type outboxMessage struct {
 	Kind      string         `json:"kind"`
 	Text      string         `json:"text"`
 	Actions   []outboxAction `json:"actions"`
-	SentAt    time.Time      `json:"sent_at"`
+	// IdempotencyKey names the logical delivery (card, report, closing
+	// notice); a re-sent message carries the same key.
+	IdempotencyKey string    `json:"idempotency_key"`
+	SentAt         time.Time `json:"sent_at"`
 }
 
 func (m outboxMessage) action(kind string) (outboxAction, bool) {

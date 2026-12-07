@@ -373,8 +373,10 @@ func TestCalendarCreateMeetingIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "會議「大安科技報價討論」12/16（三）14:00–15:00 先前已建立，未重複新增"; second.Summary != want {
-		t.Fatalf("summary = %q, want %q", second.Summary, want)
+	// A retry reads exactly like the first run: the summary reaches the
+	// closing report, where "already created earlier" would mislead.
+	if second.Summary != first.Summary {
+		t.Fatalf("retry summary = %q, want the first run's %q", second.Summary, first.Summary)
 	}
 	again := decodeContent[ports.CreateMeetingResult](t, second)
 	if again.Created || again.Meeting.ID != m.ID {
@@ -422,6 +424,94 @@ func TestCalendarCreateMeetingArgumentErrors(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("8-hour meeting rejected: %v", err)
+	}
+}
+
+func createToolAt(cal ports.CalendarGateway, now time.Time) ports.Tool {
+	return NewCalendarCreateMeeting(cal, fixedClock{now}, taipei)
+}
+
+func TestCalendarCreateMeetingRetryAfterSlotPassedStillSucceeds(t *testing.T) {
+	cal := &fakeCalendar{}
+	in := ports.ToolInput{Actor: xiaoming, Arguments: json.RawMessage(meetingArgs), TaskID: "task-1", IdempotencyKey: "task-1:r1:a0"}
+	first, err := createToolAt(cal, at(2026, 12, 8, 10, 0)).Execute(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The completion is retried after the meeting has started: the meeting
+	// exists, so this is still the same successful action, not a past slot
+	// and not a conflict with itself.
+	second, err := createToolAt(cal, at(2026, 12, 16, 14, 30)).Execute(context.Background(), in)
+	if err != nil {
+		t.Fatalf("retry rejected: %v", err)
+	}
+	if second.Summary != first.Summary || cal.creates != 1 {
+		t.Fatalf("retry summary %q (first %q), creates %d", second.Summary, first.Summary, cal.creates)
+	}
+}
+
+func TestCalendarCreateMeetingRejectsPastStart(t *testing.T) {
+	for name, args := range map[string]string{
+		"past":         `{"title":"檢討會","start":"2026-12-01T09:00:00+08:00","end":"2026-12-01T10:00:00+08:00"}`,
+		"starting now": `{"title":"檢討會","start":"2026-12-08T10:00:00+08:00","end":"2026-12-08T11:00:00+08:00"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cal := &fakeCalendar{}
+			_, err := newCreateTool(cal).Execute(context.Background(), ports.ToolInput{
+				Actor: xiaoming, Arguments: json.RawMessage(args), IdempotencyKey: "k",
+			})
+			requireArgErr(t, err)
+			var ae *ports.ToolArgumentError
+			errors.As(err, &ae)
+			for _, want := range []string{"已經開始或已過", "現在是 12/8（二）10:00", "請改選之後的時段"} {
+				if !strings.Contains(ae.Message, want) {
+					t.Errorf("message %q lacks %q", ae.Message, want)
+				}
+			}
+			if cal.creates != 0 {
+				t.Fatal("a past meeting must not be written")
+			}
+		})
+	}
+}
+
+func TestCalendarCreateMeetingRejectsConflict(t *testing.T) {
+	cal := &fakeCalendar{meetings: []domain.Meeting{
+		{ID: "m1", OwnerID: xiaoming.ID, Title: "週會", Start: at(2026, 12, 16, 13, 30), End: at(2026, 12, 16, 14, 30)},
+		{ID: "m2", OwnerID: "emp-other", Title: "別人的會", Start: at(2026, 12, 16, 15, 0), End: at(2026, 12, 16, 16, 0)},
+	}}
+	tool := newCreateTool(cal)
+	_, err := tool.Execute(context.Background(), ports.ToolInput{
+		Actor: xiaoming, Arguments: json.RawMessage(meetingArgs), TaskID: "task-2", IdempotencyKey: "task-2:r1:a0",
+	})
+	requireArgErr(t, err)
+	var ae *ports.ToolArgumentError
+	errors.As(err, &ae)
+	want := "會議時段 12/16（三）14:00–15:00 與行事曆上的「週會」12/16（三）13:30–14:30 時間重疊，無法建立會議，請改選其他時段。"
+	if ae.Message != want {
+		t.Fatalf("message = %q\nwant      %q", ae.Message, want)
+	}
+	if cal.creates != 0 {
+		t.Fatal("a conflicting meeting must not be written")
+	}
+
+	// Back-to-back is fine, and another person's meeting is no conflict.
+	_, err = tool.Execute(context.Background(), ports.ToolInput{
+		Actor: xiaoming, Arguments: json.RawMessage(`{"title":"接續","start":"2026-12-16T14:30:00+08:00","end":"2026-12-16T15:30:00+08:00"}`), IdempotencyKey: "k2",
+	})
+	if err != nil || cal.creates != 1 {
+		t.Fatalf("adjacent meeting: err %v, creates %d", err, cal.creates)
+	}
+}
+
+func TestCalendarCreateMeetingListError(t *testing.T) {
+	down := errors.New("calendar unreachable")
+	cal := &fakeCalendar{listErr: down}
+	_, err := newCreateTool(cal).Execute(context.Background(), ports.ToolInput{
+		Actor: xiaoming, Arguments: json.RawMessage(meetingArgs), IdempotencyKey: "k",
+	})
+	if !errors.Is(err, down) || ports.IsToolArgumentError(err) || cal.creates != 0 {
+		t.Fatalf("err = %v (creates %d), want wrapped non-argument gateway error and no write", err, cal.creates)
 	}
 }
 

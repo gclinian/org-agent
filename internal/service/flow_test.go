@@ -30,7 +30,7 @@ func TestHappyPath(t *testing.T) {
 	task := tasks[0]
 	if task.Status != domain.StatusDispatched || task.AssigneeID != demodata.EmpXiaoming ||
 		task.OriginalRequest != demoRequest || task.Title != demoTitle ||
-		task.SourceChannel != domain.ChannelMock || task.DedupKey != "mock:"+ev.ID+":0" ||
+		task.SourceChannel != domain.ChannelMock || task.DedupKey != "mock:"+ev.ID+":"+demodata.EmpXiaoming+":0" ||
 		!task.CreatedAt.Equal(h.clock.Now()) {
 		t.Fatalf("created task = %+v", task)
 	}
@@ -522,7 +522,8 @@ func TestSupervisorPlanOutcomes(t *testing.T) {
 		for _, task := range tasks {
 			keys[task.AssigneeID] = task.DedupKey
 		}
-		if keys[demodata.EmpXiaoming] != "mock:"+ev.ID+":0" || keys[demodata.EmpMeiling] != "mock:"+ev.ID+":1" {
+		if keys[demodata.EmpXiaoming] != "mock:"+ev.ID+":"+demodata.EmpXiaoming+":0" ||
+			keys[demodata.EmpMeiling] != "mock:"+ev.ID+":"+demodata.EmpMeiling+":0" {
 			t.Fatalf("dedup keys = %v", keys)
 		}
 		msgs := h.mock.Messages(boss)
@@ -666,7 +667,8 @@ func TestRepositoryFailureIsReturnedForRedelivery(t *testing.T) {
 	h := newHarness(t)
 	o, err := New(Config{}, Deps{
 		Tasks: h.store.Tasks, Employees: brokenDirectory{h.store.Employees}, Inbox: h.store.Inbox,
-		Channels: h.channels, Bus: h.bus, Supervisor: h.sup, Employee: h.agent, Tools: h.tools, Clock: h.clock,
+		Conversations: h.store.Conversations,
+		Channels:      h.channels, Bus: h.bus, Supervisor: h.sup, Employee: h.agent, Tools: h.tools, Clock: h.clock,
 	})
 	if err != nil {
 		t.Fatal(err)

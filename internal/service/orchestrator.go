@@ -24,16 +24,29 @@ import (
 
 // Defaults applied by New to zero (or negative) Config fields.
 const (
-	DefaultLease          = 3 * time.Minute
-	DefaultMaxAttempts    = 3
-	DefaultReconcileGrace = 30 * time.Second
-	DefaultReconcileBatch = 50
-	DefaultRecentTasks    = 10
+	DefaultLease                 = 3 * time.Minute
+	DefaultMaxAttempts           = 3
+	DefaultReconcileGrace        = 30 * time.Second
+	DefaultReconcileBatch        = 50
+	DefaultRecentTasks           = 10
+	DefaultIncomingGrace         = 2 * time.Minute
+	DefaultMaxIncomingDeliveries = 5
+	DefaultInboxRetention        = 7 * 24 * time.Hour
+	DefaultDeliveryTimeout       = 10 * time.Minute
+	DefaultFeedbackWindow        = 30 * time.Minute
+	DefaultConversationWindow    = 30 * time.Minute
+	DefaultConversationTurns     = 8
 )
+
+// inboxPurgeInterval is how often RunReconciler purges the inbox. Purging is
+// housekeeping, so once an hour is plenty.
+const inboxPurgeInterval = time.Hour
 
 // Config tunes the orchestrator. Zero values select the defaults above.
 type Config struct {
-	// Lease is how long one drafting run may hold a task.
+	// Lease is how long one drafting run may hold a task. The agent itself
+	// gets draftTimeout(Lease) of it; the rest is kept for storing the
+	// draft and delivering its card.
 	Lease time.Duration
 	// MaxAttempts is the number of attempts per phase (drafting, execution)
 	// before the task FAILS.
@@ -41,12 +54,36 @@ type Config struct {
 	// ReconcileGrace is how long a task may sit untouched before the
 	// reconciler nudges it.
 	ReconcileGrace time.Duration
-	// ReconcileBatch is the maximum number of tasks one reconcile pass
-	// publishes.
+	// ReconcileBatch is the maximum number of tasks, and separately of
+	// inbound events, one reconcile pass publishes.
 	ReconcileBatch int
 	// RecentTasks is how many of a supervisor's latest tasks are shown to
 	// the supervisor agent.
 	RecentTasks int
+	// IncomingGrace is how long an accepted inbound event may stay
+	// unprocessed before the reconciler hands it out again.
+	IncomingGrace time.Duration
+	// MaxIncomingDeliveries is how often an inbound event is handed out
+	// (the first time included) before it is abandoned and the sender is
+	// asked to send it again.
+	MaxIncomingDeliveries int
+	// InboxRetention is how long processed inbound events are kept for
+	// de-duplication before PurgeInbox deletes them.
+	InboxRetention time.Duration
+	// DeliveryTimeout bounds how long an approval card or a closing message
+	// is retried, measured from the first failure of the current run
+	// (Task.DeliveryFailedSince). Past it an undeliverable card FAILS the
+	// task and undeliverable closing messages are abandoned.
+	DeliveryTimeout time.Duration
+	// FeedbackWindow is how long after a rejection the text of a sender who
+	// can also dispatch work is taken as revision feedback; later texts are
+	// treated as new instructions. Other senders are not limited.
+	FeedbackWindow time.Duration
+	// ConversationWindow and ConversationTurns bound the conversation
+	// history shown to the supervisor agent: turns of the last
+	// ConversationWindow, at most ConversationTurns of them.
+	ConversationWindow time.Duration
+	ConversationTurns  int
 }
 
 func (c Config) withDefaults() Config {
@@ -65,22 +102,74 @@ func (c Config) withDefaults() Config {
 	if c.RecentTasks <= 0 {
 		c.RecentTasks = DefaultRecentTasks
 	}
+	if c.IncomingGrace <= 0 {
+		c.IncomingGrace = DefaultIncomingGrace
+	}
+	if c.MaxIncomingDeliveries <= 0 {
+		c.MaxIncomingDeliveries = DefaultMaxIncomingDeliveries
+	}
+	if c.InboxRetention <= 0 {
+		c.InboxRetention = DefaultInboxRetention
+	}
+	if c.DeliveryTimeout <= 0 {
+		c.DeliveryTimeout = DefaultDeliveryTimeout
+	}
+	if c.FeedbackWindow <= 0 {
+		c.FeedbackWindow = DefaultFeedbackWindow
+	}
+	if c.ConversationWindow <= 0 {
+		c.ConversationWindow = DefaultConversationWindow
+	}
+	if c.ConversationTurns <= 0 {
+		c.ConversationTurns = DefaultConversationTurns
+	}
 	return c
+}
+
+// draftSafetyMargin is the part of the lease kept back from the employee
+// agent: a sixth of the lease, at most one minute (30s of the default 3m
+// lease). It is the time left inside the lease for storing the draft
+// (WAITING_APPROVAL) and delivering its card, so a draft that uses its whole
+// budget is not thrown away by a deadline that also kills its persistence.
+func draftSafetyMargin(lease time.Duration) time.Duration {
+	return min(lease/6, time.Minute)
+}
+
+// draftTimeout is how long the employee agent may draft: Lease minus
+// draftSafetyMargin(Lease).
+func draftTimeout(lease time.Duration) time.Duration {
+	return lease - draftSafetyMargin(lease)
+}
+
+// cleanupTimeout bounds work that must still happen after the handler's
+// context ended: releasing a lease, storing a finished draft, marking an
+// event processed.
+const cleanupTimeout = 10 * time.Second
+
+// detached returns a context that keeps ctx's values but not its
+// cancellation, bounded by cleanupTimeout. It is for short bookkeeping that
+// must not be lost because the delivery was cancelled (shutdown, handler
+// time-out) right after the real work finished.
+func detached(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 }
 
 // Deps are the ports the orchestrator drives. Every field except Logger is
 // required; a nil Logger means slog.Default().
 type Deps struct {
-	Tasks      ports.TaskRepository
-	Employees  ports.EmployeeRepository
-	Inbox      ports.EventInbox
-	Channels   ports.ChannelRegistry
-	Bus        ports.EventBus
-	Supervisor ports.SupervisorAgent
-	Employee   ports.EmployeeAgent
-	Tools      ports.ToolRegistry
-	Clock      ports.Clock
-	Logger     *slog.Logger
+	Tasks     ports.TaskRepository
+	Employees ports.EmployeeRepository
+	Inbox     ports.EventInbox
+	// Conversations stores what supervisors and their agent said to each
+	// other, so a clarifying question can be answered on any replica.
+	Conversations ports.ConversationRepository
+	Channels      ports.ChannelRegistry
+	Bus           ports.EventBus
+	Supervisor    ports.SupervisorAgent
+	Employee      ports.EmployeeAgent
+	Tools         ports.ToolRegistry
+	Clock         ports.Clock
+	Logger        *slog.Logger
 }
 
 func (d Deps) validate() error {
@@ -93,6 +182,7 @@ func (d Deps) validate() error {
 	check("Tasks", d.Tasks == nil)
 	check("Employees", d.Employees == nil)
 	check("Inbox", d.Inbox == nil)
+	check("Conversations", d.Conversations == nil)
 	check("Channels", d.Channels == nil)
 	check("Bus", d.Bus == nil)
 	check("Supervisor", d.Supervisor == nil)
@@ -109,6 +199,7 @@ type Orchestrator struct {
 	tasks      ports.TaskRepository
 	employees  ports.EmployeeRepository
 	inbox      ports.EventInbox
+	convos     ports.ConversationRepository
 	channels   ports.ChannelRegistry
 	bus        ports.EventBus
 	supervisor ports.SupervisorAgent
@@ -133,6 +224,7 @@ func New(cfg Config, deps Deps) (*Orchestrator, error) {
 		tasks:      deps.Tasks,
 		employees:  deps.Employees,
 		inbox:      deps.Inbox,
+		convos:     deps.Conversations,
 		channels:   deps.Channels,
 		bus:        deps.Bus,
 		supervisor: deps.Supervisor,
@@ -143,32 +235,39 @@ func New(cfg Config, deps Deps) (*Orchestrator, error) {
 	}, nil
 }
 
-// Accept is the webhook edge: it de-duplicates ev and queues it on
-// TopicIncomingEvent. A duplicate is dropped silently (nil). When the event
-// cannot be queued it is forgotten again, so the platform's redelivery is
-// accepted, and the error is returned wrapped (errors.Is(err,
-// ports.ErrBusFull) holds for a full queue).
+// Accept is the webhook edge. It stores ev in the durable inbox before the
+// webhook is acknowledged, then queues it on TopicIncomingEvent:
+//
+//   - an event without an ID gets a generated one, so it can be stored (it
+//     is then never de-duplicated, as before);
+//   - a duplicate (platform redelivery, a second replica) is dropped (nil);
+//   - a storage failure is returned, so the webhook fails and the platform
+//     may redeliver;
+//   - a failed publish is only logged: the event is already durable and the
+//     reconciler hands it out again after Config.IncomingGrace.
 func (o *Orchestrator) Accept(ctx context.Context, ev domain.IncomingEvent) error {
+	if ev.ID == "" {
+		ev.ID = generatedEventPrefix + domain.NewID()
+	}
 	log := o.log.With(slog.String("channel", ev.Channel.String()), slog.String("event_id", ev.ID))
-	first, err := o.inbox.MarkSeen(ctx, ev.Channel, ev.ID)
+	first, err := o.inbox.Record(ctx, ev, o.clock.Now())
 	if err != nil {
-		return fmt.Errorf("mark event %s seen: %w", ev.ID, err)
+		return fmt.Errorf("record event %s: %w", ev.ID, err)
 	}
 	if !first {
 		log.Debug("duplicate event dropped")
 		return nil
 	}
-	err = o.publishIncoming(ctx, ev)
-	if err == nil {
-		return nil
+	if err := o.publishIncoming(ctx, ev); err != nil {
+		log.Warn("cannot queue accepted event; the reconciler will hand it out again",
+			slog.Duration("after", o.cfg.IncomingGrace), slog.Any("error", err))
 	}
-	// The forget must happen even when the request context is gone,
-	// otherwise the redelivered event would be dropped as a duplicate.
-	if ferr := o.inbox.Forget(context.WithoutCancel(ctx), ev.Channel, ev.ID); ferr != nil {
-		log.Error("cannot forget unqueued event; its redelivery will be dropped", slog.Any("error", ferr))
-	}
-	return fmt.Errorf("queue event %s: %w", ev.ID, err)
+	return nil
 }
+
+// generatedEventPrefix marks event IDs made up by Accept for platforms that
+// send none.
+const generatedEventPrefix = "local-"
 
 func (o *Orchestrator) publishIncoming(ctx context.Context, ev domain.IncomingEvent) error {
 	payload, err := json.Marshal(ev)
@@ -213,6 +312,10 @@ func (o *Orchestrator) Subscribe(bus ports.EventBus) error {
 	return nil
 }
 
+// onIncoming handles one queued inbound event and, once it was handled,
+// marks it processed in the inbox. An error leaves it unprocessed: the bus
+// retries, and should the bus give up (or the process die) the reconciler
+// hands it out again.
 func (o *Orchestrator) onIncoming(ctx context.Context, msg ports.BusMessage) error {
 	var ev domain.IncomingEvent
 	if err := json.Unmarshal(msg.Payload, &ev); err != nil {
@@ -220,7 +323,28 @@ func (o *Orchestrator) onIncoming(ctx context.Context, msg ports.BusMessage) err
 			slog.String("message_id", msg.ID), slog.Any("error", err))
 		return nil
 	}
-	return o.HandleIncoming(ctx, ev)
+	if err := o.HandleIncoming(ctx, ev); err != nil {
+		return err
+	}
+	o.markProcessed(ctx, ev)
+	return nil
+}
+
+// markProcessed records that ev needs no more processing. It runs detached
+// from ctx: the event was handled, and losing the mark to a cancellation
+// would only make the reconciler process it a second time. A failure is
+// logged, not returned, for the same reason: a redelivery now would repeat
+// the replies just as surely as the reconciler will.
+func (o *Orchestrator) markProcessed(ctx context.Context, ev domain.IncomingEvent) {
+	if ev.ID == "" {
+		return
+	}
+	mctx, cancel := detached(ctx)
+	defer cancel()
+	if err := o.inbox.MarkProcessed(mctx, ev.Channel, ev.ID, o.clock.Now()); err != nil {
+		o.log.Error("cannot mark event processed; the reconciler will process it again",
+			slog.String("channel", ev.Channel.String()), slog.String("event_id", ev.ID), slog.Any("error", err))
+	}
 }
 
 func (o *Orchestrator) onAdvance(ctx context.Context, msg ports.BusMessage) error {
@@ -233,8 +357,14 @@ func (o *Orchestrator) onAdvance(ctx context.Context, msg ports.BusMessage) erro
 	return o.AdvanceTask(ctx, p.TaskID)
 }
 
-// Reconcile publishes TopicTaskAdvance for every task that looks stuck and
-// returns how many were published. It stops at the first publish failure.
+// Reconcile recovers work whose bus message was lost. It publishes
+// TopicTaskAdvance for every task that looks stuck, then hands out again the
+// inbound events that were accepted but not processed within
+// Config.IncomingGrace (abandoning those handed out more than
+// Config.MaxIncomingDeliveries times). It returns how many messages were
+// published and stops at the first publish failure; inbound events are not
+// claimed in a pass whose task publishing failed, so a full bus does not use
+// up their deliveries.
 func (o *Orchestrator) Reconcile(ctx context.Context) (int, error) {
 	ids, err := o.tasks.ListNeedingAttention(ctx, o.clock.Now(), o.cfg.ReconcileGrace, o.cfg.ReconcileBatch)
 	if err != nil {
@@ -245,20 +375,91 @@ func (o *Orchestrator) Reconcile(ctx context.Context) (int, error) {
 			return i, err
 		}
 	}
-	return len(ids), nil
+	n, err := o.reconcileEvents(ctx)
+	return len(ids) + n, err
+}
+
+// reconcileEvents re-publishes stale inbound events and returns how many it
+// published.
+func (o *Orchestrator) reconcileEvents(ctx context.Context) (int, error) {
+	entries, err := o.inbox.ClaimStale(ctx, o.clock.Now(), o.cfg.IncomingGrace, o.cfg.ReconcileBatch)
+	if err != nil {
+		return 0, fmt.Errorf("claim stale inbound events: %w", err)
+	}
+	published := 0
+	var errs []error
+	for _, e := range entries {
+		if e.Deliveries > o.cfg.MaxIncomingDeliveries {
+			if err := o.abandonEvent(ctx, e); err != nil {
+				errs = append(errs, err)
+			}
+			continue
+		}
+		if err := o.publishIncoming(ctx, e.Event); err != nil {
+			// The rest stays unprocessed and is claimed again after the grace.
+			errs = append(errs, fmt.Errorf("re-publish event %s: %w", e.Event.ID, err))
+			break
+		}
+		o.log.Info("inbound event handed out again",
+			slog.String("channel", e.Event.Channel.String()), slog.String("event_id", e.Event.ID),
+			slog.Int("delivery", e.Deliveries))
+		published++
+	}
+	return published, errors.Join(errs...)
+}
+
+// abandonEvent gives up on an inbound event that failed too often: it is
+// marked processed, logged as an error, and its sender is asked, once and
+// best effort, to send it again.
+func (o *Orchestrator) abandonEvent(ctx context.Context, e ports.InboxEntry) error {
+	ev := e.Event
+	log := o.log.With(slog.String("channel", ev.Channel.String()), slog.String("event_id", ev.ID),
+		slog.String("kind", string(ev.Kind)), slog.Int("deliveries", e.Deliveries))
+	if err := o.inbox.MarkProcessed(ctx, ev.Channel, ev.ID, o.clock.Now()); err != nil {
+		// Not marked: it is claimed again later, and the sender is told then.
+		return fmt.Errorf("abandon event %s: %w", ev.ID, err)
+	}
+	log.Error("inbound event abandoned after repeated processing failures")
+	notice, ok := msgEventAbandoned(ev)
+	if !ok {
+		return nil
+	}
+	adapter, registered := o.channels.Get(ev.Channel)
+	if !registered {
+		log.Warn("cannot tell the sender: channel adapter not registered")
+		return nil
+	}
+	if err := adapter.SendMessage(ctx, ev.ExternalUserID, domain.TextMessage(notice)); err != nil {
+		log.Warn("cannot tell the sender that the event was abandoned", slog.Any("error", err))
+	}
+	return nil
+}
+
+// PurgeInbox deletes processed inbound events older than
+// Config.InboxRetention and returns how many were removed. Unprocessed
+// events are never purged. RunReconciler calls it about once an hour.
+func (o *Orchestrator) PurgeInbox(ctx context.Context) (int64, error) {
+	n, err := o.inbox.Purge(ctx, o.clock.Now().Add(-o.cfg.InboxRetention))
+	if err != nil {
+		return 0, fmt.Errorf("purge inbox: %w", err)
+	}
+	return n, nil
 }
 
 // RunReconciler calls Reconcile immediately and then every interval until
-// ctx is done. Errors are logged; it never panics. A non-positive interval
-// falls back to Config.ReconcileGrace.
+// ctx is done, and purges the inbox on the first pass and then about once
+// an hour. Errors are logged; it never panics. A non-positive interval falls
+// back to Config.ReconcileGrace.
 func (o *Orchestrator) RunReconciler(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = o.cfg.ReconcileGrace
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	var lastPurge time.Time
 	for {
 		o.reconcileOnce(ctx)
+		lastPurge = o.purgeIfDue(ctx, lastPurge)
 		select {
 		case <-ctx.Done():
 			return
@@ -278,8 +479,31 @@ func (o *Orchestrator) reconcileOnce(ctx context.Context) {
 	case err != nil && ctx.Err() == nil:
 		o.log.Error("reconcile pass failed", slog.Int("published", n), slog.Any("error", err))
 	case n > 0:
-		o.log.Info("reconciler re-queued tasks", slog.Int("published", n))
+		o.log.Info("reconciler re-queued work", slog.Int("published", n))
 	}
+}
+
+// purgeIfDue purges the inbox when inboxPurgeInterval has passed since
+// lastPurge (or it never ran) and returns the time of the latest attempt. A
+// failed purge is not retried before the next interval: it is housekeeping.
+func (o *Orchestrator) purgeIfDue(ctx context.Context, lastPurge time.Time) time.Time {
+	now := o.clock.Now()
+	if !lastPurge.IsZero() && now.Sub(lastPurge) < inboxPurgeInterval {
+		return lastPurge
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			o.log.Error("inbox purge panicked", slog.Any("panic", r))
+		}
+	}()
+	n, err := o.PurgeInbox(ctx)
+	switch {
+	case err != nil && ctx.Err() == nil:
+		o.log.Error("inbox purge failed", slog.Any("error", err))
+	case n > 0:
+		o.log.Info("purged processed inbound events", slog.Int64("deleted", n))
+	}
+	return now
 }
 
 // errIllegalTransition marks a status change the state machine forbids:

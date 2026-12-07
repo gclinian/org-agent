@@ -19,6 +19,11 @@ type TimeExpression struct {
 	To   time.Time
 	// DateFound reports whether the text named a day or a week.
 	DateFound bool
+	// Past reports that the only dates the text names lie before the
+	// reference day (昨天, 前天, 上週三 …). From and To are then that past
+	// day, which a meeting cannot be scheduled on; callers explain or ask
+	// instead of moving it into the future.
+	Past bool
 
 	// PartOfDay is one of ports.PartOfDayMorning, ports.PartOfDayAfternoon
 	// or ports.PartOfDayAny. Without an explicit word it is derived from the
@@ -49,6 +54,8 @@ const weekMarker = `(?:週|周|星期|禮拜|礼拜)`
 
 var (
 	reRelativeDay = regexp.MustCompile(`今天|今日|明天|明日|大後天|大后天|後天|后天`)
+	rePastDay     = regexp.MustCompile(`大前天|前天|昨天|昨日`)
+	rePastWeekday = regexp.MustCompile(`(上上|上)` + weekMarker + `([一二三四五六日天])`)
 	reWeekday     = regexp.MustCompile(`(下下|下|這|这|本)?` + weekMarker + `([一二三四五六日天])`)
 	reBareWeek    = regexp.MustCompile(`(下下|下|這|这|本)` + weekMarker)
 	reFullDate    = regexp.MustCompile(`(\d{4})[/-](\d{1,2})[/-](\d{1,2})`)
@@ -79,6 +86,10 @@ var (
 // or next year when already past). When several dates appear the leftmost
 // wins. Without any date the range is the next five working days.
 //
+// Past days (昨天, 前天, 大前天, 上週X, 上上週X) are recognised so that they are
+// never mistaken for a future day: they count only when the text names no
+// other date, and then set Past.
+//
 // Part of day: 早上 / 上午 -> morning, 下午 -> afternoon, otherwise any.
 // Clock times: 10點, 10:00, 下午3點, 三點半, 10點15分. An hour from 1 to 7
 // without a morning word is read as p.m., as people mean in a business day.
@@ -90,6 +101,8 @@ func ParseTimeExpression(text string, now time.Time) TimeExpression {
 	var e TimeExpression
 	if from, to, ok := parseDate(text, today); ok {
 		e.From, e.To, e.DateFound = from, to, true
+	} else if day, ok := parsePastDay(text, today); ok {
+		e.From, e.To, e.DateFound, e.Past = day, day, true, true
 	} else {
 		e.From, e.To = nextWorkingDays(today, 5)
 	}
@@ -164,6 +177,9 @@ func parseDate(text string, today time.Time) (time.Time, time.Time, bool) {
 
 	monday := today.AddDate(0, 0, -mondayIndex(today.Weekday()))
 	for _, m := range reWeekday.FindAllStringSubmatchIndex(text, -1) {
+		if strings.HasSuffix(text[:m[0]], "上") {
+			continue // 上週三 is last week's, see parsePastDay
+		}
 		prefix := ""
 		if m[2] >= 0 {
 			prefix = text[m[2]:m[3]]
@@ -237,6 +253,36 @@ func parseDate(text string, today time.Time) (time.Time, time.Time, bool) {
 		return time.Time{}, time.Time{}, false
 	}
 	return best.from, best.to, true
+}
+
+// parsePastDay returns the leftmost day before today that text names.
+func parsePastDay(text string, today time.Time) (time.Time, bool) {
+	pos := -1
+	var day time.Time
+	consider := func(p int, d time.Time) {
+		if pos < 0 || p < pos {
+			pos, day = p, d
+		}
+	}
+	for _, loc := range rePastDay.FindAllStringIndex(text, -1) {
+		offset := -1
+		switch text[loc[0]:loc[1]] {
+		case "前天":
+			offset = -2
+		case "大前天":
+			offset = -3
+		}
+		consider(loc[0], today.AddDate(0, 0, offset))
+	}
+	monday := today.AddDate(0, 0, -mondayIndex(today.Weekday()))
+	for _, m := range rePastWeekday.FindAllStringSubmatchIndex(text, -1) {
+		weeks := -7
+		if text[m[2]:m[3]] == "上上" {
+			weeks = -14
+		}
+		consider(m[0], monday.AddDate(0, 0, weeks+weekdayCharIndex(text[m[4]:m[5]])))
+	}
+	return day, pos >= 0
 }
 
 // makeDate builds a date and rejects impossible ones such as 2/30.

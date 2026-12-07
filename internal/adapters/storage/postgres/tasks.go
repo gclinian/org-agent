@@ -34,19 +34,22 @@ func NewTaskRepository(pool *pgxpool.Pool, opts ...Option) *TaskRepository {
 // taskColumns is the column list every task query selects, in scanTask order.
 const taskColumns = `id, COALESCE(dedup_key, ''), title, instructions, original_request, assigner_id, assignee_id,
 	source_channel, status, revision, draft, feedback, transcript, result, failure_reason, attempt,
-	lease_expires_at, card_delivered_revision, closure_notified_at, created_at, updated_at, closed_at`
+	lease_expires_at, card_delivered_revision, report_delivered_at, closure_notified_at, delivery_failed_since,
+	created_at, updated_at, closed_at`
 
 // scanTask reads one row of taskColumns.
 func scanTask(row pgx.Row) (*domain.Task, error) {
 	var (
 		t                                   domain.Task
 		draft, feedback, transcript, result []byte
-		lease, closureNotified, closed      *time.Time
+		lease, reportDelivered, closed      *time.Time
+		closureNotified, deliveryFailed     *time.Time
 		sourceChannel, status               string
 	)
 	err := row.Scan(&t.ID, &t.DedupKey, &t.Title, &t.Instructions, &t.OriginalRequest, &t.AssignerID, &t.AssigneeID,
 		&sourceChannel, &status, &t.Revision, &draft, &feedback, &transcript, &result, &t.FailureReason, &t.Attempt,
-		&lease, &t.CardDeliveredRevision, &closureNotified, &t.CreatedAt, &t.UpdatedAt, &closed)
+		&lease, &t.CardDeliveredRevision, &reportDelivered, &closureNotified, &deliveryFailed,
+		&t.CreatedAt, &t.UpdatedAt, &closed)
 	if err != nil {
 		return nil, err
 	}
@@ -71,7 +74,9 @@ func scanTask(row pgx.Row) (*domain.Task, error) {
 		}
 	}
 	t.LeaseExpiresAt = utcPtr(lease)
+	t.ReportDeliveredAt = utcPtr(reportDelivered)
 	t.ClosureNotifiedAt = utcPtr(closureNotified)
+	t.DeliveryFailedSince = utcPtr(deliveryFailed)
 	t.ClosedAt = utcPtr(closed)
 	t.CreatedAt = utc(t.CreatedAt)
 	t.UpdatedAt = utc(t.UpdatedAt)
@@ -152,12 +157,14 @@ func (r *TaskRepository) Create(ctx context.Context, task *domain.Task) (bool, e
 	const insert = `
 		INSERT INTO tasks (id, dedup_key, title, instructions, original_request, assigner_id, assignee_id,
 			source_channel, status, revision, draft, feedback, transcript, result, failure_reason, attempt,
-			lease_expires_at, card_delivered_revision, closure_notified_at, created_at, updated_at, closed_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+			lease_expires_at, card_delivered_revision, report_delivered_at, closure_notified_at, delivery_failed_since,
+			created_at, updated_at, closed_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
 		ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING`
 	args := []any{t.ID, nullString(t.DedupKey), t.Title, t.Instructions, t.OriginalRequest, t.AssignerID, t.AssigneeID,
 		string(t.SourceChannel), string(t.Status), t.Revision, draft, feedback, transcript, result, t.FailureReason, t.Attempt,
-		t.LeaseExpiresAt, t.CardDeliveredRevision, t.ClosureNotifiedAt, t.CreatedAt, t.UpdatedAt, t.ClosedAt}
+		t.LeaseExpiresAt, t.CardDeliveredRevision, t.ReportDeliveredAt, t.ClosureNotifiedAt, t.DeliveryFailedSince,
+		t.CreatedAt, t.UpdatedAt, t.ClosedAt}
 
 	// The loop only repeats in the theoretical case that the task holding
 	// the key disappears between the insert and the lookup.
@@ -226,7 +233,9 @@ func nullJSON(raw json.RawMessage) any {
 // Transition implements ports.TaskRepository. The row is locked, then
 // updated by a single statement whose WHERE clause carries every
 // precondition; the optional event is written in the same transaction.
-// An empty From list never matches (ErrConflict).
+// An empty From list never matches (ErrConflict). DeliveryFailedSince is
+// cleared only when the status changes: a failed delivery belongs to the
+// state it was attempted in.
 func (r *TaskRepository) Transition(ctx context.Context, tr ports.TaskTransition) (*domain.Task, error) {
 	p := tr.Patch
 	draft, err := marshalOptional(p.Draft)
@@ -272,6 +281,8 @@ func (r *TaskRepository) Transition(ctx context.Context, tr ports.TaskTransition
 			failure_reason   = COALESCE(@failure_reason::text, failure_reason),
 			attempt          = CASE WHEN @reset_attempt THEN 0 WHEN @bump_attempt THEN attempt + 1 ELSE attempt END,
 			lease_expires_at = CASE WHEN @to = 'IN_PROGRESS' THEN lease_expires_at END,
+			-- On the right-hand side, status is still the current value.
+			delivery_failed_since = CASE WHEN status = @to THEN delivery_failed_since END,
 			updated_at       = @now,
 			closed_at        = CASE WHEN @terminal THEN @now ELSE closed_at END
 		WHERE id = @id
@@ -403,7 +414,8 @@ func (r *TaskRepository) LatestAwaitingFeedback(ctx context.Context, assigneeID 
 // for an unknown task and does not change UpdatedAt.
 func (r *TaskRepository) MarkCardDelivered(ctx context.Context, taskID string, revision int) error {
 	tag, err := r.pool.Exec(ctx, `
-		UPDATE tasks SET card_delivered_revision = GREATEST(card_delivered_revision, $2) WHERE id = $1`,
+		UPDATE tasks SET card_delivered_revision = GREATEST(card_delivered_revision, $2), delivery_failed_since = NULL
+		WHERE id = $1`,
 		taskID, revision)
 	if err != nil {
 		return fmt.Errorf("postgres: mark card delivered on task %s: %w", taskID, err)
@@ -414,11 +426,31 @@ func (r *TaskRepository) MarkCardDelivered(ctx context.Context, taskID string, r
 	return nil
 }
 
-// MarkClosureNotified implements ports.TaskRepository. It returns
-// ErrNotFound for an unknown task and does not change UpdatedAt.
+// MarkReportDelivered implements ports.TaskRepository. The first recorded
+// time is kept; DeliveryFailedSince is cleared even when it was already set,
+// since a delivery just succeeded. It returns ErrNotFound for an unknown
+// task and does not change UpdatedAt.
+func (r *TaskRepository) MarkReportDelivered(ctx context.Context, taskID string, at time.Time) error {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE tasks SET report_delivered_at = COALESCE(report_delivered_at, $2), delivery_failed_since = NULL
+		WHERE id = $1`,
+		taskID, at)
+	if err != nil {
+		return fmt.Errorf("postgres: mark report delivered on task %s: %w", taskID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("postgres: mark report delivered on task %s: %w", taskID, ports.ErrNotFound)
+	}
+	return nil
+}
+
+// MarkClosureNotified implements ports.TaskRepository. The first recorded
+// time is kept and DeliveryFailedSince is cleared. It returns ErrNotFound
+// for an unknown task and does not change UpdatedAt.
 func (r *TaskRepository) MarkClosureNotified(ctx context.Context, taskID string, at time.Time) error {
 	tag, err := r.pool.Exec(ctx, `
-		UPDATE tasks SET closure_notified_at = COALESCE(closure_notified_at, $2) WHERE id = $1`,
+		UPDATE tasks SET closure_notified_at = COALESCE(closure_notified_at, $2), delivery_failed_since = NULL
+		WHERE id = $1`,
 		taskID, at)
 	if err != nil {
 		return fmt.Errorf("postgres: mark closure notified on task %s: %w", taskID, err)
@@ -427,6 +459,20 @@ func (r *TaskRepository) MarkClosureNotified(ctx context.Context, taskID string,
 		return fmt.Errorf("postgres: mark closure notified on task %s: %w", taskID, ports.ErrNotFound)
 	}
 	return nil
+}
+
+// RecordDeliveryFailure implements ports.TaskRepository in one atomic
+// statement, so concurrent failures on several replicas never overwrite the
+// start of the failure run that was recorded first.
+func (r *TaskRepository) RecordDeliveryFailure(ctx context.Context, taskID string, at time.Time) (*domain.Task, error) {
+	t, err := scanTask(r.pool.QueryRow(ctx, `
+		UPDATE tasks SET delivery_failed_since = COALESCE(delivery_failed_since, $2), updated_at = $2
+		WHERE id = $1
+		RETURNING `+taskColumns, taskID, at))
+	if err != nil {
+		return nil, fmt.Errorf("postgres: record delivery failure on task %s: %w", taskID, notFound(err))
+	}
+	return t, nil
 }
 
 // List implements ports.TaskRepository. "Newest first" means descending

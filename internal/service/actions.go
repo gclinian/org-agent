@@ -115,12 +115,35 @@ func (o *Orchestrator) requestRevision(ctx context.Context, r *replier, sender d
 		Event:          statusEvent(sender.ID, map[string]any{"action": a.Type, "revision": a.Revision}),
 	})
 	if errors.Is(err, ports.ErrConflict) {
-		return o.answerStaleAction(ctx, r, a)
+		return o.reopenFeedback(ctx, r, a)
 	}
 	if err != nil {
 		return err
 	}
 	r.log.Info("draft rejected; waiting for feedback", slog.Int("revision", a.Revision))
+	r.text(ctx, msgAskForFeedback(*task))
+	return nil
+}
+
+// reopenFeedback handles a second reject click on a card whose task already
+// waits for feedback: it restarts the feedback window (Config.FeedbackWindow
+// applies to senders who can also dispatch) and asks for the feedback
+// again. This is how a supervisor whose window has passed can still give
+// feedback. Any other conflict is answered as a stale action.
+func (o *Orchestrator) reopenFeedback(ctx context.Context, r *replier, a domain.CardAction) error {
+	task, err := o.transition(ctx, ports.TaskTransition{
+		TaskID:         a.TaskID,
+		From:           []domain.TaskStatus{domain.StatusRevisionRequested},
+		To:             domain.StatusRevisionRequested,
+		ExpectRevision: intPtr(a.Revision),
+	})
+	if errors.Is(err, ports.ErrConflict) {
+		return o.answerStaleAction(ctx, r, a)
+	}
+	if err != nil {
+		return err
+	}
+	r.log.Info("repeated reject; waiting for feedback again", slog.Int("revision", a.Revision))
 	r.text(ctx, msgAskForFeedback(*task))
 	return nil
 }
