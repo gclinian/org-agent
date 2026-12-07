@@ -3,6 +3,11 @@
 // messages on the way) and renders domain.OutboundMessages as LINE text and
 // Flex Messages.
 //
+// A user's later webhook requests are held until that user's earlier
+// voice-carrying requests have been handed to the core, so a text typed right
+// after a voice message does not overtake it. That ordering holds within one
+// process only (see orderGate).
+//
 // It is the only package in the system that knows LINE's wire format.
 package line
 
@@ -92,6 +97,9 @@ type Adapter struct {
 	// voices remembers recent voice transcriptions by webhook event ID so
 	// that a redelivered webhook is not transcribed twice.
 	voices *voiceCache
+	// order keeps a user's later webhook requests behind that user's
+	// earlier voice-carrying ones.
+	order *orderGate
 	// contentPoll lists the waits between checks of a voice message's
 	// preparation status; the last entry repeats until the voice deadline.
 	contentPoll []time.Duration
@@ -144,6 +152,7 @@ func New(cfg Config) (*Adapter, error) {
 	}
 	a.voices = newVoiceCache(voiceCacheTTL, voiceCacheSize, a.clock)
 	a.log = a.log.With("channel", domain.ChannelLINE.String())
+	a.order = newOrderGate(a.log)
 	if cfg.APIEndpoint != "" {
 		a.apiOpts = append(a.apiOpts, messaging_api.WithEndpoint(cfg.APIEndpoint))
 	}

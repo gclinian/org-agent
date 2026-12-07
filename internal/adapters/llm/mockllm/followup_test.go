@@ -144,10 +144,21 @@ func systemNoticeRequest(notice string) string {
 		"最後用 submit_draft 提交一份完整的新草稿（不是只寫修改的部分），並在 notes 說明為何更動；說明時不要寫成是王小明的意見或要求。"
 }
 
+// The service's notices (Feedback.Text with Source = system), quoting the
+// calendar tool's rejections.
 const (
-	pastNotice = "（系統通知，非承辦人意見）核准後執行時發現原方案無法執行：會議時段 12/16（三）14:00–15:00 已經開始或已過" +
+	pastNotice = "核准後執行時發現原方案無法執行：會議時段 12/16（三）14:00–15:00 已經開始或已過" +
+		"（現在是 12/16（三）14:20），無法建立會議。"
+	takenNotice = "核准後執行時發現原方案無法執行：會議時段 12/16（三）14:00–15:00 與行事曆上的「客戶拜訪」" +
+		"12/16（三）13:30–14:30 時間重疊，無法建立會議。"
+)
+
+// The shapes of a task stored before the upgrade: a label in front and
+// instructions to the reader at the end.
+const (
+	oldPastNotice = "（系統通知，非承辦人意見）核准後執行時發現原方案無法執行：會議時段 12/16（三）14:00–15:00 已經開始或已過" +
 		"（現在是 12/16（三）14:20），無法建立會議，請改選之後的時段。請重新查詢，提出可行的新方案。"
-	takenNotice = "（系統通知，非承辦人意見）核准後執行時發現原方案無法執行：會議時段 12/16（三）14:00–15:00 與行事曆上的「客戶拜訪」" +
+	oldTakenNotice = "（系統通知，非承辦人意見）核准後執行時發現原方案無法執行：會議時段 12/16（三）14:00–15:00 與行事曆上的「客戶拜訪」" +
 		"12/16（三）13:30–14:30 時間重疊，無法建立會議，請改選其他時段。請重新查詢，提出可行的新方案。"
 )
 
@@ -167,6 +178,8 @@ func TestBrainEmployeeSystemNoticeFindsAnotherSlot(t *testing.T) {
 	}{
 		{"slot already past", pastNotice, "已經開始或已過"},
 		{"slot taken", takenNotice, "時間重疊"},
+		{"slot already past, stored before the upgrade", oldPastNotice, "已經開始或已過"},
+		{"slot taken, stored before the upgrade", oldTakenNotice, "時間重疊"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := quietBrain()
@@ -208,15 +221,41 @@ func TestBrainEmployeeSystemNoticeWithoutViableSlot(t *testing.T) {
 	conv.user(systemNoticeRequest(pastNotice))
 	conv.step(b)
 	conv.answer(map[string]any{ports.ToolCalendarFindFreeSlots: slotsResult("2026-12-16", "2026-12-16", "afternoon")})
+	calls := callsByName(t, conv.step(b))
+	want := ports.FreeSlotsArgs{DateFrom: "2026-12-17", DateTo: "2026-12-23", PartOfDay: ports.PartOfDayAny, DurationMinutes: 60}
+	if got := decode[ports.FreeSlotsArgs](t, calls[ports.ToolCalendarFindFreeSlots]); got != want {
+		t.Fatalf("calls = %v, want the widened search %+v", calls, want)
+	}
+	conv.answer(map[string]any{ports.ToolCalendarFindFreeSlots: slotsResult("2026-12-17", "2026-12-23", "any")})
 	draft := submitted(t, conv.step(b))
 	if draft.Meeting != nil {
 		t.Fatalf("meeting = %+v, want none", draft.Meeting)
 	}
-	if !strings.Contains(draft.Summary, "不安排會議") || !strings.Contains(draft.Summary, "12/16（三）下午") {
+	if !strings.Contains(draft.Summary, "暫未安排會議") || !strings.Contains(draft.Summary, "12/16（三）下午") {
 		t.Errorf("summary = %q", draft.Summary)
 	}
-	if !strings.Contains(draft.Notes, "已經開始或已過") || !strings.Contains(draft.Notes, "沒有可行的時段") {
+	if !strings.Contains(draft.Notes, "已經開始或已過") || !strings.Contains(draft.Notes, "都已排滿") {
 		t.Errorf("notes = %q", draft.Notes)
+	}
+	assertNotFeedback(t, draft)
+}
+
+func TestBrainEmployeeSystemNoticeWidensTheSearch(t *testing.T) {
+	b := quietBrain()
+	conv, _ := demoDraftConvo(t, b)
+	conv.user(systemNoticeRequest(takenNotice))
+	conv.step(b)
+	conv.answer(map[string]any{ports.ToolCalendarFindFreeSlots: slotsResult("2026-12-16", "2026-12-16", "afternoon")})
+	conv.step(b)
+	conv.answer(map[string]any{ports.ToolCalendarFindFreeSlots: slotsResult("2026-12-17", "2026-12-23", "any", slotAt(17, 9, 0), slotAt(17, 10, 0))})
+	draft := submitted(t, conv.step(b))
+	if draft.Meeting == nil || draft.Meeting.Start != "2026-12-17T09:00:00+08:00" {
+		t.Fatalf("meeting = %+v, want the nearest later slot 12/17 09:00", draft.Meeting)
+	}
+	want := "核准後發現原定的會議無法建立：會議時段 12/16（三）14:00–15:00 與行事曆上的「客戶拜訪」12/16（三）13:30–14:30 時間重疊。\n" +
+		"12/16（三）下午已無空檔，改提最接近的 12/17（四）09:00–10:00。"
+	if draft.Notes != want {
+		t.Errorf("notes = %q\nwant    %q", draft.Notes, want)
 	}
 	assertNotFeedback(t, draft)
 }
@@ -236,7 +275,7 @@ func TestBrainEmployeeSystemNoticeWithoutCalendarTool(t *testing.T) {
 	assertNotFeedback(t, draft)
 }
 
-func TestBrainEmployeeFeedbackStillQuoted(t *testing.T) {
+func TestBrainEmployeeRedraftSummaryIsNeutral(t *testing.T) {
 	b := quietBrain()
 	conv, _ := demoDraftConvo(t, b)
 	conv.user("王小明看過第 1 版草稿後退回修改，回饋如下：\n" + ports.WrapTag(ports.TagFeedback, "改成下週四早上"))
@@ -246,14 +285,18 @@ func TestBrainEmployeeFeedbackStillQuoted(t *testing.T) {
 	}
 	conv.answer(map[string]any{ports.ToolCalendarFindFreeSlots: slotsResult("2026-12-17", "2026-12-17", "morning", slotAt(17, 9, 0))})
 	draft := submitted(t, conv.step(b))
-	if !strings.Contains(draft.Summary, "已依回饋「改成下週四早上」") || draft.Meeting == nil {
-		t.Errorf("draft = %+v", draft)
+	want := "已查到大安科技上一季共 1 份報價（合計 NT$1,260,000），會議「大安科技報價檢討會」：12/17（四）09:00–10:00。"
+	if draft.Summary != want || draft.Meeting == nil {
+		t.Errorf("summary = %q, want %q (meeting %+v)", draft.Summary, want, draft.Meeting)
 	}
 }
 
 func TestNoticeReason(t *testing.T) {
 	for in, want := range map[string]string{
-		pastNotice: "會議時段 12/16（三）14:00–15:00 已經開始或已過（現在是 12/16（三）14:20）",
+		pastNotice:     "會議時段 12/16（三）14:00–15:00 已經開始或已過（現在是 12/16（三）14:20）",
+		oldPastNotice:  "會議時段 12/16（三）14:00–15:00 已經開始或已過（現在是 12/16（三）14:20）",
+		takenNotice:    "會議時段 12/16（三）14:00–15:00 與行事曆上的「客戶拜訪」12/16（三）13:30–14:30 時間重疊",
+		oldTakenNotice: "會議時段 12/16（三）14:00–15:00 與行事曆上的「客戶拜訪」12/16（三）13:30–14:30 時間重疊",
 		"會議時段已經開始或已過，無法建立會議。":    "會議時段已經開始或已過",
 		"（系統通知）行事曆暫時無法寫入。請重新查詢。": "行事曆暫時無法寫入",
 		"": "原定方案已無法執行",

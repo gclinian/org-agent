@@ -64,9 +64,11 @@ type Config struct {
 	RecentTasks int
 	// IncomingGrace is how long an accepted inbound event may stay
 	// unprocessed after it was last handed out (or a worker started on it)
-	// before the reconciler hands it out again. The handling of one event is
-	// cut off at incomingTimeout(IncomingGrace), safely before that, so a
-	// copy is never handed out while the event is still being handled. The
+	// before the reconciler hands it out again; it is also how long a copy
+	// that started keeps every other copy away (StartProcessing busyFor).
+	// The handling of one copy is cut off at incomingTimeout(IncomingGrace),
+	// safely before that, so a copy is never handed out while the event is
+	// still being handled (see incomingSafetyMargin). The
 	// default covers one supervisor turn: an LLM call of up to three
 	// attempts of 60s each, plus back-off.
 	IncomingGrace time.Duration
@@ -167,11 +169,32 @@ func draftTimeout(lease time.Duration) time.Duration {
 	return lease - draftSafetyMargin(lease)
 }
 
+// Timing of one inbound event. Three durations, all derived from
+// Config.IncomingGrace, keep two copies of an event from being handled at
+// the same time:
+//
+//   - incomingTimeout(grace) = grace - incomingSafetyMargin(grace) bounds
+//     the handling of one copy, measured from just before its
+//     StartProcessing call (so a slow inbox call is taken out of the
+//     handling, not added to it);
+//   - incomingMarkTimeout(grace) bounds marking the event processed after
+//     the handling, and fits inside the margin;
+//   - the rest of the margin, incomingSkewTolerance(grace), is what the
+//     design tolerates of clock skew between replicas.
+//
+// A copy that started is therefore done (handled and marked, or cut off)
+// before grace has passed on its own clock. Another replica refuses every
+// other copy for busyFor = grace after that start (StartProcessing) and
+// hands the event out again only a grace after it (ClaimStale), both read
+// on that replica's clock; as long as the clocks differ by less than the
+// skew tolerance, no second copy runs while the first is still at work.
+// With the default 5m grace: 4m30s of handling, 10s for the mark and 20s of
+// clock skew.
+
 // incomingSafetyMargin is the part of IncomingGrace kept back from the
-// handling of one inbound event: a sixth of the grace, at most 30 seconds
-// (30s of the default 5m grace). It leaves room for marking the event
-// processed and for clock skew between replicas before the reconciler may
-// hand the event out again.
+// handling of one inbound event: a sixth of the grace, at most 30 seconds.
+// It holds the time for marking the event processed and the clock skew the
+// design tolerates.
 func incomingSafetyMargin(grace time.Duration) time.Duration {
 	return min(grace/6, 30*time.Second)
 }
@@ -181,6 +204,20 @@ func incomingSafetyMargin(grace time.Duration) time.Duration {
 // off by it answers nothing and fails, so the event is handled again later.
 func incomingTimeout(grace time.Duration) time.Duration {
 	return grace - incomingSafetyMargin(grace)
+}
+
+// incomingMarkTimeout bounds MarkProcessed after a handled event: a third of
+// the safety margin (10s of the default 30s), never more than
+// cleanupTimeout.
+func incomingMarkTimeout(grace time.Duration) time.Duration {
+	return min(incomingSafetyMargin(grace)/3, cleanupTimeout)
+}
+
+// incomingSkewTolerance is the clock skew between replicas that cannot make
+// two copies of an event run at once: the safety margin minus the time
+// marking it processed may take.
+func incomingSkewTolerance(grace time.Duration) time.Duration {
+	return incomingSafetyMargin(grace) - incomingMarkTimeout(grace)
 }
 
 // cleanupTimeout bounds work that must still happen after the handler's
@@ -282,7 +319,10 @@ func New(cfg Config, deps Deps) (*Orchestrator, error) {
 //
 //   - what the user typed is cleaned first (domain.IncomingEvent.Sanitized):
 //     a NUL character or invalid UTF-8 can neither make intake fail nor make
-//     one storage backend behave differently from another;
+//     one storage backend behave differently from another. The event's ID,
+//     channel and sender are cleaned the same way (domain.CleanText), so the
+//     inbox row, the queued copy (which travels as JSON) and the task
+//     de-duplication key all carry the same ID;
 //   - an event without an ID gets a generated one, so it can be stored (it
 //     is then never de-duplicated, as before);
 //   - a duplicate (platform redelivery, a second replica) is dropped (nil);
@@ -290,8 +330,14 @@ func New(cfg Config, deps Deps) (*Orchestrator, error) {
 //     may redeliver;
 //   - a failed publish is only logged: the event is already durable and the
 //     reconciler hands it out again after Config.IncomingGrace.
+//
+// The queued copy carries delivery 1, the hand-out Record just made (see
+// onIncoming for how copies are told apart).
 func (o *Orchestrator) Accept(ctx context.Context, ev domain.IncomingEvent) error {
 	ev = ev.Sanitized()
+	ev.ID = domain.CleanText(ev.ID)
+	ev.Channel = domain.ChannelType(domain.CleanText(string(ev.Channel)))
+	ev.ExternalUserID = domain.CleanText(ev.ExternalUserID)
 	if ev.ID == "" {
 		ev.ID = generatedEventPrefix + domain.NewID()
 	}
@@ -304,7 +350,7 @@ func (o *Orchestrator) Accept(ctx context.Context, ev domain.IncomingEvent) erro
 		log.Debug("duplicate event dropped")
 		return nil
 	}
-	if err := o.publishIncoming(ctx, ev); err != nil {
+	if err := o.publishIncoming(ctx, ev, 1); err != nil {
 		log.Warn("cannot queue accepted event; the reconciler will hand it out again",
 			slog.Duration("after", o.cfg.IncomingGrace), slog.Any("error", err))
 	}
@@ -315,8 +361,10 @@ func (o *Orchestrator) Accept(ctx context.Context, ev domain.IncomingEvent) erro
 // send none.
 const generatedEventPrefix = "local-"
 
-func (o *Orchestrator) publishIncoming(ctx context.Context, ev domain.IncomingEvent) error {
-	payload, err := json.Marshal(ev)
+// publishIncoming queues a copy of ev for the inbox hand-out numbered
+// delivery (ports.IncomingEventPayload).
+func (o *Orchestrator) publishIncoming(ctx context.Context, ev domain.IncomingEvent, delivery int) error {
+	payload, err := json.Marshal(ports.IncomingEventPayload{Event: ev, Delivery: delivery})
 	if err != nil {
 		return fmt.Errorf("encode event: %w", err)
 	}
@@ -361,54 +409,97 @@ func (o *Orchestrator) Subscribe(bus ports.EventBus) error {
 // onIncoming handles one queued copy of an inbound event and, once it was
 // handled, marks the event processed in the inbox.
 //
-// Every event is handled by one worker at a time and never again once it is
-// processed. The copy first tells the inbox it starts (StartProcessing): a
-// copy of an event that is already processed (handled, or abandoned, by
-// another copy) is dropped, and otherwise the event is stamped as handed
-// out, so the reconciler leaves it alone for Config.IncomingGrace. The
-// handling itself is cut off at incomingTimeout(IncomingGrace), before that
-// grace ends; cut off, it answers nothing and fails.
+// The copy first tells the inbox it starts (StartProcessing with the copy's
+// delivery number and busyFor = Config.IncomingGrace). Any copy may start,
+// whichever hand-out it came from: the first to reach a worker handles the
+// event. It is dropped only when the event is already processed (handled,
+// or abandoned, by another copy) or while another copy is handling it: for
+// busyFor after that copy started, unless it stopped. The handling itself
+// is cut off at incomingTimeout(IncomingGrace) after the start, and the
+// mark that follows is bounded by incomingMarkTimeout, so a copy is done
+// before busyFor ends and before the reconciler may hand the event out
+// again. Together this means at most one copy handles an event at a time
+// and none does once it is processed, within the clock skew described at
+// incomingSafetyMargin.
 //
-// An error leaves the event unprocessed: the bus retries, and should the bus
-// give up (or the process die) the reconciler hands it out again.
+// A copy that fails returns its error and the bus retries that same copy,
+// which may start again. Should the bus give up (or the process die), the
+// reconciler hands the event out again a grace after the start. When the
+// handling ended because the worker itself is shutting down (ctx was
+// cancelled), the copy gives the event up at once (StopProcessing), so
+// another replica's reconciler hands it out at its next pass instead of a
+// full grace later.
 func (o *Orchestrator) onIncoming(ctx context.Context, msg ports.BusMessage) error {
-	var ev domain.IncomingEvent
-	if err := json.Unmarshal(msg.Payload, &ev); err != nil {
+	var p ports.IncomingEventPayload
+	if err := json.Unmarshal(msg.Payload, &p); err != nil || p.Event.Channel == "" {
+		if err == nil {
+			err = errors.New("payload has no event")
+		}
 		o.log.Error("dropping undecodable incoming event",
 			slog.String("message_id", msg.ID), slog.Any("error", err))
 		return nil
 	}
+	ev := p.Event
+	start := o.clock.Now()
 	if ev.ID != "" {
-		proceed, err := o.inbox.StartProcessing(ctx, ev.Channel, ev.ID, o.clock.Now())
+		proceed, err := o.inbox.StartProcessing(ctx, ev.Channel, ev.ID, p.Delivery, start, o.cfg.IncomingGrace)
 		if err != nil {
 			return fmt.Errorf("start processing event %s: %w", ev.ID, err)
 		}
 		if !proceed {
-			o.log.Debug("stale copy of a processed event dropped",
+			o.log.Debug("copy dropped: the event is processed or another copy is handling it",
 				slog.String("channel", ev.Channel.String()), slog.String("event_id", ev.ID),
-				slog.String("message_id", msg.ID))
+				slog.Int("delivery", p.Delivery), slog.String("message_id", msg.ID))
 			return nil
 		}
 	}
-	hctx, cancel := context.WithTimeout(ctx, incomingTimeout(o.cfg.IncomingGrace))
+	budget := incomingTimeout(o.cfg.IncomingGrace) - o.clock.Now().Sub(start)
+	if budget <= 0 {
+		return fmt.Errorf("start processing event %s: the handling time ran out before it began", ev.ID)
+	}
+	hctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	if err := o.HandleIncoming(hctx, ev); err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			o.stopProcessing(ctx, ev, p.Delivery)
+		}
 		return err
 	}
 	o.markProcessed(ctx, ev)
 	return nil
 }
 
+// stopProcessing gives up an event whose handling the worker's own
+// shutdown interrupted, so that it is handed out again at the next
+// reconcile pass. It runs detached from ctx, which is already cancelled. A
+// failure is only logged: the event is then handed out a grace after its
+// start, as after a crash.
+func (o *Orchestrator) stopProcessing(ctx context.Context, ev domain.IncomingEvent, delivery int) {
+	if ev.ID == "" {
+		return
+	}
+	sctx, cancel := detached(ctx)
+	defer cancel()
+	log := o.log.With(slog.String("channel", ev.Channel.String()), slog.String("event_id", ev.ID),
+		slog.Int("delivery", delivery))
+	if err := o.inbox.StopProcessing(sctx, ev.Channel, ev.ID, delivery); err != nil {
+		log.Warn("cannot give up an interrupted event; it is handed out again after the grace", slog.Any("error", err))
+		return
+	}
+	log.Info("handling interrupted by shutdown; event given up for another worker")
+}
+
 // markProcessed records that ev needs no more processing. It runs detached
-// from ctx: the event was handled, and losing the mark to a cancellation
-// would let the reconciler hand it out and process it a second time. A
-// failure is logged, not returned, for the same reason: a redelivery now
-// would repeat the replies just as surely as the reconciler will.
+// from ctx, bounded by incomingMarkTimeout: the event was handled, and
+// losing the mark to a cancellation would let the reconciler hand it out
+// and process it a second time. A failure is logged, not returned, for the
+// same reason: a redelivery now would repeat the replies just as surely as
+// the reconciler will.
 func (o *Orchestrator) markProcessed(ctx context.Context, ev domain.IncomingEvent) {
 	if ev.ID == "" {
 		return
 	}
-	mctx, cancel := detached(ctx)
+	mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), incomingMarkTimeout(o.cfg.IncomingGrace))
 	defer cancel()
 	if err := o.inbox.MarkProcessed(mctx, ev.Channel, ev.ID, o.clock.Now()); err != nil {
 		o.log.Error("cannot mark event processed; the reconciler will process it again",
@@ -436,10 +527,13 @@ func (o *Orchestrator) onAdvance(ctx context.Context, msg ports.BusMessage) erro
 // events that could not be published are released, so a full bus does not
 // use up their deliveries.
 //
-// A copy handed out again never makes an event processed twice: a worker
-// drops a copy of an event that is already processed, and the handling of
-// an event ends before the grace after which the reconciler may hand it out
-// again (see onIncoming).
+// Every copy carries the number of its hand-out (InboxEntry.Deliveries). A
+// copy handed out again never makes an event handled twice: a worker drops a
+// copy of an event that is processed or that another copy is handling, and
+// the handling of a copy ends before the grace after which the reconciler
+// may hand the event out again (see onIncoming and incomingSafetyMargin).
+// An event a worker gave up at shutdown (StopProcessing) is handed out at
+// the next pass.
 func (o *Orchestrator) Reconcile(ctx context.Context) (int, error) {
 	ids, err := o.tasks.ListNeedingAttention(ctx, o.clock.Now(), o.cfg.ReconcileGrace, o.cfg.ReconcileBatch)
 	if err != nil {
@@ -472,7 +566,7 @@ func (o *Orchestrator) reconcileEvents(ctx context.Context) (int, error) {
 			}
 			continue
 		}
-		if err := o.publishIncoming(ctx, e.Event); err != nil {
+		if err := o.publishIncoming(ctx, e.Event, e.Deliveries); err != nil {
 			errs = append(errs, fmt.Errorf("re-publish event %s: %w", e.Event.ID, err))
 			if err := o.releaseEvents(ctx, entries[i:]); err != nil {
 				errs = append(errs, err)

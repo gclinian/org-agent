@@ -41,7 +41,16 @@ type inboxRecord struct {
 	handedOutAt time.Time
 	processedAt *time.Time
 	deliveries  int
+	// startedAt is when the copy numbered startedDelivery started; nil when
+	// no copy has started or the started copy stopped.
+	startedAt       *time.Time
+	startedDelivery int
 }
+
+// dueNow is the hand-out time of an event that must be handed out by the
+// next ClaimStale whatever its staleAfter (StopProcessing, Release). It is
+// before every real hand-out, so such events also come first.
+var dueNow = time.Unix(0, 0).UTC()
 
 var _ ports.EventInbox = (*EventInbox)(nil)
 
@@ -86,8 +95,10 @@ func (b *EventInbox) MarkProcessed(ctx context.Context, channel domain.ChannelTy
 	return nil
 }
 
-// StartProcessing implements ports.EventInbox.
-func (b *EventInbox) StartProcessing(ctx context.Context, channel domain.ChannelType, eventID string, now time.Time) (bool, error) {
+// StartProcessing implements ports.EventInbox. The check and the mark
+// happen under the inbox lock, so they are one step with respect to every
+// other method.
+func (b *EventInbox) StartProcessing(ctx context.Context, channel domain.ChannelType, eventID string, delivery int, now time.Time, busyFor time.Duration) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -100,13 +111,39 @@ func (b *EventInbox) StartProcessing(ctx context.Context, channel domain.Channel
 	if r.processedAt != nil {
 		return false, nil
 	}
+	// Another copy is busy while it started less than busyFor ago (a start
+	// mark in the future, from a replica whose clock runs ahead, is busy too).
+	if r.startedAt != nil && r.startedDelivery != delivery && r.startedAt.After(now.Add(-busyFor)) {
+		return false, nil
+	}
+	started := now
+	r.startedAt, r.startedDelivery = &started, delivery
 	r.handedOutAt = now
 	return true, nil
 }
 
-// Release implements ports.EventInbox. The event becomes due at once
-// because its hand-out time is moved back to when it was received, which
-// is never later than the hand-out ClaimStale replaced.
+// StopProcessing implements ports.EventInbox. The event becomes due at once
+// by moving its hand-out time to dueNow.
+func (b *EventInbox) StopProcessing(ctx context.Context, channel domain.ChannelType, eventID string, delivery int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	r, ok := b.records[keyOf(channel, eventID)]
+	if !ok || r.processedAt != nil || r.startedAt == nil || r.startedDelivery != delivery {
+		return nil
+	}
+	r.startedAt, r.startedDelivery = nil, 0
+	r.handedOutAt = dueNow
+	return nil
+}
+
+// Release implements ports.EventInbox. The event becomes due at once by
+// moving its hand-out time to dueNow (its receive time is not enough: an
+// event stopped right after it was received is claimed long before that is
+// stale). The start mark is kept: Release only undoes a claim, and a copy
+// that started earlier may still be running.
 func (b *EventInbox) Release(ctx context.Context, channel domain.ChannelType, eventID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -118,13 +155,18 @@ func (b *EventInbox) Release(ctx context.Context, channel domain.ChannelType, ev
 		return nil
 	}
 	r.deliveries = max(r.deliveries-1, 1)
-	r.handedOutAt = r.receivedAt
+	r.handedOutAt = dueNow
 	return nil
 }
 
 // ClaimStale implements ports.EventInbox. "Oldest first" means the least
-// recently handed out first, ties broken by receive time and then by
+// recently handed out first (stopped and released events, at dueNow, come
+// before every stale one), ties broken by receive time and then by
 // (channel, event id). A limit of zero or less means no limit.
+//
+// A claim leaves the start mark alone: it hands out a new copy, but the
+// copy that started may still be running, and StartProcessing must keep
+// refusing other copies until that one has been busy for busyFor.
 func (b *EventInbox) ClaimStale(ctx context.Context, now time.Time, staleAfter time.Duration, limit int) ([]ports.InboxEntry, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

@@ -306,6 +306,8 @@ func TestVoiceSetupIsLoggedAndBadSetupsWarned(t *testing.T) {
 		{"chat with a transcription model", llmConfig(gemini, "", config.STTModeChat, "gpt-transcribe"), "chat", []string{"transcription-only model"}, ""},
 		{"gemini model through a proxy's transcriptions", llmConfig(litellm, "", config.STTModeTranscriptions, "gemini-3.5-flash-lite"), "transcriptions", []string{"LiteLLM"}, ""},
 		{"native gemini through a proxy", llmConfig(litellm, "", config.STTModeGemini, "gemini-3.5-flash-lite"), "gemini", nil, "native generateContent"},
+		{"native gemini sent to openai", llmConfig(openai, "", config.STTModeGemini, "gemini-3.5-flash-lite"), "gemini", []string{"voice messages will fail"}, ""},
+		{"native gemini sent to azure openai", llmConfig("https://team.openai.azure.com/openai/v1", "", config.STTModeGemini, "gemini-3.5-flash-lite"), "gemini", []string{"voice messages will fail"}, ""},
 		{"gemini chat, openai speech", llmConfig(gemini, openai, config.STTModeAuto, "gpt-transcribe"), "transcriptions", nil, ""},
 		{"no speech model", llmConfig(openai, "", config.STTModeAuto, ""), "off", []string{"STT_MODEL is empty"}, ""},
 		{"speech switched off", llmConfig(openai, "", config.STTModeOff, "gpt-transcribe"), "off", nil, "STT_MODE=off"},
@@ -411,5 +413,82 @@ func TestLLMClientConfigPassesEverySetting(t *testing.T) {
 	}
 	if bodies[0]["reasoning_effort"] != "none" {
 		t.Fatalf("chat body reasoning_effort = %v, want none", bodies[0]["reasoning_effort"])
+	}
+}
+
+// TestReasoningModelWithoutEffortNoneIsWarned: an OpenAI GPT-6 model calls
+// tools over Chat Completions only with reasoning_effort none; the server
+// says so at startup, like preflight does.
+func TestReasoningModelWithoutEffortNoneIsWarned(t *testing.T) {
+	cases := []struct {
+		name, base, model, effort string
+		warn                      bool
+	}{
+		{"gpt-6 without effort", "https://api.openai.com/v1", "gpt-6-luna", "", true},
+		{"gpt-6 with low effort", "https://api.openai.com/v1", "gpt-6-luna", "low", true},
+		{"gpt-6 through a proxy", "http://litellm:4000/v1", "gpt-6-luna", "", true},
+		{"gpt-6 with effort none", "https://api.openai.com/v1", "gpt-6-luna", "none", false},
+		{"gpt-4o-mini", "https://api.openai.com/v1", "gpt-4o-mini", "", false},
+		{"gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.5-flash-lite", "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			cfg := config.LLMConfig{Provider: config.LLMOpenAI, BaseURL: c.base, APIKey: "k", Model: c.model, ReasoningEffort: c.effort}
+			logModelSetup(slog.New(slog.NewTextHandler(&buf, nil)), cfg)
+			got := strings.Contains(buf.String(), "level=WARN") && strings.Contains(buf.String(), "LLM_REASONING_EFFORT=none")
+			if got != c.warn {
+				t.Errorf("warned = %v, want %v; log:\n%s", got, c.warn, buf.String())
+			}
+		})
+	}
+	var buf bytes.Buffer
+	logModelSetup(slog.New(slog.NewTextHandler(&buf, nil)), config.LLMConfig{Provider: config.LLMMock})
+	if buf.Len() != 0 {
+		t.Errorf("mock provider: %s", buf.String())
+	}
+}
+
+// TestTokenlessMockChannelOffLoopbackIsWarned: without MOCK_CHANNEL_TOKEN
+// the mock endpoints let anyone act as any employee; the server warns unless
+// it listens on loopback only.
+func TestTokenlessMockChannelOffLoopbackIsWarned(t *testing.T) {
+	cases := []struct {
+		addr, token, published string
+		warn                   bool
+	}{
+		{":8080", "", "", true},
+		{"0.0.0.0:8080", "", "", true},
+		{"[::]:8080", "", "", true},
+		{"192.168.0.10:8080", "", "", true},
+		{"devbox.local:8080", "", "", true},
+		{"127.0.0.1:8080", "", "", false},
+		{"[::1]:8080", "", "", false},
+		{"localhost:8080", "", "", false},
+		{":8080", "a-long-enough-mock-token", "", false},
+		// docker compose: the container listens on every interface, and the
+		// host publishes the port where APP_BIND says.
+		{":8080", "", "127.0.0.1", false},
+		{":8080", "", "::1", false},
+		{":8080", "", "0.0.0.0", true},
+		{":8080", "", "192.168.0.10", true},
+	}
+	for _, c := range cases {
+		t.Run(c.addr+"/"+c.token+"/"+c.published, func(t *testing.T) {
+			var buf bytes.Buffer
+			cfg := config.Config{HTTPAddr: c.addr, PublishedBind: c.published}
+			cfg.Mock.Enabled, cfg.Mock.Token = true, c.token
+			if _, _, err := newChannels(cfg, mockllm.NewBrain(), memory.NewEmployeeRepository(), ports.SystemClock{}, nil, nil,
+				slog.New(slog.NewTextHandler(&buf, nil))); err != nil {
+				t.Fatal(err)
+			}
+			got := strings.Contains(buf.String(), "anyone who can reach the port")
+			if got != c.warn {
+				t.Errorf("warned = %v, want %v; log:\n%s", got, c.warn, buf.String())
+			}
+			if got && !strings.Contains(buf.String(), "level=WARN msg=\"mock channel") {
+				t.Errorf("not a WARN line:\n%s", buf.String())
+			}
+		})
 	}
 }

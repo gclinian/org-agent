@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -745,5 +748,104 @@ func TestConfigSummaryWarnsAboutGPT6WithoutNoneEffort(t *testing.T) {
 	cfg.LLM = config.LLMConfig{Provider: config.LLMOpenAI, BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", Model: "gemini-3.6-flash"}
 	if r := checkConfig(cfg, nil); r.Status != Pass {
 		t.Errorf("gemini: %+v", r)
+	}
+}
+
+// TestRejectedAPIKeyOn400GetsTheKeyHint: Google answers a wrong API key
+// with HTTP 400 (INVALID_ARGUMENT, API_KEY_INVALID), not 401; the hint
+// points at the key, not at the model or the audio.
+func TestRejectedAPIKeyOn400GetsTheKeyHint(t *testing.T) {
+	cfg := config.LLMConfig{
+		BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", Model: "gemini-3.5-flash-lite",
+		STTModel: "gemini-3.5-flash-lite",
+	}
+	for _, apiErr := range []*llm.APIError{
+		{StatusCode: 400, Type: "INVALID_ARGUMENT", Message: "API key not valid. Please pass a valid API key."},
+		{StatusCode: 400, Body: `{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}`},
+	} {
+		llmHint := strings.Join(llmHints(cfg, stageFirst, apiErr, false), "\n")
+		if !strings.Contains(llmHint, "LLM_API_KEY") || strings.Contains(llmHint, "LLM_TEMPERATURE") {
+			t.Errorf("chat hints for %+v = %q, want the LLM_API_KEY hint", apiErr, llmHint)
+		}
+		sttHint := strings.Join(sttHints(cfg, config.STTModeGemini, fmt.Errorf("transcribe: %w", apiErr)), "\n")
+		if !strings.Contains(sttHint, "STT_API_KEY") || strings.Contains(sttHint, "M4A") {
+			t.Errorf("speech hints for %+v = %q, want the STT_API_KEY hint", apiErr, sttHint)
+		}
+	}
+	// Another 400 keeps the parameter hints.
+	other := &llm.APIError{StatusCode: 400, Message: "Unsupported value: 'temperature'"}
+	cfg.Temperature = new(float64)
+	if h := strings.Join(llmHints(cfg, stageFirst, other, false), "\n"); strings.Contains(h, "LLM_API_KEY") || !strings.Contains(h, "LLM_TEMPERATURE") {
+		t.Errorf("hints for a parameter 400 = %q", h)
+	}
+}
+
+// TestProviderAndLINEErrorsDoNotPrintSecrets: a provider or proxy whose
+// error message repeats the key it was sent, a LINE error that repeats the
+// token, and a base URL with a password: the printed report masks every
+// configured secret.
+func TestProviderAndLINEErrorsDoNotPrintSecrets(t *testing.T) {
+	const (
+		llmKey  = "sk-SECRET-test-0123456789abcdefghij"
+		sttKey  = "sk-STT-SECRET-zzz-9876543210"
+		token   = "line-access-token-0123456789"
+		secret  = "line-channel-secret-abcdef"
+		mockTok = "mock-token-0123456789abcd"
+		proxyPW = "s3cr3tpass-proxy"
+	)
+	f := newFakeLLM(t, func(int, map[string]any) (int, string) {
+		return 401, errorReply("Incorrect API key provided: " + llmKey + " (mock " + mockTok + ")")
+	}, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(401)
+		_, _ = io.WriteString(w, errorReply("Incorrect API key provided: Bearer "+sttKey))
+	})
+	lineCfg := fakeLINE(t, map[string]func() (int, string){
+		"/v2/bot/info": func() (int, string) {
+			return 401, `{"message":"Authentication failed. token ` + token + ` secret ` + secret + `"}`
+		},
+	})
+	u, _ := url.Parse(f.srv.URL + "/v1")
+	u.User = url.UserPassword("team", proxyPW)
+	cfg := config.Config{
+		Location: time.UTC,
+		Storage:  config.StorageConfig{Driver: config.StorageMemory},
+		LLM: config.LLMConfig{
+			Provider: config.LLMOpenAI, BaseURL: u.String(), APIKey: llmKey, STTAPIKey: sttKey, Model: "m",
+			Timeout: 5 * time.Second, STTModel: "gpt-transcribe", STTMode: config.STTModeAuto,
+		},
+		LINE: config.LINEConfig{ChannelSecret: secret, ChannelAccessToken: token},
+		Mock: config.MockChannelConfig{Enabled: true, Token: mockTok},
+	}
+	c := &Checker{Config: cfg, LINE: lineAdapter(t, lineCfg), Storage: fakeStorage(pass("資料庫", "ok"))}
+	var out bytes.Buffer
+	c.Run(context.Background(), &out)
+	text := out.String()
+	for _, s := range []string{llmKey, sttKey, token, secret, mockTok, proxyPW} {
+		if strings.Contains(text, s) {
+			t.Errorf("output leaks %q:\n%s", s, text)
+		}
+	}
+	if !strings.Contains(text, "sk-…ghij") {
+		t.Errorf("the provider's message lost its masked key:\n%s", text)
+	}
+
+	// A secret that clip cut off at the end of a message is masked too.
+	r := newRedactor(cfg)
+	if got := r.text(clip("HTTP 401：key "+llmKey, 20)); strings.Contains(got, llmKey[:6]) {
+		t.Errorf("clipped secret printed: %q", got)
+	}
+	if got := maskSecret("short"); got != "****" {
+		t.Errorf("short secret masked as %q", got)
+	}
+}
+
+// TestUnreachableProviderHintHidesTheURLPassword: the hint for an
+// unreachable LLM_BASE_URL shows the URL without its password.
+func TestUnreachableProviderHintHidesTheURLPassword(t *testing.T) {
+	cfg := config.LLMConfig{BaseURL: "https://team:s3cr3tpass@litellm.example.com/v1"}
+	h := strings.Join(llmHints(cfg, stageFirst, errors.New("dial tcp: no such host"), false), "\n")
+	if strings.Contains(h, "s3cr3tpass") || !strings.Contains(h, "litellm.example.com") {
+		t.Errorf("hint = %q", h)
 	}
 }

@@ -324,7 +324,7 @@ func TestUndeliverableCardFailsTheTaskAfterTheTimeout(t *testing.T) {
 
 // ---- approved actions that cannot run --------------------------------------------
 
-const slotTaken = "會議時段 12/16（三）14:00–15:00 與行事曆上的「週會」12/16（三）13:30–14:30 時間重疊，無法建立會議，請改選其他時段。"
+const slotTaken = "會議時段 12/16（三）14:00–15:00 與行事曆上的「週會」12/16（三）13:30–14:30 時間重疊，無法建立會議。"
 
 func TestRejectedFirstActionLeadsToARedraft(t *testing.T) {
 	h := newHarness(t)
@@ -343,14 +343,23 @@ func TestRejectedFirstActionLeadsToARedraft(t *testing.T) {
 		t.Fatalf("task = %s r%d delivered r%d", got.Status, got.Revision, got.CardDeliveredRevision)
 	}
 	fb, _ := got.LatestFeedback()
-	if fb.Revision != 1 || !fb.FromSystem() || !strings.Contains(fb.Text, slotTaken) {
+	if fb.Revision != 1 || !fb.FromSystem() || fb.Text != "核准後執行時發現原方案無法執行："+slotTaken {
 		t.Fatalf("feedback = %+v", fb)
 	}
 	card := h.lastCard(xiaoming)
 	if card.Revision != 2 || !card.RevisionNoteFromSystem || !strings.Contains(card.RevisionNote, slotTaken) {
 		t.Fatalf("new card = %+v", card)
 	}
-	mustContain(t, strings.Join(h.texts(xiaoming), "\n"), "無法照原方案執行", slotTaken, "新的審批卡片")
+	if text := card.PlainText(); !strings.Contains(text, "系統通知：核准後執行時發現原方案無法執行："+slotTaken) {
+		t.Fatalf("card text:\n%s", text)
+	}
+	notice := strings.Join(h.texts(xiaoming), "\n")
+	mustContain(t, notice, "無法照原方案執行", slotTaken, "新的審批卡片")
+	for _, s := range []string{card.RevisionNote, notice} {
+		if strings.Contains(s, "請重新查詢") || strings.Contains(s, "請改選") {
+			t.Errorf("text shown to the assignee carries instructions for the agent: %q", s)
+		}
+	}
 	calls, effects := h.tools.snapshot()
 	if len(calls) != 1 || len(effects) != 0 {
 		t.Fatalf("tool calls %d effects %v: a rejected action must not be retried or take effect", len(calls), effects)
@@ -516,5 +525,25 @@ func TestDraftTimeoutLeavesAMarginInsideTheLease(t *testing.T) {
 	})
 	if err := h.o.AdvanceTask(h.ctx, id); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A tool explanation that still ends in a request to the caller (an older
+// tool, or another one) is shown as the fact alone.
+func TestActionRejectedTextsStateTheProblemOnly(t *testing.T) {
+	old := "會議時段 12/16（三）14:00–15:00 已經開始或已過，無法建立會議，請改選其他時段。"
+	want := "會議時段 12/16（三）14:00–15:00 已經開始或已過，無法建立會議。"
+	if got := msgActionRejectedFeedback(old); got != "核准後執行時發現原方案無法執行："+want {
+		t.Errorf("feedback = %q", got)
+	}
+	task := domain.Task{ID: "0123456789abcdef", Title: "約大安科技開會"}
+	if got := msgActionRejected(task, old); !strings.Contains(got, want) || strings.Contains(got, "請改選") {
+		t.Errorf("assignee notice = %q", got)
+	}
+	if got := msgActionRejectedFeedback(slotTaken); got != "核准後執行時發現原方案無法執行："+slotTaken {
+		t.Errorf("feedback = %q", got)
+	}
+	if got := statedProblem("時段已滿"); got != "時段已滿。" {
+		t.Errorf("statedProblem = %q", got)
 	}
 }

@@ -2,11 +2,13 @@ package service
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/gclinian/org-agent/internal/domain"
+	"github.com/gclinian/org-agent/internal/ports"
 )
 
 // ---- giving up a delivery -----------------------------------------------------------
@@ -203,5 +205,124 @@ func TestClosureClaimedElsewhereIsLeftAlone(t *testing.T) {
 	}
 	if n := len(h.reports(boss)); n != 1 {
 		t.Fatalf("reports = %d after the closure was notified", n)
+	}
+}
+
+// A card push that reached the assignee but reported an error comes back
+// only after the assignee approved and another worker started closing the
+// task. The late failure belongs to a revision the task has left: it is
+// dropped without a retry, records no failure, and leaves the closing
+// worker's claim alone, so the closing messages go out once.
+func TestLateCardFailureLeavesTheClosureAlone(t *testing.T) {
+	h := newHarness(t)
+	id := h.toApproval()
+	cardSnap := h.task(id) // worker A read this and pushed the card
+	f := h.flaky()
+	gate := &gateAdapter{flakyAdapter: f, entered: make(chan struct{}), release: make(chan struct{})}
+	h.channels.remove(domain.ChannelMock)
+	if err := h.channels.Register(gate); err != nil {
+		t.Fatal(err)
+	}
+
+	// The card arrived; the assignee approves. Worker B executes and starts
+	// sending the closing report (held at the gate).
+	h.click(xiaoming, action(t, h.lastCard(xiaoming), domain.ActionApprove))
+	bDone := make(chan []error, 1)
+	go func() { bDone <- h.drainErrs() }()
+	<-gate.entered
+
+	// Worker A's card push now returns its error.
+	f.setFail(xiaoming, 1)
+	if err := h.o.deliverCard(h.ctx, cardSnap); err != nil {
+		t.Fatalf("late card failure returned for a retry: %v", err)
+	}
+	got := h.task(id)
+	if got.ClosureClaimedUntil == nil || got.DeliveryFailures != 0 || got.DeliveryFailedSince != nil {
+		t.Fatalf("after the late card failure: claim %v, failures %d since %v",
+			got.ClosureClaimedUntil, got.DeliveryFailures, got.DeliveryFailedSince)
+	}
+	// A reconciler nudge meanwhile finds the closure taken.
+	if err := h.o.AdvanceTask(h.ctx, id); err != nil {
+		t.Fatalf("advance while B closes: %v", err)
+	}
+	close(gate.release)
+	if errs := <-bDone; len(errs) > 0 {
+		t.Fatalf("worker B: %v", errs)
+	}
+
+	if n := len(h.reports(boss)); n != 1 {
+		t.Errorf("closing reports to the boss = %d, want 1", n)
+	}
+	if n := closingNotices(h); n != 1 {
+		t.Errorf("closing notices = %d, want 1", n)
+	}
+	if n := countOf(h.eventTypes(id), domain.TaskEventNotified); n != 1 {
+		t.Errorf("task.notified events = %d, want 1", n)
+	}
+}
+
+// failingReports fails BuildReport the given number of times.
+type failingReports struct {
+	*fakeSupervisor
+	mu   sync.Mutex
+	left int
+}
+
+func (f *failingReports) BuildReport(ctx context.Context, in ports.ReportInput) (domain.TaskReport, error) {
+	f.mu.Lock()
+	fail := f.left > 0
+	if fail {
+		f.left--
+	}
+	f.mu.Unlock()
+	if fail {
+		return domain.TaskReport{}, errTest
+	}
+	return f.fakeSupervisor.BuildReport(ctx, in)
+}
+
+// A closing attempt that fails before anything was sent gives its claim
+// back: the next attempt sends at once instead of waiting for the hold.
+func TestFailedClosingAttemptReleasesItsClaim(t *testing.T) {
+	h := newHarness(t)
+	id := h.toApproval()
+	h.o.supervisor = &failingReports{fakeSupervisor: h.sup, left: 1}
+	h.click(xiaoming, action(t, h.lastCard(xiaoming), domain.ActionApprove))
+	if errs := h.drainErrs(); len(errs) != 1 || !errors.Is(errs[0], errTest) {
+		t.Fatalf("handler errors = %v, want the report failure", errs)
+	}
+	got := h.task(id)
+	if got.Status != domain.StatusCompleted || got.ClosureClaimedUntil != nil {
+		t.Fatalf("after the failed attempt: %s, claim %v", got.Status, got.ClosureClaimedUntil)
+	}
+	if err := h.o.AdvanceTask(h.ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(h.reports(boss)); n != 1 || closingNotices(h) != 1 || h.task(id).ClosureNotifiedAt == nil {
+		t.Fatalf("reports %d, notices %d after the retry", n, closingNotices(h))
+	}
+}
+
+// A closer whose claim expired and was taken over does not release its
+// successor's claim when it fails.
+func TestExpiredCloserDoesNotReleaseTheSuccessorsClaim(t *testing.T) {
+	h := newHarness(t)
+	id := h.toApproval()
+	f := h.flaky()
+	f.setFail(boss, 1)
+	h.click(xiaoming, action(t, h.lastCard(xiaoming), domain.ActionApprove))
+	h.drainErrs() // the report failed; the task is COMPLETED and unclaimed
+	first, err := h.store.Tasks.ClaimClosure(h.ctx, id, h.clock.Now(), closureHold)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.clock.Advance(closureHold + time.Second)
+	second, err := h.store.Tasks.ClaimClosure(h.ctx, id, h.clock.Now(), closureHold)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.o.releaseClosure(h.ctx, first)
+	if got := h.task(id).ClosureClaimedUntil; got == nil || !got.Equal(*second.ClosureClaimedUntil) {
+		t.Fatalf("claim after the old closer's release = %v, want %v", got, second.ClosureClaimedUntil)
 	}
 }

@@ -41,6 +41,37 @@ type outboxMessage struct {
 	// notice); a re-sent message carries the same key.
 	IdempotencyKey string    `json:"idempotency_key"`
 	SentAt         time.Time `json:"sent_at"`
+	// Card and Report are the structured content of an approval card and
+	// a task report; only the fields the CLI checks are decoded.
+	Card   *outboxCard   `json:"card"`
+	Report *outboxReport `json:"report"`
+}
+
+// meetingSlot is a proposed or scheduled meeting.
+type meetingSlot struct {
+	Title string    `json:"title"`
+	Start time.Time `json:"start"`
+	End   time.Time `json:"end"`
+}
+
+// outboxCard is the part of an approval card the CLI checks.
+type outboxCard struct {
+	Meeting *meetingSlot `json:"meeting"`
+}
+
+// outboxReport is the part of a task report the CLI checks.
+type outboxReport struct {
+	Status   string       `json:"status"`
+	Meeting  *meetingSlot `json:"meeting"`
+	Outcomes []string     `json:"outcomes"`
+}
+
+// proposedMeeting returns the meeting slot an approval card proposes, or nil.
+func (m outboxMessage) proposedMeeting() *meetingSlot {
+	if m.Card == nil {
+		return nil
+	}
+	return m.Card.Meeting
 }
 
 func (m outboxMessage) action(kind string) (outboxAction, bool) {

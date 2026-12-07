@@ -133,9 +133,10 @@ func (c *Checker) Run(ctx context.Context, out io.Writer) Report {
 		log = slog.New(slog.DiscardHandler)
 	}
 	var rep Report
+	redact := newRedactor(c.Config)
 	emit := func(rs ...Result) {
 		for _, r := range rs {
-			printResult(out, r)
+			printResult(out, redact.result(r))
 			switch r.Status {
 			case Pass:
 				rep.Passed++

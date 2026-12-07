@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -46,12 +48,18 @@ type Options struct {
 	Clock ports.Clock
 	LLM   ports.LLMProvider
 
-	// WrapBus and WrapChannel let tests interpose on the event bus the
-	// orchestrator publishes to and on every channel adapter (to lose a
-	// message or fail a delivery on purpose). The orchestrator still
-	// subscribes to the real bus. Production leaves them nil.
+	// WrapBus, WrapChannel and WrapInbox let tests interpose on the event
+	// bus the orchestrator publishes to, on every channel adapter and on the
+	// event inbox (to lose a message or fail a delivery on purpose, or to
+	// observe the inbox bookkeeping). The orchestrator still subscribes to
+	// the real bus. Production leaves them nil.
 	WrapBus     func(ports.EventBus) ports.EventBus
 	WrapChannel func(ports.ChannelAdapter) ports.ChannelAdapter
+	WrapInbox   func(ports.EventInbox) ports.EventInbox
+	// ConfigureLINE adjusts the LINE adapter's configuration before it is
+	// built (tests point it at a fake Messaging API). Production leaves it
+	// nil.
+	ConfigureLINE func(*line.Config)
 }
 
 // App is the wired service. Create it with New, then Start it, serve
@@ -137,9 +145,10 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		}
 	}
 
+	logModelSetup(log, cfg.LLM)
 	logVoiceSetup(log, cfg.LLM, model)
 
-	channels, mockAdapter, err := newChannels(cfg, model, st.employees, clock, opts.WrapChannel, log)
+	channels, mockAdapter, err := newChannels(cfg, model, st.employees, clock, opts.WrapChannel, opts.ConfigureLINE, log)
 	if err != nil {
 		return nil, err
 	}
@@ -186,13 +195,17 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		slog.Duration("bus_handler_timeout", busHandlerTimeout(cfg.Workflow.TaskLease, grace)),
 		slog.Duration("reconcile_interval", cfg.Workflow.ReconcileInterval),
 		slog.Duration("shutdown_timeout", cfg.ShutdownTimeout))
+	inbox := st.inbox
+	if opts.WrapInbox != nil {
+		inbox = opts.WrapInbox(inbox)
+	}
 	orchestrator, err := service.New(service.Config{
 		Lease:          cfg.Workflow.TaskLease,
 		MaxAttempts:    cfg.Workflow.TaskMaxAttempts,
 		ReconcileGrace: cfg.Workflow.ReconcileInterval,
 		IncomingGrace:  grace,
 	}, service.Deps{
-		Tasks: st.tasks, Employees: st.employees, Inbox: st.inbox, Conversations: st.convos,
+		Tasks: st.tasks, Employees: st.employees, Inbox: inbox, Conversations: st.convos,
 		Channels: channels, Bus: publishTo,
 		Supervisor: supervisor, Employee: employee, Tools: toolRegistry,
 		Clock: clock, Logger: log.With("component", "orchestrator"),
@@ -575,7 +588,7 @@ func LLMClientConfig(cfg config.LLMConfig, log *slog.Logger) llm.Config {
 // through wrap when it is set (tests). Supporting another platform is one
 // more block here plus its adapter package.
 func newChannels(cfg config.Config, model ports.LLMProvider, employees ports.EmployeeRepository, clock ports.Clock,
-	wrap func(ports.ChannelAdapter) ports.ChannelAdapter, log *slog.Logger,
+	wrap func(ports.ChannelAdapter) ports.ChannelAdapter, configureLINE func(*line.Config), log *slog.Logger,
 ) (ports.ChannelRegistry, *mock.Adapter, error) {
 	registry, err := channel.NewRegistry()
 	if err != nil {
@@ -590,7 +603,11 @@ func newChannels(cfg config.Config, model ports.LLMProvider, employees ports.Emp
 
 	var enabled []string
 	if cfg.LINE.Enabled() {
-		adapter, err := line.New(lineConfig(cfg, model, employees, clock, log))
+		lineCfg := lineConfig(cfg, model, employees, clock, log)
+		if configureLINE != nil {
+			configureLINE(&lineCfg)
+		}
+		adapter, err := line.New(lineCfg)
 		if err != nil {
 			return nil, nil, fmt.Errorf("line adapter: %w", err)
 		}
@@ -612,7 +629,17 @@ func newChannels(cfg config.Config, model ports.LLMProvider, employees ports.Emp
 		}
 		enabled = append(enabled, domain.ChannelMock.String())
 		if cfg.Mock.Token == "" {
-			log.Warn("mock channel is enabled without MOCK_CHANNEL_TOKEN: anyone who can reach this server can act as any employee")
+			switch {
+			case loopbackAddr(cfg.HTTPAddr):
+				log.Info("mock channel is enabled without MOCK_CHANNEL_TOKEN; the server listens on loopback only, so only this machine can use it",
+					slog.String("http_addr", cfg.HTTPAddr))
+			case loopbackHost(cfg.PublishedBind):
+				log.Info("mock channel is enabled without MOCK_CHANNEL_TOKEN; the port is published on loopback only (APP_BIND), so only this machine can use it",
+					slog.String("http_addr", cfg.HTTPAddr), slog.String("app_bind", cfg.PublishedBind))
+			default:
+				log.Warn("mock channel is enabled without MOCK_CHANNEL_TOKEN and HTTP_ADDR is not a loopback address: anyone who can reach the port can act as any employee; listen on loopback (HTTP_ADDR=127.0.0.1:8080), publish the port on loopback only (docker compose does unless APP_BIND says otherwise), or set MOCK_CHANNEL_TOKEN",
+					slog.String("http_addr", cfg.HTTPAddr), slog.String("app_bind", cfg.PublishedBind))
+			}
 		}
 	}
 	log.Info("channels enabled",
@@ -621,6 +648,29 @@ func newChannels(cfg config.Config, model ports.LLMProvider, employees ports.Emp
 		slog.Bool("mock_channel", cfg.Mock.Enabled),
 		slog.Bool("mock_channel_token_protected", cfg.Mock.Enabled && cfg.Mock.Token != ""))
 	return registry, mockAdapter, nil
+}
+
+// loopbackAddr reports whether the listen address addr (HTTP_ADDR) accepts
+// connections from this machine only: its host is "localhost" or a loopback
+// IP. An empty host (":8080") listens on every interface; a host name other
+// than localhost is not resolved and counts as reachable from outside.
+func loopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	return loopbackHost(host)
+}
+
+// loopbackHost reports whether host is "localhost" or a loopback IP. It is
+// also how APP_BIND (the interface docker compose publishes the port on) is
+// judged; an empty host is not loopback.
+func loopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // lineConfig is the LINE adapter's configuration. Its KnownSender keeps

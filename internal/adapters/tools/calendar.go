@@ -458,12 +458,12 @@ func (t *calendarCreateMeeting) checkSlot(p domain.MeetingProposal, existing []d
 	when := domain.FormatTimeRange(p.Start.In(t.loc), p.End.In(t.loc))
 	if now := t.clock.Now(); !p.Start.After(now) {
 		now = now.In(t.loc)
-		return ports.NewToolArgumentError(name, "會議時段 %s 已經開始或已過（現在是 %s%s），無法建立會議，請改選之後的時段。",
+		return ports.NewToolArgumentError(name, "會議時段 %s 已經開始或已過（現在是 %s%s），無法建立會議。",
 			when, formatDay(now), now.Format("15:04"))
 	}
 	for _, e := range existing {
 		if slot.Overlaps(domain.TimeSlot{Start: e.Start, End: e.End}) {
-			return ports.NewToolArgumentError(name, "會議時段 %s 與行事曆上的「%s」%s 時間重疊，無法建立會議，請改選其他時段。",
+			return ports.NewToolArgumentError(name, "會議時段 %s 與行事曆上的「%s」%s 時間重疊，無法建立會議。",
 				when, e.Title, domain.FormatTimeRange(e.Start.In(t.loc), e.End.In(t.loc)))
 		}
 	}

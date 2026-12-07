@@ -77,19 +77,57 @@ func TestExplicitFeedbackIsAlwaysFeedback(t *testing.T) {
 	}
 }
 
-// Explicit feedback from someone no task waits on is handled as usual.
+// Explicit feedback (and the empty fill-in) from someone no task waits on
+// is never planned as an instruction: they are told that nothing waits for
+// their feedback, with the task being redrafted or the cards waiting for
+// their approval.
 func TestExplicitFeedbackWithoutAWaitingTask(t *testing.T) {
 	h := newHarness(t)
 	h.sayAsFeedback(boss, demoRequest)
-	if len(h.bossTasks()) != 1 {
-		t.Fatal("the text was not dispatched")
+	if n := len(h.sup.planCalls()); n != 0 || len(h.bossTasks()) != 0 {
+		t.Fatalf("explicit feedback was planned: plan calls %d, tasks %d", n, len(h.bossTasks()))
+	}
+	if got := h.lastText(boss); got != msgNoFeedbackAwaited(nil) {
+		t.Fatalf("answer = %q", got)
+	}
+
+	// 張美玲 has a card waiting (version 2 is current) and types feedback
+	// in the box the reject button of an outdated card opened.
+	card := meilingRejected(h)
+	h.say(demodata.MockMeiling, demoFeedback)
+	h.drain()
+	if got := h.task(card.TaskID); got.Status != domain.StatusWaitingApproval || got.Revision != 2 {
+		t.Fatalf("setup: %s r%d", got.Status, got.Revision)
+	}
+	plans := len(h.sup.planCalls())
+	h.sayAsFeedback(demodata.MockMeiling, "改成下午三點")
+	if n := len(h.sup.planCalls()); n != plans {
+		t.Fatalf("explicit feedback was planned (%d plan calls)", n-plans)
+	}
+	mustContain(t, h.lastText(demodata.MockMeiling), "目前沒有任務在等您的修改意見", domain.ShortID(card.TaskID), "第 2 版")
+	h.handle(domain.IncomingEvent{ID: "blank", Channel: domain.ChannelMock, ExternalUserID: demodata.MockMeiling,
+		Kind: domain.EventText, ExplicitFeedback: true})
+	mustContain(t, h.lastText(demodata.MockMeiling), "目前沒有任務在等您的修改意見", domain.ShortID(card.TaskID))
+
+	// While her task is being redrafted, she is told so.
+	h.click(demodata.MockMeiling, action(t, h.lastCard(demodata.MockMeiling), domain.ActionReject))
+	h.say(demodata.MockMeiling, "地點改成線上")
+	h.sayAsFeedback(demodata.MockMeiling, "再改成下午四點")
+	mustContain(t, h.lastText(demodata.MockMeiling), "正在重新草擬", domain.ShortID(card.TaskID), "不會併入")
+	if n := len(h.sup.planCalls()); n != plans {
+		t.Fatalf("explicit feedback was planned (%d plan calls)", n-plans)
+	}
+	if fb := h.task(card.TaskID).Feedback; len(fb) != 2 {
+		t.Fatalf("feedback = %+v", fb)
 	}
 }
 
 // ---- a note during a redraft -------------------------------------------------------
 
-// A manager who sends a second note while her own task is being redrafted
-// is told that it is not added to the redraft, next to the agent's reply.
+// A manager who sends a second note while her own task is being redrafted,
+// naming nobody of her team, is told that it is not added to the redraft;
+// the supervisor agent is not asked (it would ask who should do it, and the
+// answer would turn the note into a task).
 func TestManagerSecondNoteDuringRedraft(t *testing.T) {
 	h := newHarness(t)
 	card := meilingRejected(h)
@@ -97,12 +135,18 @@ func TestManagerSecondNoteDuringRedraft(t *testing.T) {
 	if s := h.task(card.TaskID).Status; s != domain.StatusRevising {
 		t.Fatalf("status = %s", s)
 	}
+	plans := len(h.sup.planCalls())
 	h.sup.setPlan(func(ports.SupervisorInput) (*ports.SupervisorPlan, error) {
 		return &ports.SupervisorPlan{Reply: "請問要交給哪一位？"}, nil
 	})
 	h.say(demodata.MockMeiling, "另外地點改在他們公司")
 	reply := h.lastText(demodata.MockMeiling)
-	mustContain(t, reply, "請問要交給哪一位？", "正在重新草擬", domain.ShortID(card.TaskID), "不會併入", domain.LabelReject)
+	if reply != msgRedraftInProgress(*h.task(card.TaskID)) {
+		t.Fatalf("reply = %q, want the redraft notice alone", reply)
+	}
+	if n := len(h.sup.planCalls()); n != plans {
+		t.Fatalf("the note was planned (%d plan calls)", n-plans)
+	}
 	if n := len(h.task(card.TaskID).Feedback); n != 1 {
 		t.Fatalf("feedback entries = %d", n)
 	}
@@ -157,12 +201,12 @@ func TestSystemFeedbackIsNotTheAssigneesText(t *testing.T) {
 	if !fb.FromSystem() || strings.Contains(fb.Text, "非承辦人意見") {
 		t.Fatalf("feedback = %+v", fb)
 	}
-	h.sup.setPlan(func(ports.SupervisorInput) (*ports.SupervisorPlan, error) {
-		return &ports.SupervisorPlan{Reply: "好的。"}, nil
-	})
-	h.say(demodata.MockMeiling, fb.Text)
-	if n := len(h.sup.planCalls()); n != 2 {
-		t.Fatalf("plan calls = %d: her text was taken for a repeat of the system notice", n)
+	meiling, err := h.store.Employees.Get(h.ctx, demodata.EmpMeiling)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repeat, err := h.o.repeatedFeedback(h.ctx, *meiling, fb.Text); err != nil || repeat != nil {
+		t.Fatalf("her text was taken for a repeat of the system notice: %v (%v)", repeat, err)
 	}
 }
 
@@ -188,5 +232,123 @@ func TestCardPresentsSystemFeedbackAsANotice(t *testing.T) {
 		domain.Employee{}, domain.Employee{})
 	if assignee.RevisionNote != demoFeedback {
 		t.Fatalf("assignee note = %q", assignee.RevisionNote)
+	}
+}
+
+// ---- the request behind a clarifying question ----------------------------------------
+
+// A task created from the answer to the agent's question keeps what was
+// actually asked: the card, the closing report and the agent's brief show
+// the request plus the answer, not the bare answer.
+func TestClarifiedTaskKeepsTheRequest(t *testing.T) {
+	h := newHarness(t)
+	const request = "幫我叫阿德查一下大安科技上季的報價"
+	h.sup.setPlan(func(ports.SupervisorInput) (*ports.SupervisorPlan, error) {
+		return &ports.SupervisorPlan{Reply: "抱歉，我無法判斷這件事要交給誰處理。\n請問要交給哪一位？"}, nil
+	})
+	h.say(boss, request)
+	h.sup.setPlan(func(ports.SupervisorInput) (*ports.SupervisorPlan, error) {
+		return &ports.SupervisorPlan{Reply: "小明還是小華呢？"}, nil
+	})
+	h.say(boss, "我們組上的")
+	h.sup.setPlan(dispatchTo(demodata.EmpXiaoming))
+	h.say(boss, "小明")
+	tasks := h.bossTasks()
+	if len(tasks) != 1 {
+		t.Fatalf("tasks = %d", len(tasks))
+	}
+	want := request + "（補充：我們組上的；小明）"
+	if tasks[0].OriginalRequest != want {
+		t.Fatalf("OriginalRequest = %q, want %q", tasks[0].OriginalRequest, want)
+	}
+	h.drain()
+	if got := h.lastCard(xiaoming).Request; got != want {
+		t.Fatalf("card request = %q", got)
+	}
+	if in := h.agent.calls(); len(in) == 0 || in[0].Task.OriginalRequest != want {
+		t.Fatalf("the agent was not given the request")
+	}
+	h.click(xiaoming, action(t, h.lastCard(xiaoming), domain.ActionApprove))
+	h.drain()
+	if r := h.reports(boss); len(r) != 1 || r[0].Request != want {
+		t.Fatalf("reports = %+v", r)
+	}
+
+	// Without a pending question the text is the request.
+	h.clock.Advance(time.Second)
+	h.say(boss, demoRequest)
+	if got := h.bossTasks()[0]; got.OriginalRequest != demoRequest {
+		t.Fatalf("OriginalRequest = %q", got.OriginalRequest)
+	}
+}
+
+func TestResolvedRequest(t *testing.T) {
+	user := func(s string) domain.ChatMessage { return domain.ChatMessage{Role: domain.ChatRoleUser, Content: s} }
+	agent := func(s string) domain.ChatMessage {
+		return domain.ChatMessage{Role: domain.ChatRoleAssistant, Content: s}
+	}
+	for _, tc := range []struct {
+		name    string
+		history []domain.ChatMessage
+		want    string
+	}{
+		{"no history", nil, "小明"},
+		{"answer", []domain.ChatMessage{user("查報價"), agent("請問要交給哪一位？")}, "查報價（補充：小明）"},
+		{"ascii question mark", []domain.ChatMessage{user("查報價"), agent("Who?\n")}, "查報價（補充：小明）"},
+		{"after an acknowledgement", []domain.ChatMessage{user("查報價"), agent("請問要交給哪一位？"), user("小華"),
+			agent("收到！\n・已交辦給陳小華的助理處理")}, "小明"},
+		{"an earlier exchange", []domain.ChatMessage{user("請小華查報價"), agent("收到！"), user("約開會"),
+			agent("要約哪一天？")}, "約開會（補充：小明）"},
+		{"question without a request", []domain.ChatMessage{agent("請問要交給哪一位？")}, "小明"},
+	} {
+		if got := resolvedRequest(tc.history, "小明"); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// ---- two tasks waiting for feedback ------------------------------------------------------
+
+// An assignee who rejected two cards in a row is told which card their next
+// message goes to, and after the first feedback that the other card still
+// waits: the next message is not silently taken as its feedback.
+func TestSecondPendingFeedbackIsAnnounced(t *testing.T) {
+	h := newHarness(t)
+	a := h.toApproval()
+	cardA := h.lastCard(xiaoming)
+	h.say(boss, "請小明約宏遠電子下週三下午開會")
+	h.drain()
+	cardB := h.lastCard(xiaoming)
+	b := cardB.TaskID
+	if b == a {
+		t.Fatal("setup: one task")
+	}
+	h.click(xiaoming, action(t, cardA, domain.ActionReject))
+	if got := h.lastText(xiaoming); got != msgAskForFeedback(*h.task(a)) {
+		t.Fatalf("first reject = %q", got)
+	}
+	h.clock.Advance(time.Second)
+	h.click(xiaoming, action(t, cardB, domain.ActionReject))
+	mustContain(t, h.lastText(xiaoming), "已退回", domain.ShortID(b), "下一則訊息會當成它的修改意見", domain.ShortID(a), "也在等您的修改意見")
+	h.clock.Advance(time.Second)
+
+	h.say(xiaoming, demoFeedback)
+	ack := h.lastText(xiaoming)
+	mustContain(t, ack, "收到您的修改意見", domain.ShortID(b), "另外，", domain.ShortID(a), "您的下一則訊息會當成它的修改意見")
+	if got := h.task(b); got.Status != domain.StatusRevising || got.Feedback[0].Text != demoFeedback {
+		t.Fatalf("task B = %s %+v", got.Status, got.Feedback)
+	}
+	if len(h.task(a).Feedback) != 0 {
+		t.Fatal("task A took the feedback meant for B")
+	}
+
+	// The next message goes to A, as announced; the ack has nothing to add.
+	h.say(xiaoming, "改成下午三點")
+	ack = h.lastText(xiaoming)
+	if ack != msgRedrafting(*h.task(a)) {
+		t.Fatalf("second ack = %q", ack)
+	}
+	if fb := h.task(a).Feedback; len(fb) != 1 || fb[0].Text != "改成下午三點" {
+		t.Fatalf("task A feedback = %+v", fb)
 	}
 }

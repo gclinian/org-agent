@@ -137,14 +137,18 @@ func TestAllErrorsAreReportedTogether(t *testing.T) {
 
 func TestLogValueHidesSecrets(t *testing.T) {
 	cfg, err := LoadFrom(env(map[string]string{
-		"DATABASE_URL": "postgres://user:dbpassword@db/x", "LLM_API_KEY": "sk-supersecret", "LLM_MODEL": "test-model", "MOCK_CHANNEL_TOKEN": "mocktoken",
+		"DATABASE_URL": "postgres://user:dbpassword@db/x", "LLM_API_KEY": "sk-supersecret", "LLM_MODEL": "test-model", "MOCK_CHANNEL_TOKEN": "mocktoken-0123456789",
 		"LINE_CHANNEL_SECRET": "linesecret", "LINE_CHANNEL_ACCESS_TOKEN": "linetoken", "SEED_BOSS_LINE_ID": bossID,
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
+	cfg.LLM.BaseURL = "https://proxyuser:proxypassword@litellm.internal/v1"
 	rendered := cfg.LogValue().String()
-	for _, secret := range []string{"dbpassword", "sk-supersecret", "mocktoken", "linesecret", "linetoken", bossID} {
+	if !strings.Contains(rendered, "litellm.internal/v1") {
+		t.Errorf("LogValue lacks the LLM endpoint: %s", rendered)
+	}
+	for _, secret := range []string{"dbpassword", "sk-supersecret", "mocktoken-0123456789", "linesecret", "linetoken", bossID, "proxypassword"} {
 		if strings.Contains(rendered, secret) {
 			t.Errorf("LogValue leaks %q: %s", secret, rendered)
 		}
@@ -239,11 +243,31 @@ func TestMockChannelDefaultsAndToken(t *testing.T) {
 		t.Fatalf("mock next to LINE without a token: err=%v", err)
 	}
 
-	// With a token it is allowed.
+	// A token someone could guess is refused too: it is all that protects
+	// the mock endpoints there.
 	extra["MOCK_CHANNEL_TOKEN"] = "s3cret"
+	if _, err = LoadFrom(env(extra)); err == nil || !strings.Contains(err.Error(), "at least 16 characters") {
+		t.Fatalf("mock next to LINE with a short token: err=%v", err)
+	}
+
+	// With a proper token it is allowed.
+	const token = "0123456789abcdef"
+	extra["MOCK_CHANNEL_TOKEN"] = token
 	cfg, err = LoadFrom(env(extra))
-	if err != nil || !cfg.Mock.Enabled || cfg.Mock.Token != "s3cret" {
+	if err != nil || !cfg.Mock.Enabled || cfg.Mock.Token != token {
 		t.Fatalf("mock next to LINE with a token: %+v err=%v", cfg.Mock, err)
+	}
+
+	// In production the same rules hold without LINE.
+	prod := with(map[string]string{"APP_ENV": "production", "STORAGE_DRIVER": "postgres",
+		"DATABASE_URL": "postgres://u:p@db/x", "MOCK_CHANNEL_ENABLED": "true", "MOCK_CHANNEL_TOKEN": "short"})
+	if _, err = LoadFrom(env(prod)); err == nil || !strings.Contains(err.Error(), "at least 16 characters") {
+		t.Fatalf("mock in production with a short token: err=%v", err)
+	}
+
+	// Local development without LINE keeps accepting any token (or none).
+	if _, err = LoadFrom(env(with(map[string]string{"MOCK_CHANNEL_TOKEN": "dev"}))); err != nil {
+		t.Fatalf("dev without LINE and a short token: err=%v", err)
 	}
 }
 
@@ -350,5 +374,148 @@ func TestEnvExampleParses(t *testing.T) {
 	}
 	if v, set := values["MOCK_CHANNEL_TOKEN"]; set && v != "" {
 		t.Errorf("MOCK_CHANNEL_TOKEN must not have a default value, got %q", v)
+	}
+}
+
+func TestRedactURL(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://api.openai.com/v1":            "https://api.openai.com/v1",
+		"https://user:secret@proxy.example/v1": "https://user:xxxxx@proxy.example/v1",
+		"https://tokenonly@proxy.example/v1":   "https://tokenonly@proxy.example/v1",
+		"":                                     "",
+		"not a url":                            "not a url",
+	} {
+		if got := RedactURL(in); got != want {
+			t.Errorf("RedactURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A model name with white space is a comment that ended up in the value;
+// it must fail at startup, not as a 404 from the provider at demo time.
+func TestModelNamesWithWhiteSpaceAreRejected(t *testing.T) {
+	base := map[string]string{"STORAGE_DRIVER": "memory", "LLM_API_KEY": "k"}
+	for _, tc := range []struct{ key, value string }{
+		{"LLM_MODEL", "gpt-6-luna 聊天模型"},
+		{"STT_MODEL", "gemini-3.5-flash-lite  語音會自動改走 Gemini 原生 API"},
+		{"STT_MODEL", "whisper\u3000說明"},
+	} {
+		vars := map[string]string{"LLM_MODEL": "chat-model"}
+		for k, v := range base {
+			vars[k] = v
+		}
+		vars[tc.key] = tc.value
+		if _, err := LoadFrom(env(vars)); err == nil || !strings.Contains(err.Error(), tc.key) || !strings.Contains(err.Error(), "white space") {
+			t.Errorf("%s=%q: err = %v, want a white-space error", tc.key, tc.value, err)
+		}
+	}
+}
+
+// When a key is set twice in the file the last line wins, as in Docker
+// Compose, and the process environment still beats the file.
+func TestLoadDotEnvLastValueWins(t *testing.T) {
+	keys := []string{"ORGTEST_DUP", "ORGTEST_ENV", "ORGTEST_ONCE"}
+	for _, k := range keys {
+		old, had := os.LookupEnv(k)
+		os.Unsetenv(k)
+		t.Cleanup(func() {
+			if had {
+				os.Setenv(k, old)
+			} else {
+				os.Unsetenv(k)
+			}
+		})
+	}
+	os.Setenv("ORGTEST_ENV", "from-env")
+	path := filepath.Join(t.TempDir(), ".env")
+	content := "ORGTEST_DUP=template\nORGTEST_ONCE=1\nORGTEST_ENV=first\nORGTEST_DUP=\nORGTEST_DUP=mine\nORGTEST_ENV=second\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	n, err := LoadDotEnv(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Errorf("applied = %d, want 2 distinct variables", n)
+	}
+	for k, want := range map[string]string{"ORGTEST_DUP": "mine", "ORGTEST_ONCE": "1", "ORGTEST_ENV": "from-env"} {
+		if got := os.Getenv(k); got != want {
+			t.Errorf("%s = %q, want %q", k, got, want)
+		}
+	}
+}
+
+// Every commented preset block of .env.example must give a valid
+// configuration, with the bare model names, when its lines are uncommented
+// on top of the shipped values.
+func TestEnvExamplePresetsAreValid(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", ".env.example"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	shipped := map[string]string{}
+	presets := map[string]map[string]string{}
+	current := ""
+	for i, line := range strings.Split(string(raw), "\n") {
+		if key, value, ok, err := parseDotEnvLine(line); err == nil && ok {
+			shipped[key] = value
+			continue
+		}
+		body, isComment := strings.CutPrefix(strings.TrimSpace(line), "#")
+		if !isComment {
+			continue
+		}
+		// Preset lines are indented further than the preset's title.
+		indent := len(body) - len(strings.TrimLeft(body, " "))
+		text := strings.TrimSpace(body)
+		key, _, isPair := strings.Cut(text, "=")
+		switch {
+		case indent == 3 && text != "" && !isPair:
+			current = text
+		case indent >= 5 && isPair && current != "" && key == strings.ToUpper(key) && !strings.ContainsAny(key, " \t"):
+			k, v, ok, err := parseDotEnvLine(text)
+			if err != nil || !ok {
+				t.Fatalf(".env.example:%d: preset line %q does not parse: %v", i+1, text, err)
+			}
+			if presets[current] == nil {
+				presets[current] = map[string]string{}
+			}
+			presets[current][k] = v
+		case text == "":
+		default:
+			if indent < 5 {
+				current = ""
+			}
+		}
+	}
+	if len(presets) < 3 {
+		t.Fatalf("found %d preset blocks in .env.example, want at least 3 (OpenAI, Gemini, LiteLLM): %v", len(presets), presets)
+	}
+	for name, preset := range presets {
+		vars := map[string]string{}
+		for k, v := range shipped {
+			vars[k] = v
+		}
+		for k, v := range preset {
+			if strings.Contains(v, "<") {
+				v = "placeholder-model" // <proxy 上的模型名稱>
+			}
+			vars[k] = v
+		}
+		vars["LLM_API_KEY"] = "test-key"
+		cfg, err := LoadFrom(env(vars))
+		if err != nil {
+			t.Errorf("preset %q is not a valid configuration: %v", name, err)
+			continue
+		}
+		for _, model := range []string{cfg.LLM.Model, cfg.LLM.STTModel} {
+			if strings.ContainsAny(model, " #\t") {
+				t.Errorf("preset %q: model %q swallowed its comment", name, model)
+			}
+		}
+		if cfg.LLM.Model == "" || cfg.LLM.STTModel == "" {
+			t.Errorf("preset %q: chat model %q, speech model %q; both must be set", name, cfg.LLM.Model, cfg.LLM.STTModel)
+		}
 	}
 }

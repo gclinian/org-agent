@@ -1,6 +1,7 @@
 package storagetest
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -23,7 +24,7 @@ func runDelivery(t *testing.T, factory Factory) {
 		task.Draft = sampleDraft("草稿")
 		mustCreate(t, b, task)
 
-		got, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, now)
+		got, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, task.Status, task.Revision, now)
 		if err != nil {
 			t.Fatalf("RecordDeliveryFailure: %v", err)
 		}
@@ -37,7 +38,7 @@ func runDelivery(t *testing.T, factory Factory) {
 		// A later failure keeps the start of the run, counts one more and
 		// moves UpdatedAt.
 		later := now.Add(5 * time.Minute)
-		got, err = b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, later)
+		got, err = b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, task.Status, task.Revision, later)
 		if err != nil {
 			t.Fatalf("second RecordDeliveryFailure: %v", err)
 		}
@@ -46,8 +47,35 @@ func runDelivery(t *testing.T, factory Factory) {
 		assertTask(t, &want, got)
 		assertTask(t, &want, mustGet(t, b, task.ID))
 
-		_, err = b.Tasks.RecordDeliveryFailure(t.Context(), domain.NewID(), now)
+		_, err = b.Tasks.RecordDeliveryFailure(t.Context(), domain.NewID(), domain.StatusWaitingApproval, 0, now)
 		expectErr(t, "RecordDeliveryFailure(missing)", err, ports.ErrNotFound)
+	})
+
+	// A failure of a delivery made for a state the task has since left (a
+	// card worker whose snapshot is out of date) is not counted.
+	t.Run("RecordDeliveryFailureOfAnotherState", func(t *testing.T) {
+		b := factory(t)
+		task := newTask(domain.StatusCompleted, created)
+		task.ClosedAt = ptr(created)
+		task.Revision, task.CardDeliveredRevision = 2, 1
+		mustCreate(t, b, task)
+		if _, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, domain.StatusCompleted, 2, now); err != nil {
+			t.Fatalf("RecordDeliveryFailure: %v", err)
+		}
+		want := mustGet(t, b, task.ID)
+		for _, c := range []struct {
+			status   domain.TaskStatus
+			revision int
+		}{
+			{domain.StatusWaitingApproval, 2}, // the card of the current revision, but the task closed
+			{domain.StatusCompleted, 1},       // the right status, an older revision
+			{domain.StatusWaitingApproval, 1},
+			{domain.StatusCompleted, 3},
+		} {
+			_, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, c.status, c.revision, now.Add(time.Minute))
+			expectErr(t, fmt.Sprintf("RecordDeliveryFailure(%s, r%d)", c.status, c.revision), err, ports.ErrConflict)
+			assertTask(t, want, mustGet(t, b, task.ID))
+		}
 	})
 
 	t.Run("RecordDeliveryFailureKeepsLease", func(t *testing.T) {
@@ -56,7 +84,7 @@ func runDelivery(t *testing.T, factory Factory) {
 		task.Attempt = 2
 		task.LeaseExpiresAt = ptr(now.Add(time.Minute))
 		mustCreate(t, b, task)
-		got, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, now)
+		got, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, task.Status, task.Revision, now)
 		if err != nil {
 			t.Fatalf("RecordDeliveryFailure: %v", err)
 		}
@@ -84,7 +112,7 @@ func runDelivery(t *testing.T, factory Factory) {
 		if !attention(now) {
 			t.Fatal("a closed task without closure notification must need attention")
 		}
-		if _, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, now); err != nil {
+		if _, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, task.Status, task.Revision, now); err != nil {
 			t.Fatalf("RecordDeliveryFailure: %v", err)
 		}
 		if attention(now.Add(grace - time.Second)) {
@@ -116,7 +144,7 @@ func runDelivery(t *testing.T, factory Factory) {
 		assertTask(t, &want, mustGet(t, b, task.ID))
 
 		// Already set: the first time stays, a new failure run is cleared.
-		if _, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, now.Add(time.Minute)); err != nil {
+		if _, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, task.Status, task.Revision, now.Add(time.Minute)); err != nil {
 			t.Fatal(err)
 		}
 		if err := b.Tasks.MarkReportDelivered(t.Context(), task.ID, now.Add(2*time.Minute)); err != nil {
@@ -167,7 +195,7 @@ func runDelivery(t *testing.T, factory Factory) {
 				task.Revision = 1
 				mustCreate(t, b, task)
 				for _, at := range []time.Time{now.Add(-time.Minute), now} {
-					if _, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, at); err != nil {
+					if _, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, task.Status, task.Revision, at); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -191,7 +219,7 @@ func runDelivery(t *testing.T, factory Factory) {
 		task.Revision = 1
 		task.Attempt = 1
 		mustCreate(t, b, task)
-		if _, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, now); err != nil {
+		if _, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, task.Status, task.Revision, now); err != nil {
 			t.Fatal(err)
 		}
 
@@ -228,7 +256,7 @@ func runDelivery(t *testing.T, factory Factory) {
 		mustCreate(t, b, task)
 		var errs [raceWorkers]error
 		race(raceWorkers, func(i int) {
-			_, errs[i] = b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, now.Add(time.Duration(i)*time.Second))
+			_, errs[i] = b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, task.Status, task.Revision, now.Add(time.Duration(i)*time.Second))
 		})
 		for i, err := range errs {
 			if err != nil {
@@ -245,7 +273,7 @@ func runDelivery(t *testing.T, factory Factory) {
 		}
 		// Every later failure leaves the start of the run alone.
 		since := *got.DeliveryFailedSince
-		again, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, now.Add(time.Hour))
+		again, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, task.Status, task.Revision, now.Add(time.Hour))
 		if err != nil || !sameTimePtr(again.DeliveryFailedSince, &since) || again.DeliveryFailures != raceWorkers+1 {
 			t.Fatalf("RecordDeliveryFailure after the race = %v, %v; want since %v and %d failures", again, err, since, raceWorkers+1)
 		}
@@ -291,7 +319,8 @@ func runDelivery(t *testing.T, factory Factory) {
 		fail := func() {
 			t.Helper()
 			at = at.Add(time.Minute)
-			if _, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, at); err != nil {
+			cur := mustGet(t, b, task.ID)
+			if _, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, cur.Status, cur.Revision, at); err != nil {
 				t.Fatalf("RecordDeliveryFailure: %v", err)
 			}
 		}

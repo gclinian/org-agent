@@ -51,8 +51,8 @@ func TestUpgradeFromVersion2(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if n, err := migrateFS(ctx, pool, migrations.FS, quietLogger()); err != nil || n != 2 {
-		t.Fatalf("upgrade applied %d, %v; want 2", n, err)
+	if n, err := migrateFS(ctx, pool, migrations.FS, quietLogger()); err != nil || n != 3 {
+		t.Fatalf("upgrade applied %d, %v; want 3", n, err)
 	}
 
 	// Tasks: the closing report of a notified task counts as delivered.
@@ -114,7 +114,7 @@ func TestUpgradeFromVersion2(t *testing.T) {
 
 // TestUpgradeFromVersion3 migrates a database that the previous release
 // (migrations 0001-0003) has been using: its tasks, inbox and conversation
-// rows must keep working under migration 0004, and a replica still on that
+// rows must keep working under migrations 0004 and later, and a replica still on that
 // release (during a rolling deploy) must keep working on the new schema.
 func TestUpgradeFromVersion3(t *testing.T) {
 	t.Parallel()
@@ -154,8 +154,8 @@ func TestUpgradeFromVersion3(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if n, err := migrateFS(ctx, pool, migrations.FS, quietLogger()); err != nil || n != 1 {
-		t.Fatalf("upgrade applied %d, %v; want 1", n, err)
+	if n, err := migrateFS(ctx, pool, migrations.FS, quietLogger()); err != nil || n != 2 {
+		t.Fatalf("upgrade applied %d, %v; want 2", n, err)
 	}
 
 	// Existing failure runs count one failure; nothing is claimed.
@@ -170,7 +170,7 @@ func TestUpgradeFromVersion3(t *testing.T) {
 				id, got.DeliveryFailures, got.DeliveryFailedSince, got.ClosureClaimedUntil, want)
 		}
 	}
-	got, err := tasks.RecordDeliveryFailure(ctx, "task-failing", now)
+	got, err := tasks.RecordDeliveryFailure(ctx, "task-failing", domain.StatusWaitingApproval, 1, now)
 	if err != nil || got.DeliveryFailures != 2 || !got.DeliveryFailedSince.Equal(failing) {
 		t.Fatalf("RecordDeliveryFailure after upgrade = %+v, %v; want the run of %v at 2 failures", got, err, failing)
 	}
@@ -187,7 +187,7 @@ func TestUpgradeFromVersion3(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE tasks SET delivery_failed_since = NULL WHERE id = 'task-failing'`); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := tasks.RecordDeliveryFailure(ctx, "task-failing", now.Add(time.Minute)); err != nil || got.DeliveryFailures != 1 {
+	if got, err := tasks.RecordDeliveryFailure(ctx, "task-failing", domain.StatusWaitingApproval, 1, now.Add(time.Minute)); err != nil || got.DeliveryFailures != 1 {
 		t.Fatalf("RecordDeliveryFailure after an old replica cleared the run = %+v, %v; want 1 failure", got, err)
 	}
 	if _, err := pool.Exec(ctx, `
@@ -196,14 +196,14 @@ func TestUpgradeFromVersion3(t *testing.T) {
 		VALUES ('task-old-replica', '舊版建立', 'emp-boss', 'emp-xiaoming', 'WAITING_APPROVAL', 1, 0, $1, $1, $1)`, now); err != nil {
 		t.Fatalf("insert of the previous release fails after the upgrade: %v", err)
 	}
-	if got, err := tasks.RecordDeliveryFailure(ctx, "task-old-replica", now.Add(time.Minute)); err != nil || got.DeliveryFailures != 1 {
+	if got, err := tasks.RecordDeliveryFailure(ctx, "task-old-replica", domain.StatusWaitingApproval, 1, now.Add(time.Minute)); err != nil || got.DeliveryFailures != 1 {
 		t.Fatalf("RecordDeliveryFailure on a row of the previous release = %+v, %v; want 1 failure", got, err)
 	}
 
 	// The inbox and the conversation log keep their rows and gain the new
 	// operations.
 	inbox := NewEventInbox(pool)
-	if proceed, err := inbox.StartProcessing(ctx, domain.ChannelLINE, "evt-pending", now); err != nil || !proceed {
+	if proceed, err := inbox.StartProcessing(ctx, domain.ChannelLINE, "evt-pending", 2, now, time.Minute); err != nil || !proceed {
 		t.Fatalf("StartProcessing after upgrade = %v, %v", proceed, err)
 	}
 	entries, err := inbox.ClaimStale(ctx, now.Add(time.Hour), time.Minute, 0)
@@ -226,6 +226,95 @@ func TestUpgradeFromVersion3(t *testing.T) {
 		t.Fatalf("reseeding touched the tasks: %+v, %v", got, err)
 	}
 }
+
+// TestUpgradeFromVersion4 migrates a database that the previous release
+// (migrations 0001-0004) has been using: its inbox rows in every state carry
+// no start mark, which must read as "no copy started", and a replica still
+// on that release (during a rolling deploy) must keep working on the new
+// schema next to the new code.
+func TestUpgradeFromVersion4(t *testing.T) {
+	t.Parallel()
+	pool := newSchemaPool(t)
+	ctx := context.Background()
+	old := fstest.MapFS{}
+	for _, f := range []string{"0001_init.sql", "0002_seed_org.sql", "0003_durable_inbox_and_conversations.sql",
+		"0004_delivery_attempts_and_closure_claim.sql"} {
+		old[f] = &fstest.MapFile{Data: mustRead(t, migrations.FS, f)}
+	}
+	if n, err := migrateFS(ctx, pool, old, quietLogger()); err != nil || n != 4 {
+		t.Fatalf("migrate to version 4 = %d, %v", n, err)
+	}
+
+	// Inbox rows exactly as the previous release wrote them: never started
+	// (handed out at receipt), started by an old worker (handed out again
+	// later, with a later copy number), and processed.
+	now := storagetest.Today
+	const payload = `{"id":"%s","channel":"line","kind":"text","text":"在途"}`
+	insert := func(id string, received, handedOut time.Time, deliveries int, processed *time.Time) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO inbound_events (channel_type, event_id, received_at, payload, handed_out_at, deliveries, processed_at)
+			VALUES ('line', $1, $2, $3, $4, $5, $6)`,
+			id, received, fmt.Sprintf(payload, id), handedOut, deliveries, processed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert("evt-new", now.Add(-time.Minute), now.Add(-time.Minute), 1, nil)
+	insert("evt-old-handout", now.Add(-time.Hour), now.Add(-10*time.Minute), 3, nil)
+	insert("evt-done", now.Add(-time.Hour), now.Add(-time.Hour), 1, ptrTo(now.Add(-50*time.Minute)))
+
+	if n, err := migrateFS(ctx, pool, migrations.FS, quietLogger()); err != nil || n != 1 {
+		t.Fatalf("upgrade applied %d, %v; want 1", n, err)
+	}
+
+	inbox := NewEventInbox(pool)
+	const busy = 4 * time.Minute
+	start := func(id string, delivery int, at time.Time, want bool) {
+		t.Helper()
+		proceed, err := inbox.StartProcessing(ctx, domain.ChannelLINE, id, delivery, at, busy)
+		if err != nil || proceed != want {
+			t.Fatalf("StartProcessing(%s, %d, %v) = %v, %v; want %v", id, delivery, at, proceed, err, want)
+		}
+	}
+	// Nobody started on the unprocessed rows: any copy proceeds, even one
+	// older than the latest hand-out, and then holds the event.
+	start("evt-new", 1, now, true)
+	start("evt-new", 2, now.Add(time.Second), false)
+	start("evt-old-handout", 2, now, true)
+	start("evt-old-handout", 3, now.Add(time.Second), false)
+	// The processed row refuses every copy.
+	start("evt-done", 1, now, false)
+	// The started copy can give up and the event is claimable at once.
+	if err := inbox.StopProcessing(ctx, domain.ChannelLINE, "evt-new", 1); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := inbox.ClaimStale(ctx, now.Add(time.Second), 5*time.Minute, 0)
+	if err != nil || len(entries) != 1 || entries[0].Event.ID != "evt-new" || entries[0].Deliveries != 2 {
+		t.Fatalf("ClaimStale after a stop = %+v, %v; want evt-new at delivery 2", entries, err)
+	}
+
+	// A replica of the previous release keeps writing rows without a start
+	// mark and stamping hand-outs alone; the new code reads them as not
+	// started.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO inbound_events (channel_type, event_id, received_at, payload, handed_out_at, deliveries)
+		VALUES ('line', 'evt-rolling', $1, $2, $1, 1)`, now, fmt.Sprintf(payload, "evt-rolling")); err != nil {
+		t.Fatalf("insert of the previous release fails after the upgrade: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		UPDATE inbound_events SET handed_out_at = $3
+		WHERE channel_type = 'line' AND event_id = $1 AND processed_at IS NULL AND deliveries = $2`,
+		"evt-rolling", 1, now.Add(time.Second)); err != nil {
+		t.Fatalf("StartProcessing of the previous release fails after the upgrade: %v", err)
+	}
+	start("evt-rolling", 1, now.Add(2*time.Second), true)
+	if err := inbox.MarkProcessed(ctx, domain.ChannelLINE, "evt-rolling", now.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	start("evt-rolling", 1, now.Add(4*time.Second), false)
+}
+
+func ptrTo[T any](v T) *T { return &v }
 
 // TestSeedInOtherTimeZones: the SQL seed computes its dates in the time zone
 // of the reference day it is given and equals the Go fixtures there.

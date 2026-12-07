@@ -38,8 +38,14 @@ const (
 
 // Config is the complete runtime configuration.
 type Config struct {
-	Env             string
-	HTTPAddr        string
+	Env      string
+	HTTPAddr string
+	// PublishedBind is the host interface a container runtime publishes the
+	// HTTP port on (APP_BIND; docker compose passes it into the container).
+	// Empty when the service does not run behind a published port or the
+	// interface is unknown. It only informs a startup warning: inside a
+	// container HTTP_ADDR is ":8080" whatever the host exposes.
+	PublishedBind   string
 	LogLevel        slog.Level
 	LogFormat       string // "json" or "text"
 	Location        *time.Location
@@ -174,7 +180,7 @@ func (c Config) LogValue() slog.Value {
 		slog.String("timezone", c.Location.String()),
 		slog.String("storage", c.Storage.Driver),
 		slog.String("llm_provider", c.LLM.Provider),
-		slog.String("llm_base_url", c.LLM.BaseURL),
+		slog.String("llm_base_url", RedactURL(c.LLM.BaseURL)),
 		slog.String("llm_model", c.LLM.Model),
 		slog.Bool("llm_api_key_set", c.LLM.APIKey != ""),
 		slog.String("llm_reasoning_effort", c.LLM.ReasoningEffort),
@@ -187,6 +193,33 @@ func (c Config) LogValue() slog.Value {
 		slog.Bool("seed_boss_line_id_set", c.Seed.BossLINEID != ""),
 		slog.Bool("seed_staff_line_id_set", c.Seed.StaffLINEID != ""),
 	)
+}
+
+// RedactURL returns rawURL without the password of its user-info part
+// (https://user:xxxxx@host/...), for logs and reports. A proxy protected by
+// basic auth is sometimes configured that way. Text that is not a URL is
+// returned as it is.
+func RedactURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.User == nil {
+		return rawURL
+	}
+	return u.Redacted()
+}
+
+// MinMockTokenLength is the shortest MOCK_CHANNEL_TOKEN accepted where the
+// token is required: there the mock endpoints are reachable from outside
+// and the token is all that keeps a stranger from acting as any employee.
+const MinMockTokenLength = 16
+
+// modelName reports a problem with a model name, or "". A name never
+// contains white space; one that does is usually a comment that was pasted
+// into the value (MODEL=name some explanation).
+func modelName(name string) string {
+	if strings.ContainsAny(name, " \t\u3000") {
+		return fmt.Sprintf("%q is not a model name: it contains white space (a comment after the value must start with \" #\")", name)
+	}
+	return ""
 }
 
 // Load reads the configuration from the process environment.
@@ -209,6 +242,7 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 	cfg := Config{
 		Env:             env,
 		HTTPAddr:        r.str("HTTP_ADDR", ":8080"),
+		PublishedBind:   r.str("APP_BIND", ""),
 		LogLevel:        r.level("LOG_LEVEL", slog.LevelInfo),
 		LogFormat:       strings.ToLower(r.str("LOG_FORMAT", "json")),
 		Location:        r.location("APP_TIMEZONE", "Asia/Taipei"),
@@ -292,6 +326,11 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		}
 		if cfg.LLM.Model == "" {
 			r.fail("LLM_MODEL", "is required when LLM_PROVIDER=%s (there is no default model; see .env.example for current presets)", LLMOpenAI)
+		} else if problem := modelName(cfg.LLM.Model); problem != "" {
+			r.fail("LLM_MODEL", "%s", problem)
+		}
+		if problem := modelName(cfg.LLM.STTModel); problem != "" {
+			r.fail("STT_MODEL", "%s", problem)
 		}
 		if e := cfg.LLM.ReasoningEffort; e != "" && !slices.Contains(reasoningEfforts, e) {
 			r.fail("LLM_REASONING_EFFORT", "must be empty or one of %s", strings.Join(reasoningEfforts, ", "))
@@ -318,12 +357,14 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 	if !cfg.LINE.Enabled() && !cfg.Mock.Enabled {
 		r.fail("MOCK_CHANNEL_ENABLED", "no channel is enabled: configure LINE or enable the mock channel")
 	}
-	if cfg.Mock.Enabled && cfg.Mock.Token == "" {
+	if cfg.Mock.Enabled && (cfg.IsProduction() || cfg.LINE.Enabled()) {
 		switch {
-		case cfg.IsProduction():
+		case cfg.Mock.Token == "" && cfg.IsProduction():
 			r.fail("MOCK_CHANNEL_TOKEN", "is required when the mock channel is enabled with APP_ENV=%s (it can act as any employee)", EnvProduction)
-		case cfg.LINE.Enabled():
+		case cfg.Mock.Token == "":
 			r.fail("MOCK_CHANNEL_TOKEN", "is required when the mock channel is enabled together with LINE: the webhook URL is public and the mock channel can act as any employee (or set MOCK_CHANNEL_ENABLED=false)")
+		case len(cfg.Mock.Token) < MinMockTokenLength:
+			r.fail("MOCK_CHANNEL_TOKEN", "must be at least %d characters here: the mock endpoints are reachable from outside and the token is all that protects them (for example: openssl rand -hex 16)", MinMockTokenLength)
 		}
 	}
 

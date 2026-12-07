@@ -1,6 +1,7 @@
 package mockllm
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -17,7 +18,7 @@ const clauseSeparators = "，。,.;；！!？?\n、：:（）()「」"
 var customerVerbs = []string{
 	"查一下", "查詢", "查查", "查看", "查", "調出", "調閱", "調一下", "找一下", "找出", "找",
 	"整理一下", "整理", "看一下", "看看", "彙整", "拉出", "拉一下", "提供", "確認一下", "確認",
-	"給我", "給", "改成", "改為", "換成", "改查", "改看", "需要", "要",
+	"給我", "給", "改成", "改為", "換成", "改查", "改看", "需要", "要", "把",
 }
 
 // customerPrefixes are fillers trimmed from the front of a candidate name.
@@ -197,6 +198,78 @@ func mentionsMeeting(text string) bool {
 		cleaned = strings.ReplaceAll(cleaned, w, "")
 	}
 	return strings.Contains(cleaned, "約")
+}
+
+// meetingPartyMarkers introduce the other party of a meeting:
+// 「跟宏遠電子開會」, 「與大安科技的林經理開檢討會」.
+var meetingPartyMarkers = []string{"跟", "與", "和"}
+
+// meetingPartyEnds end the party's name: the meeting words, and the time,
+// arranging and companion words that may sit between name and meeting.
+var meetingPartyEnds = []string{
+	"開會", "开会", "會議", "檢討會", "開檢討", "討論", "碰面", "見面", "約", "一起", "安排", "找時間", "開",
+	"下週", "下周", "下星期", "下禮拜", "這週", "這周", "本週", "本周", "這星期", "這禮拜", "今天", "明天", "後天",
+	"星期", "禮拜", "週", "周", "上午", "下午", "早上", "中午", "晚上",
+	"0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+}
+
+// contactTitles end a contact person's name: 林經理, 陳副總, 王小姐.
+var contactTitles = []string{
+	"經理", "副總", "總經理", "董事長", "執行長", "協理", "處長", "主任", "課長", "組長", "科長", "老闆",
+	"總監", "特助", "專員", "業務", "採購", "窗口", "先生", "小姐", "女士", "總",
+}
+
+// extractMeetingParty finds the other party of a meeting request that names
+// no quotation: the customer after 跟/與/和 and before the meeting words
+// (「約下週三下午跟宏遠電子開會」 gives 宏遠電子) and, when the brief names one,
+// the contact person after 的 (「跟宏遠電子的陳經理開會」 gives 陳經理).
+func extractMeetingParty(text string) (customer, contact string) {
+	for _, marker := range meetingPartyMarkers {
+		for start := 0; ; {
+			i := strings.Index(text[start:], marker)
+			if i < 0 {
+				break
+			}
+			i += start
+			start = i + len(marker)
+			rest := firstClause(text[start:])
+			if !mentionsMeeting(rest) {
+				continue
+			}
+			cut := len(rest)
+			for _, e := range meetingPartyEnds {
+				if k := strings.Index(rest, e); k >= 0 && k < cut {
+					cut = k
+				}
+			}
+			party := strings.TrimSpace(rest[:cut])
+			who := ""
+			if company, person, ok := strings.Cut(party, "的"); ok && isContactName(person) {
+				party, who = company, person
+			}
+			if c := cleanCustomer(party); c != "" && !slices.Contains(pronouns, c) {
+				return c, who
+			}
+		}
+	}
+	return "", ""
+}
+
+// pronouns stand for a party without naming it.
+var pronouns = []string{"他們", "她們", "他们", "對方", "客戶", "大家", "我們", "我们", "你們", "廠商"}
+
+// isContactName reports whether s looks like a person addressed by a title.
+func isContactName(s string) bool {
+	n := utf8.RuneCountInString(s)
+	if n < 2 || n > 8 {
+		return false
+	}
+	for _, t := range contactTitles {
+		if strings.HasSuffix(s, t) {
+			return true
+		}
+	}
+	return false
 }
 
 // meetingKind is the noun for the requested meeting.

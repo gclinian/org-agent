@@ -132,3 +132,16 @@ func TestNotFoundExplainsWhyTheMockChannelIsOff(t *testing.T) {
 		}
 	}
 }
+
+// TestVoiceFlagSaysNoSpeechToText: -voice sends text that the mock channel
+// takes as the transcription, so the help must not suggest STT is tested.
+func TestVoiceFlagSaysNoSpeechToText(t *testing.T) {
+	for _, want := range []string{"直接當成轉寫結果", "不經過語音轉文字"} {
+		if !strings.Contains(voiceFlagHelp, want) {
+			t.Errorf("-voice help %q lacks %q", voiceFlagHelp, want)
+		}
+	}
+	if strings.Contains(voiceFlagHelp, "會走語音轉文字路徑") {
+		t.Errorf("-voice help still claims the speech-to-text path: %q", voiceFlagHelp)
+	}
+}

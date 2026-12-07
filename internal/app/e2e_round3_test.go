@@ -12,7 +12,11 @@ package app_test
 // competing workers inside one App.
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
+	"fmt"
+	"hash/fnv"
 	"io"
 	"log/slog"
 	"net/http/httptest"
@@ -33,9 +37,14 @@ import (
 )
 
 // replica starts a second App on h's PostgreSQL database, sharing h's clock.
-func (h *harness) replica(model ports.LLMProvider, wrapChannel func(ports.ChannelAdapter) ports.ChannelAdapter) *harness {
+// Of opts it honours withLLM and the wrap options.
+func (h *harness) replica(opts ...harnessOption) *harness {
 	t := h.t
 	t.Helper()
+	var o harnessOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	if h.dbURL == "" {
 		t.Fatal("replicas need the PostgreSQL backend")
 	}
@@ -55,7 +64,10 @@ func (h *harness) replica(model ports.LLMProvider, wrapChannel func(ports.Channe
 	logger := slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: slog.LevelDebug})).With("replica", "B")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	a, err := app.New(ctx, app.Options{Config: cfg, Logger: logger, Clock: h.clock, LLM: model, WrapChannel: wrapChannel})
+	a, err := app.New(ctx, app.Options{
+		Config: cfg, Logger: logger, Clock: h.clock, LLM: o.llm,
+		WrapBus: o.wrapBus, WrapChannel: o.wrapChannel, WrapInbox: o.wrapInbox,
+	})
 	if err != nil {
 		t.Fatalf("app.New (replica): %v", err)
 	}
@@ -128,12 +140,15 @@ func TestSlowSupervisorTurnIsNotHandledTwice(t *testing.T) {
 		gate := &gateLLM{LLMProvider: mockllm.NewBrain(), entered: make(chan struct{}), release: make(chan struct{})}
 		var releaseOnce sync.Once
 		release := func() { releaseOnce.Do(func() { close(gate.release) }) }
-		a := newHarness(t, backend, withLLM(gate))
+		inbox := newInboxLog()
+		a := newHarness(t, backend, withLLM(gate), inbox.wrap("A"))
 		t.Cleanup(release) // runs before the harness shuts down
 		b := a
 		if backend == config.StoragePostgres {
-			b = a.replica(nil, nil)
+			b = a.replica(inbox.wrap("B"))
+			inbox.waitClaims(t, "B", 1)
 		}
+		inbox.waitClaims(t, "A", 1)
 
 		a.webhook(map[string]any{"event_id": "evt-slow-1", "user_id": boss, "type": "text", "text": demoRequest})
 		select {
@@ -152,15 +167,362 @@ func TestSlowSupervisorTurnIsNotHandledTwice(t *testing.T) {
 		if !strings.Contains(ack.Text, "已交辦給王小明的助理處理") {
 			t.Fatalf("acknowledgement = %q", ack.Text)
 		}
-		a.wait(xiaoming, 0, "the approval card", isCardRevision(1))
+		card := a.wait(xiaoming, 0, "the approval card", isCardRevision(1))
+		// Move the clock only once the turn's bookkeeping has landed.
+		inbox.waitProcessed(t, "evt-slow-1")
+		a.waitEvents(card.Message.Card.TaskID, domain.TaskEventCardSent, 1)
 
 		a.clock.Advance(service.DefaultIncomingGrace + time.Second)
 		for _, h := range []*harness{a, b} {
-			if n, err := h.app.Orchestrator.Reconcile(ctx); err != nil {
-				t.Fatalf("reconcile after the turn = %d, %v", n, err)
+			if n, err := h.app.Orchestrator.Reconcile(ctx); err != nil || n != 0 {
+				t.Fatalf("reconcile after the turn = %d, %v; want nothing handed out", n, err)
 			}
 		}
-		quiet()
+		if texts := textsTo(boss, a, b); len(texts) != 1 {
+			t.Fatalf("boss got %d replies, want 1: %q", len(texts), texts)
+		}
+		if tasks := a.bossTasks(); len(tasks) != 1 {
+			t.Fatalf("tasks = %d, want 1", len(tasks))
+		}
+	})
+}
+
+// ---- queued copies of one event -----------------------------------------------
+
+// inboxLog records, across every App of a scenario, what the orchestrators
+// did with the event inbox: which events were marked processed, how each
+// queued copy fared in StartProcessing, and how many reconcile passes
+// claimed stale events. The scenarios wait on it instead of sleeping, so a
+// fake clock is only moved once the bookkeeping it races with has landed.
+type inboxLog struct {
+	mu        sync.Mutex
+	processed map[string]bool
+	starts    map[string]bool // "<event id>#<delivery>" -> proceed
+	claims    map[string]int  // per App
+	recorded  []string        // texts of the events Record stored first, in order
+}
+
+func newInboxLog() *inboxLog {
+	return &inboxLog{processed: map[string]bool{}, starts: map[string]bool{}, claims: map[string]int{}}
+}
+
+// wrap returns the WrapInbox hook for the App called name.
+func (l *inboxLog) wrap(name string) harnessOption {
+	return withWrapInbox(func(inner ports.EventInbox) ports.EventInbox {
+		return &loggedInbox{EventInbox: inner, log: l, name: name}
+	})
+}
+
+// waitFor polls cond (under the log's lock) until it holds.
+func (l *inboxLog) waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(stepTimeout)
+	for {
+		l.mu.Lock()
+		ok := cond()
+		l.mu.Unlock()
+		if ok {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (l *inboxLog) waitProcessed(t *testing.T, eventID string) {
+	t.Helper()
+	l.waitFor(t, "event "+eventID+" to be marked processed", func() bool { return l.processed[eventID] })
+}
+
+// waitClaims waits until the App called name ran n reconcile passes over
+// the inbox (every App runs one as it starts).
+func (l *inboxLog) waitClaims(t *testing.T, name string, n int) {
+	t.Helper()
+	l.waitFor(t, fmt.Sprintf("%d reconcile passes on %s", n, name), func() bool { return l.claims[name] >= n })
+}
+
+// waitStart waits until copy delivery of eventID went through
+// StartProcessing and returns whether it was allowed to proceed.
+func (l *inboxLog) waitStart(t *testing.T, eventID string, delivery int) bool {
+	t.Helper()
+	key := fmt.Sprintf("%s#%d", eventID, delivery)
+	var proceed bool
+	l.waitFor(t, "copy "+key+" to reach a worker", func() bool {
+		var seen bool
+		proceed, seen = l.starts[key]
+		return seen
+	})
+	return proceed
+}
+
+type loggedInbox struct {
+	ports.EventInbox
+	log  *inboxLog
+	name string
+}
+
+func (i *loggedInbox) Record(ctx context.Context, ev domain.IncomingEvent, now time.Time) (bool, error) {
+	first, err := i.EventInbox.Record(ctx, ev, now)
+	if err == nil && first {
+		i.log.mu.Lock()
+		i.log.recorded = append(i.log.recorded, ev.Text)
+		i.log.mu.Unlock()
+	}
+	return first, err
+}
+
+func (i *loggedInbox) MarkProcessed(ctx context.Context, ch domain.ChannelType, id string, now time.Time) error {
+	err := i.EventInbox.MarkProcessed(ctx, ch, id, now)
+	if err == nil {
+		i.log.mu.Lock()
+		i.log.processed[id] = true
+		i.log.mu.Unlock()
+	}
+	return err
+}
+
+func (i *loggedInbox) StartProcessing(ctx context.Context, ch domain.ChannelType, id string, delivery int, now time.Time, busyFor time.Duration) (bool, error) {
+	proceed, err := i.EventInbox.StartProcessing(ctx, ch, id, delivery, now, busyFor)
+	if err == nil {
+		i.log.mu.Lock()
+		i.log.starts[fmt.Sprintf("%s#%d", id, delivery)] = proceed
+		i.log.mu.Unlock()
+	}
+	return proceed, err
+}
+
+func (i *loggedInbox) ClaimStale(ctx context.Context, now time.Time, staleAfter time.Duration, limit int) ([]ports.InboxEntry, error) {
+	entries, err := i.EventInbox.ClaimStale(ctx, now, staleAfter, limit)
+	i.log.mu.Lock()
+	i.log.claims[i.name]++
+	i.log.mu.Unlock()
+	return entries, err
+}
+
+// heldCopy is one queued copy of an inbound event kept back by holdingBus.
+type heldCopy struct {
+	key     string
+	payload []byte
+}
+
+// holdingBus keeps messages published on TopicIncomingEvent instead of
+// queuing them, like copies waiting in a backlogged lane, until release
+// queues them. It holds the first limit copies, or every copy when limit is
+// negative; other topics pass through.
+type holdingBus struct {
+	ports.EventBus
+	limit int
+	mu    sync.Mutex
+	held  []heldCopy
+}
+
+func (b *holdingBus) wrap() harnessOption {
+	return withWrapBus(func(inner ports.EventBus) ports.EventBus {
+		b.EventBus = inner
+		return b
+	})
+}
+
+func (b *holdingBus) Publish(ctx context.Context, topic, key string, payload []byte) error {
+	b.mu.Lock()
+	if topic == ports.TopicIncomingEvent && (b.limit < 0 || len(b.held) < b.limit) {
+		b.held = append(b.held, heldCopy{key: key, payload: payload})
+		b.mu.Unlock()
+		return nil
+	}
+	b.mu.Unlock()
+	return b.EventBus.Publish(ctx, topic, key, payload)
+}
+
+// release queues the held copy numbered delivery under key, or under its
+// own key when key is empty, and reports whether this bus held it.
+func (b *holdingBus) release(ctx context.Context, delivery int, key string) (bool, error) {
+	b.mu.Lock()
+	var found *heldCopy
+	for i, c := range b.held {
+		var p ports.IncomingEventPayload
+		if err := json.Unmarshal(c.payload, &p); err == nil && p.Delivery == delivery {
+			found = &b.held[i]
+			b.held = append(b.held[:i:i], b.held[i+1:]...)
+			break
+		}
+	}
+	b.mu.Unlock()
+	if found == nil {
+		return false, nil
+	}
+	return true, b.EventBus.Publish(ctx, ports.TopicIncomingEvent, cmp.Or(key, found.key), found.payload)
+}
+
+// releaseCopy releases copy delivery from whichever of buses holds it.
+func releaseCopy(t *testing.T, delivery int, key string, buses ...*holdingBus) {
+	t.Helper()
+	for _, b := range buses {
+		ok, err := b.release(context.Background(), delivery, key)
+		if err != nil {
+			t.Fatalf("release copy %d: %v", delivery, err)
+		}
+		if ok {
+			return
+		}
+	}
+	t.Fatalf("no bus holds copy %d", delivery)
+}
+
+// otherLaneKey returns a bus key that the in-process bus (FNV-1a of the key
+// modulo its lanes) puts in another lane than key, so a copy queued under it
+// runs while key's lane is busy.
+func otherLaneKey(key string, lanes uint32) string {
+	lane := func(k string) uint32 {
+		h := fnv.New32a()
+		h.Write([]byte(k))
+		return h.Sum32() % lanes
+	}
+	for i := 0; ; i++ {
+		if k := fmt.Sprintf("%s#%d", key, i); lane(k) != lane(key) {
+			return k
+		}
+	}
+}
+
+// TestCopyWhileAnotherIsHandlingIsDropped: the copy queued when the boss's
+// message was accepted waits on replica A past the grace; replica B's
+// reconciler hands the event out again and B is planning it (a slow model)
+// when A's copy finally comes up. Another copy is busy with the event, so
+// A's copy is dropped: one supervisor turn, one acknowledgement, one task.
+func TestCopyWhileAnotherIsHandlingIsDropped(t *testing.T) {
+	onEachBackend(t, func(t *testing.T, backend string) {
+		ctx := context.Background()
+		const eventID = "evt-busy-1"
+		gate := &gateLLM{LLMProvider: mockllm.NewBrain(), entered: make(chan struct{}), release: make(chan struct{})}
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(gate.release) }) }
+		hold := &holdingBus{limit: 1}
+		inbox := newInboxLog()
+		var a, b *harness
+		// The original copy's key: on one App it must run in another lane
+		// than the copy B handles (8 lanes: BUS_WORKERS default), as it would
+		// on another replica.
+		key := otherLaneKey("mock:"+boss, 8)
+		if backend == config.StoragePostgres {
+			a = newHarness(t, backend, hold.wrap(), inbox.wrap("A"))
+			b = a.replica(withLLM(gate), inbox.wrap("B"))
+			inbox.waitClaims(t, "B", 1)
+			key = ""
+		} else {
+			a = newHarness(t, backend, hold.wrap(), inbox.wrap("A"), withLLM(gate))
+			b = a
+		}
+		t.Cleanup(release) // runs before the harnesses shut down
+		// The reconcile pass every App runs as it starts must be over, so
+		// only the explicit pass below hands the event out again.
+		inbox.waitClaims(t, "A", 1)
+
+		a.webhook(map[string]any{"event_id": eventID, "user_id": boss, "type": "text", "text": demoRequest})
+		a.clock.Advance(service.DefaultIncomingGrace + time.Second)
+		if n, err := b.app.Orchestrator.Reconcile(ctx); err != nil || n != 1 {
+			t.Fatalf("replica B's reconcile = %d, %v; want the event handed out again", n, err)
+		}
+		select {
+		case <-gate.entered:
+		case <-time.After(stepTimeout):
+			t.Fatal("replica B never started planning")
+		}
+		if !inbox.waitStart(t, eventID, 2) {
+			t.Fatal("copy 2 was refused although nobody was handling the event")
+		}
+		// B is planning copy 2; A's original copy comes up now.
+		releaseCopy(t, 1, key, hold)
+		if inbox.waitStart(t, eventID, 1) {
+			t.Fatal("copy 1 started while copy 2 was handling the event")
+		}
+		if texts := textsTo(boss, a, b); len(texts) != 0 {
+			t.Fatalf("the event was answered while B was planning: %q", texts)
+		}
+		if tasks := a.bossTasks(); len(tasks) != 0 {
+			t.Fatalf("the dropped copy created %d tasks", len(tasks))
+		}
+
+		release()
+		ack := b.wait(boss, 0, "the acknowledgement", isKind(domain.MessageText))
+		if !strings.Contains(ack.Text, "已交辦給王小明的助理處理") {
+			t.Fatalf("acknowledgement = %q", ack.Text)
+		}
+		card := b.wait(xiaoming, 0, "the approval card", isCardRevision(1))
+		inbox.waitProcessed(t, eventID)
+		b.waitEvents(card.Message.Card.TaskID, domain.TaskEventCardSent, 1)
+
+		a.clock.Advance(service.DefaultIncomingGrace + time.Second)
+		for _, h := range []*harness{a, b} {
+			if n, err := h.app.Orchestrator.Reconcile(ctx); err != nil || n != 0 {
+				t.Fatalf("reconcile after the turn = %d, %v; want nothing handed out", n, err)
+			}
+		}
+		if texts := textsTo(boss, a, b); len(texts) != 1 {
+			t.Fatalf("boss got %d replies, want 1: %q", len(texts), texts)
+		}
+		if tasks := a.bossTasks(); len(tasks) != 1 {
+			t.Fatalf("tasks = %d, want 1", len(tasks))
+		}
+	})
+}
+
+// TestCopyThatWaitedPastTheGraceIsHandled: every copy of the boss's message
+// waits in a backlog. The original copy waits through two grace periods
+// while the reconcilers (one per replica on PostgreSQL) hand out copies 2
+// and 3, which wait too. No copy has started, so the original is handled
+// when it finally comes up, and the later copies find the event processed:
+// one acknowledgement, one task, and the event is never abandoned.
+func TestCopyThatWaitedPastTheGraceIsHandled(t *testing.T) {
+	onEachBackend(t, func(t *testing.T, backend string) {
+		ctx := context.Background()
+		const eventID = "evt-backlog-1"
+		holdA, holdB := &holdingBus{limit: -1}, &holdingBus{limit: -1}
+		inbox := newInboxLog()
+		a := newHarness(t, backend, holdA.wrap(), inbox.wrap("A"))
+		b := a
+		if backend == config.StoragePostgres {
+			b = a.replica(holdB.wrap(), inbox.wrap("B"))
+			inbox.waitClaims(t, "B", 1)
+		}
+		inbox.waitClaims(t, "A", 1)
+
+		a.webhook(map[string]any{"event_id": eventID, "user_id": boss, "type": "text", "text": demoRequest})
+		for i, h := range []*harness{b, a} {
+			a.clock.Advance(service.DefaultIncomingGrace + time.Second)
+			if n, err := h.app.Orchestrator.Reconcile(ctx); err != nil || n != 1 {
+				t.Fatalf("reconcile pass %d = %d, %v; want the event handed out again", i+1, n, err)
+			}
+		}
+
+		// The original copy comes up first, two grace periods late.
+		releaseCopy(t, 1, "", holdA, holdB)
+		if !inbox.waitStart(t, eventID, 1) {
+			t.Fatal("the original copy was refused although no other copy had started")
+		}
+		ack := a.wait(boss, 0, "the acknowledgement", isKind(domain.MessageText))
+		if !strings.Contains(ack.Text, "已交辦給王小明的助理處理") {
+			t.Fatalf("acknowledgement = %q", ack.Text)
+		}
+		card := a.wait(xiaoming, 0, "the approval card", isCardRevision(1))
+		inbox.waitProcessed(t, eventID)
+		a.waitEvents(card.Message.Card.TaskID, domain.TaskEventCardSent, 1)
+
+		// The copies the reconcilers handed out come up after it.
+		for _, delivery := range []int{2, 3} {
+			releaseCopy(t, delivery, "", holdA, holdB)
+			if inbox.waitStart(t, eventID, delivery) {
+				t.Fatalf("copy %d started on a processed event", delivery)
+			}
+		}
+		a.clock.Advance(service.DefaultIncomingGrace + time.Second)
+		for _, h := range []*harness{a, b} {
+			if n, err := h.app.Orchestrator.Reconcile(ctx); err != nil || n != 0 {
+				t.Fatalf("reconcile after the turn = %d, %v; want nothing handed out", n, err)
+			}
+		}
 		if texts := textsTo(boss, a, b); len(texts) != 1 {
 			t.Fatalf("boss got %d replies, want 1: %q", len(texts), texts)
 		}
@@ -300,7 +662,7 @@ func TestCompetingClosersSendOneReport(t *testing.T) {
 		a := newHarness(t, backend, withWrapChannel(wrap))
 		closers := []*harness{a}
 		if backend == config.StoragePostgres {
-			closers = append(closers, a.replica(nil, wrap))
+			closers = append(closers, a.replica(withWrapChannel(wrap)))
 		}
 
 		a.say(boss, demoRequest)

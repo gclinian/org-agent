@@ -72,6 +72,36 @@ func msgAskForFeedback(t domain.Task) string {
 	return fmt.Sprintf("已退回%s。請直接輸入需要修改的地方，例如：「改成下週四早上」，助理會依您的意見重新草擬。", taskRef(t))
 }
 
+// msgRedraftingWithNext acknowledges feedback taken for t while next, another
+// of the sender's tasks, still waits for feedback: their next message goes
+// to next.
+func msgRedraftingWithNext(t, next domain.Task) string {
+	return msgRedrafting(t) + fmt.Sprintf("\n另外，%s 也在等您的修改意見，您的下一則訊息會當成它的修改意見。", taskRef(next))
+}
+
+// msgAskForFeedbackBefore asks for the feedback of t, just rejected, while
+// other, rejected earlier, also waits for feedback: the next message goes to
+// t, and other is asked for afterwards.
+func msgAskForFeedbackBefore(t, other domain.Task) string {
+	return fmt.Sprintf("已退回%s。請直接輸入這張卡片需要修改的地方，例如：「改成下週四早上」，您的下一則訊息會當成它的修改意見。"+
+		"\n%s 也在等您的修改意見，收到這張的意見後會再請您提供。", taskRef(t), taskRef(other))
+}
+
+// msgNoFeedbackAwaited answers feedback sent while none of the sender's
+// tasks waits for it (for example typed after the reject button of an
+// outdated card), listing the cards still waiting for their approval.
+func msgNoFeedbackAwaited(waiting []domain.Task) string {
+	var b strings.Builder
+	b.WriteString("目前沒有任務在等您的修改意見，這則訊息沒有轉給助理。")
+	if len(waiting) > 0 {
+		fmt.Fprintf(&b, "\n\n以下任務正等待您審批；如需修改，請在最新的審批卡片上按「%s」：", domain.LabelReject)
+		for _, t := range waiting {
+			fmt.Fprintf(&b, "\n・%s第 %d 版", taskRef(t), t.Revision)
+		}
+	}
+	return b.String()
+}
+
 // msgFeedbackEmpty asks again for feedback that arrived without content.
 func msgFeedbackEmpty(t domain.Task) string {
 	return fmt.Sprintf("沒有收到修改內容。%s正在等您的修改意見，請直接輸入需要修改的地方，例如：「改成下週四早上」。", taskRef(t))
@@ -200,26 +230,42 @@ func msgReasonCardUndeliverable(assignee domain.Employee) string {
 
 // msgActionRejectedFeedback is the text of the system feedback entry the
 // service appends when an approved action turned out to be impossible as
-// planned. The employee agent receives it as a system notice (it is stored
-// with domain.FeedbackFromSystem) and the new card quotes it under a
-// "system notice" heading, so it reads as a plain statement of what
-// happened and what the redraft has to do.
+// planned: 「核准後執行時發現原方案無法執行：<problem>」. The employee agent
+// receives it as a system notice (it is stored with
+// domain.FeedbackFromSystem) inside framing that tells the model what to
+// do, and the new card quotes it under a "system notice" heading, so it
+// only states what happened.
 func msgActionRejectedFeedback(problem string) string {
-	return fmt.Sprintf("核准後執行時發現原方案無法執行：%s請重新查詢，提出可行的新方案。", sentence(problem))
+	return "核准後執行時發現原方案無法執行：" + statedProblem(problem)
 }
 
 // msgActionRejected tells the assignee that their approval could not be
 // carried out and a new card is coming.
 func msgActionRejected(t domain.Task, problem string) string {
-	return fmt.Sprintf("您核准的%s無法照原方案執行：%s\n助理會重新草擬，稍後送上新的審批卡片，請再確認一次。",
-		taskRef(t), sentence(problem))
+	return fmt.Sprintf("您核准的%s無法照原方案執行：%s\n助理會重新草擬，稍後送上新的審批卡片給您確認。",
+		taskRef(t), statedProblem(problem))
+}
+
+// statedProblem is a tool's explanation of why an action cannot run, as a
+// statement of fact ending in 「。」: a closing request addressed to whoever
+// called the tool (「…，請改選其他時段。」) is dropped, because neither the
+// assignee nor the card is the one to act on it.
+func statedProblem(problem string) string {
+	problem = strings.TrimSpace(problem)
+	for _, sep := range []string{"，請", "。請", "；請"} {
+		if i := strings.LastIndex(problem, sep); i > 0 {
+			problem = problem[:i]
+			break
+		}
+	}
+	return sentence(problem)
 }
 
 // msgReasonActionRejected is the failure reason when an approved action was
 // impossible after earlier actions of the same approval already ran.
 func msgReasonActionRejected(done []string, action, problem string) string {
 	return fmt.Sprintf("核准後已完成：%s；但「%s」無法執行：%s已停止處理，請確認後重新交辦剩下的部分。",
-		strings.Join(done, "、"), action, sentence(problem))
+		strings.Join(done, "、"), action, statedProblem(problem))
 }
 
 // sentence trims s and ends it with a full-width full stop unless it already

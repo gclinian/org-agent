@@ -66,12 +66,12 @@ func (b *Brain) supervise(req ports.ChatRequest, system string) (domain.ChatMess
 		named := findMentions(original, roster)
 		originalBare := isBareAnswer(original, named)
 		switch {
-		case bare && !originalBare:
+		case bare && !originalBare && looksLikeWork(original):
 			// "Who should do it?" answered with a name.
 			return dispatchAnswer(original, mentions, roster)
 		case len(mentions) == 0 && isCancellation(text):
 			return assistantText(cancelledReply), nil
-		case len(mentions) == 0 && originalBare && !isProgressQuestion(text):
+		case len(mentions) == 0 && originalBare && !isProgressQuestion(text) && !isCourtesy(text):
 			// "What should 小明 do?" answered with the work.
 			return dispatchWork(text, named)
 		}
@@ -79,15 +79,23 @@ func (b *Brain) supervise(req ports.ChatRequest, system string) (domain.ChatMess
 	if isProgressQuestion(text) {
 		return assistantText(b.progressReply(system, mentions)), nil
 	}
-	if len(mentions) == 0 {
-		return assistantText(unknownAssigneeReply(roster)), nil
-	}
 	if bare {
 		return assistantText(askWhatReply(mentions)), nil
 	}
+	assignees := addressees(text, mentions)
+	if len(assignees) == 0 {
+		switch {
+		case isCourtesy(text):
+			return assistantText(courtesyReply(text)), nil
+		case looksLikeWork(text):
+			return assistantText(unknownAssigneeReply(roster)), nil
+		default:
+			return assistantText(notedReply(roster)), nil
+		}
+	}
 
 	var cb callBuilder
-	for _, seg := range splitInstructions(text, mentions) {
+	for _, seg := range splitInstructions(text, assignees) {
 		title := deriveTitle(seg.text, seg.mentions)
 		for _, m := range seg.mentions {
 			if err := cb.add(ports.FuncDispatchTask, dispatchArgs(m, title, seg.text)); err != nil {
@@ -412,6 +420,10 @@ func deriveTitle(text string, mentions []mention) string {
 		return customer + "報價查詢"
 	case meeting && customer != "":
 		return customer + meetingKind(text) + "安排"
+	case meeting:
+		if party, _ := extractMeetingParty(text); party != "" {
+			return party + meetingKind(text) + "安排"
+		}
 	}
 
 	t := collapseSpace(text)
@@ -481,6 +493,163 @@ func (b *Brain) progressReply(system string, mentions []mention) string {
 // employeeMatches reports whether a task's assignee string refers to e.
 func employeeMatches(e ports.RosterEntry, assignee string) bool {
 	return domain.Employee{Name: e.Name, Aliases: e.Aliases}.MatchesName(assignee)
+}
+
+// addressMarkers, at the end of the words in front of a name, hand the
+// work to that person: 「請小明…」, 「幫我叫小明…」, 「交給美玲…」.
+var addressMarkers = []string{"請", "叫", "讓", "麻煩", "拜託", "交給", "交代", "派"}
+
+// handOverMarkers in front of a name hand over the work only when the name
+// is followed by a handling verb: 「給美玲處理」 but not 「寄給美玲」.
+var handOverMarkers = []string{"給", "找"}
+
+// handlingVerbs follow the name in 「給美玲處理」, 「找阿傑負責」.
+var handlingVerbs = []string{"處理", "負責", "辦", "去", "來", "幫忙", "跟進"}
+
+// addressFillers may open a clause in front of the addressed name:
+// 「另外小明…」, 「然後美華…」.
+var addressFillers = []string{"另外", "然後", "接著", "還有", "以及", "最後", "那", "再", "也", "並", "好", "嗯"}
+
+// contextWords after a name in its clause make it the subject of a remark,
+// not the person asked: 「小華今天請假」, 「美華也一起出席」.
+var contextWords = []string{"請假", "休假", "放假", "不在", "出差", "生病", "病假", "出席", "參加", "列席", "與會"}
+
+// conjunctions link a name to the addressed name before it: 「請美華和小明…」.
+var conjunctions = []string{"和", "、", "及", "與", "以及"}
+
+// addresseeSeparators end the clause around a name.
+const addresseeSeparators = "，,。；;！!？?\n：:"
+
+// addressees returns the mentions the request addresses: a name right after
+// 請/叫/讓/麻煩/交給 …, after 給/找 when a handling verb follows, at the start
+// of a clause (「小明，查一下…」), or joined by 和/、 to an addressed name. A
+// name mentioned as context, such as someone on leave (「小華今天請假」), a
+// recipient (「寄給美玲」), someone to meet or work with (「約小華」, 「跟小華一起」,
+// 「幫小華」) or an attendee (「美華也一起出席」), gets no task.
+func addressees(text string, mentions []mention) []mention {
+	var out []mention
+	addressed := make([]bool, len(mentions))
+	for i, m := range mentions {
+		clauseStart := 0
+		if k := strings.LastIndexAny(text[:m.pos], addresseeSeparators); k >= 0 {
+			_, size := utf8.DecodeRuneInString(text[k:])
+			clauseStart = k + size
+		}
+		prefix := strings.TrimSpace(text[clauseStart:m.pos])
+		rest := text[m.end:]
+		if k := strings.IndexAny(rest, addresseeSeparators); k >= 0 {
+			rest = rest[:k]
+		}
+		rest = strings.TrimSpace(rest)
+		context := containsAny(rest, contextWords)
+
+		switch {
+		case i > 0 && addressed[i-1] && slices.Contains(conjunctions, strings.TrimSpace(text[mentions[i-1].end:m.pos])):
+			addressed[i] = !context
+		case hasAnySuffix(prefix, addressMarkers):
+			addressed[i] = !context
+		case hasAnySuffix(prefix, handOverMarkers):
+			addressed[i] = hasAnyPrefix(rest, handlingVerbs)
+		case trimFillers(prefix) == "":
+			addressed[i] = !context
+		}
+		if addressed[i] {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func trimFillers(s string) string {
+	for changed := true; changed; {
+		changed = false
+		s = strings.TrimFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsPunct(r) })
+		for _, f := range addressFillers {
+			if strings.HasPrefix(s, f) {
+				s, changed = strings.TrimPrefix(s, f), true
+			}
+		}
+	}
+	return s
+}
+
+func containsAny(s string, words []string) bool {
+	for _, w := range words {
+		if strings.Contains(s, w) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAnySuffix(s string, words []string) bool {
+	for _, w := range words {
+		if strings.HasSuffix(s, w) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAnyPrefix(s string, words []string) bool {
+	for _, w := range words {
+		if strings.HasPrefix(s, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// courtesyWords are whole messages of thanks, acknowledgement or greeting.
+var courtesyWords = []string{
+	"麻煩你了", "麻煩了", "辛苦你了", "辛苦了", "辛苦", "謝謝你", "謝謝您", "謝謝", "感謝", "多謝", "謝啦", "謝了", "3q", "thanks", "thank you", "thx",
+	"不客氣", "沒問題", "知道了", "了解", "瞭解", "收到", "好的", "好喔", "好哦", "好啊", "好滴", "好", "ok", "okay", "讚", "太好了", "很好",
+	"嗯嗯", "嗯", "對", "是的", "你好", "您好", "哈囉", "嗨", "hi", "hello", "早安", "午安", "晚安", "👍", "🙏",
+}
+
+// isCourtesy reports whether text is only courtesy or chit-chat such as
+// 「好，謝謝」, 「OK 收到」 or 「辛苦了！」.
+func isCourtesy(text string) bool {
+	t := strings.ToLower(text)
+	for _, w := range courtesyWords {
+		t = strings.ReplaceAll(t, w, " ")
+	}
+	t = strings.TrimFunc(t, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) || r == '～' || r == '~'
+	})
+	return t == "" && strings.TrimSpace(text) != ""
+}
+
+// workKeywords mark a work request even when nobody is named.
+var workKeywords = []string{
+	"報價", "开会", "開會", "會議", "檢討", "查", "整理", "安排", "寄", "準備", "處理", "聯絡", "聯繫", "回覆",
+	"確認", "拜訪", "提供", "統計", "彙整", "製作", "規劃", "追蹤", "跟進", "通知", "預約", "訂",
+}
+
+// looksLikeWork reports whether text asks for work to be done: it has a
+// dispatch verb (請假 and 請問 do not count) or a task keyword such as 報價,
+// 開會, 查, 整理 or 約.
+func looksLikeWork(text string) bool {
+	t := strings.NewReplacer("請假", "", "請問", "", "謝謝", "").Replace(text)
+	return containsAny(t, dispatchVerbs) || containsAny(t, workKeywords) || mentionsMeeting(t)
+}
+
+// courtesyReply answers thanks or an acknowledgement briefly. It never ends
+// in a question, so the next message is not read as an answer.
+func courtesyReply(text string) string {
+	if containsAny(strings.ToLower(text), []string{"謝", "感謝", "辛苦", "麻煩", "3q", "thank", "thx"}) {
+		return "不客氣！有新的工作要交辦時，直接告訴我要請誰處理什麼事就可以了。"
+	}
+	return "好的！有新的工作要交辦時，直接告訴我要請誰處理什麼事就可以了。"
+}
+
+// notedReply answers a remark that is neither a request nor a courtesy. It
+// does not ask anything either.
+func notedReply(roster []ports.RosterEntry) string {
+	if len(roster) == 0 {
+		return "了解。目前沒有可以交辦的團隊成員。"
+	}
+	return "了解。需要交辦工作時，請告訴我要請誰處理什麼事，例如「請" + roster[0].Name + "…」。"
 }
 
 // unknownAssigneeReply explains that no assignee could be identified and,

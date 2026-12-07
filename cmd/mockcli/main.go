@@ -135,10 +135,15 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) 
 
 // ---- send / approve / reject / outbox ---------------------------------------
 
+// voiceFlagHelp describes -voice: the mock channel takes the text of a
+// voice event without audio as its transcription, so speech-to-text is not
+// exercised.
+const voiceFlagHelp = "模擬語音訊息：文字直接當成轉寫結果，不經過語音轉文字（STT）；要測試 STT 請用 make preflight，或在 /webhooks/mock 送 audio_base64"
+
 func runSend(ctx context.Context, c *client, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("send", flag.ContinueOnError)
 	as := fs.String("as", "mock-boss", "傳送者的 mock 帳號")
-	voice := fs.Bool("voice", false, "模擬語音訊息（文字視為語音內容，會走語音轉文字路徑）")
+	voice := fs.Bool("voice", false, voiceFlagHelp)
 	wait := fs.Duration("wait", 0, "傳送後等待 Bot 回覆的時間，例如 30s（0 = 不等待）")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -246,7 +251,7 @@ func follow(ctx context.Context, c *client, user string, after int64, d time.Dur
 const chatHelp = `直接輸入文字即可傳送訊息。指令：
   /approve            點擊最新審批卡片的「核准並回報老闆」
   /reject [意見]      點擊「退回修改」；可直接附上修改意見
-  /voice <內容>       模擬語音訊息
+  /voice <內容>       模擬語音訊息（內容直接當成轉寫結果，不經過語音轉文字）
   /help               顯示本說明
   /quit               離開
 `

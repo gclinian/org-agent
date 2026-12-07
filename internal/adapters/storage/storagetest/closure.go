@@ -97,22 +97,86 @@ func runClaimClosure(t *testing.T, factory Factory) {
 		expectErr(t, "ClaimClosure(missing)", err, ports.ErrNotFound)
 	})
 
-	t.Run("RecordDeliveryFailureReleases", func(t *testing.T) {
+	// A recorded failure no longer gives the claim back: a late failure of
+	// some other delivery (a card worker whose snapshot is out of date) must
+	// not release the claim of the worker that is sending the closure.
+	t.Run("ClaimSurvivesARecordedFailure", func(t *testing.T) {
 		b := factory(t)
 		task := terminal(t, b, domain.StatusCompleted)
-		claim(t, b, task.ID, now)
+		claimed := claim(t, b, task.ID, now)
 		failedAt := now.Add(10 * time.Second)
-		got, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, failedAt)
+		got, err := b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, domain.StatusCompleted, task.Revision, failedAt)
 		if err != nil {
 			t.Fatalf("RecordDeliveryFailure: %v", err)
 		}
-		if got.ClosureClaimedUntil != nil || mustGet(t, b, task.ID).ClosureClaimedUntil != nil {
-			t.Fatalf("RecordDeliveryFailure kept the claim until %v", got.ClosureClaimedUntil)
+		if !sameTimePtr(got.ClosureClaimedUntil, claimed.ClosureClaimedUntil) ||
+			!sameTimePtr(mustGet(t, b, task.ID).ClosureClaimedUntil, claimed.ClosureClaimedUntil) {
+			t.Fatalf("RecordDeliveryFailure changed the claim to %v, want %v", got.ClosureClaimedUntil, claimed.ClosureClaimedUntil)
 		}
-		// The next worker may claim at once, long before the hold would end.
-		again := claim(t, b, task.ID, failedAt)
-		if again.DeliveryFailures != 1 || !sameTime(again.UpdatedAt, failedAt) {
-			t.Fatalf("claim after the failure returned %s", dump(again))
+		_, err = b.Tasks.ClaimClosure(t.Context(), task.ID, failedAt, hold)
+		expectErr(t, "ClaimClosure(after a recorded failure)", err, ports.ErrConflict)
+		// A failure of a state the task has left changes nothing either.
+		_, err = b.Tasks.RecordDeliveryFailure(t.Context(), task.ID, domain.StatusWaitingApproval, task.Revision, failedAt)
+		expectErr(t, "RecordDeliveryFailure(stale card)", err, ports.ErrConflict)
+		if got := mustGet(t, b, task.ID).ClosureClaimedUntil; !sameTimePtr(got, claimed.ClosureClaimedUntil) {
+			t.Fatalf("a refused RecordDeliveryFailure changed the claim to %v", got)
+		}
+	})
+
+	t.Run("ReleaseClosure", func(t *testing.T) {
+		b := factory(t)
+		task := terminal(t, b, domain.StatusFailed)
+		// A claim at an instant with nanoseconds: what ClaimClosure returned
+		// must match the stored claim on every backend.
+		at := now.Add(123456789 * time.Nanosecond)
+		claimed := claim(t, b, task.ID, at)
+		release := func(until time.Time) {
+			t.Helper()
+			if err := b.Tasks.ReleaseClosure(t.Context(), task.ID, until); err != nil {
+				t.Fatalf("ReleaseClosure(%v): %v", until, err)
+			}
+		}
+		// Another claim's expiry is ignored.
+		release(claimed.ClosureClaimedUntil.Add(-time.Millisecond))
+		release(claimed.ClosureClaimedUntil.Add(time.Second))
+		if got := mustGet(t, b, task.ID).ClosureClaimedUntil; !sameTimePtr(got, claimed.ClosureClaimedUntil) {
+			t.Fatalf("releasing another claim changed it to %v", got)
+		}
+		// The matching claim is released and ClaimClosure succeeds at once.
+		release(*claimed.ClosureClaimedUntil)
+		got := mustGet(t, b, task.ID)
+		if got.ClosureClaimedUntil != nil {
+			t.Fatalf("after ReleaseClosure: claimed until %v", got.ClosureClaimedUntil)
+		}
+		assertTask(t, task, got)
+		next := claim(t, b, task.ID, at.Add(time.Second))
+		// The first worker's late release cannot free its successor's claim.
+		release(*claimed.ClosureClaimedUntil)
+		if got := mustGet(t, b, task.ID).ClosureClaimedUntil; !sameTimePtr(got, next.ClosureClaimedUntil) {
+			t.Fatalf("a stale release changed the successor's claim to %v, want %v", got, next.ClosureClaimedUntil)
+		}
+		// A claim that expired and was taken over, likewise.
+		third := claim(t, b, task.ID, next.ClosureClaimedUntil.Add(time.Second))
+		release(*next.ClosureClaimedUntil)
+		if got := mustGet(t, b, task.ID).ClosureClaimedUntil; !sameTimePtr(got, third.ClosureClaimedUntil) {
+			t.Fatalf("an expired claim's release changed the successor's claim to %v, want %v", got, third.ClosureClaimedUntil)
+		}
+		// After MarkClosureNotified there is nothing to release, and the
+		// closure stays notified.
+		if err := b.Tasks.MarkClosureNotified(t.Context(), task.ID, now.Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		release(*third.ClosureClaimedUntil)
+		_, err := b.Tasks.ClaimClosure(t.Context(), task.ID, now.Add(2*time.Hour), hold)
+		expectErr(t, "ClaimClosure(after notified and released)", err, ports.ErrConflict)
+		// Unknown tasks and tasks without a claim are ignored.
+		if err := b.Tasks.ReleaseClosure(t.Context(), domain.NewID(), now); err != nil {
+			t.Fatalf("ReleaseClosure(unknown): %v", err)
+		}
+		other := terminal(t, b, domain.StatusCompleted)
+		release2 := b.Tasks.ReleaseClosure(t.Context(), other.ID, now)
+		if release2 != nil || mustGet(t, b, other.ID).ClosureClaimedUntil != nil {
+			t.Fatalf("ReleaseClosure(no claim) = %v", release2)
 		}
 	})
 

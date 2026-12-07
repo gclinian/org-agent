@@ -4,17 +4,31 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/gclinian/org-agent/internal/domain"
 )
 
 // Topics used by the service.
 const (
-	// TopicIncomingEvent carries a JSON domain.IncomingEvent, keyed by
+	// TopicIncomingEvent carries a JSON IncomingEventPayload, keyed by
 	// "<channel>:<external user id>" so one user's events stay in order.
 	TopicIncomingEvent = "channel.incoming"
 	// TopicTaskAdvance carries a JSON TaskAdvancePayload, keyed by task ID.
 	// It means "look at this task and do whatever its state requires".
 	TopicTaskAdvance = "task.advance"
 )
+
+// IncomingEventPayload is the payload of TopicIncomingEvent: one queued copy
+// of an inbound event.
+type IncomingEventPayload struct {
+	Event domain.IncomingEvent `json:"event"`
+	// Delivery numbers the copy: 1 for the copy queued when the event was
+	// accepted, InboxEntry.Deliveries for a copy the reconciler handed out
+	// again. The worker passes it to EventInbox.StartProcessing, which
+	// refuses the copy while another copy is handling the event. Zero means
+	// the copy did not come from the inbox.
+	Delivery int `json:"delivery,omitempty"`
+}
 
 // TaskAdvancePayload is the payload of TopicTaskAdvance.
 type TaskAdvancePayload struct {

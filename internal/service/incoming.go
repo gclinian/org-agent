@@ -129,20 +129,49 @@ func (o *Orchestrator) handleText(ctx context.Context, r *replier, sender domain
 			r.text(ctx, msgRedraftInProgress(*redrafting))
 			return nil
 		}
+		handled, err := o.noteDuringRedraft(ctx, r, sender, text, pending)
+		if err != nil || handled {
+			return err
+		}
 		return o.dispatch(ctx, r, sender, ev, text, pending)
 	}
 	return o.guide(ctx, r, sender)
 }
 
+// noteDuringRedraft answers a dispatcher who has a task of their own being
+// redrafted and whose text names none of their subordinates: the text most
+// likely belongs to that redraft (a follow-up note), so it is neither
+// planned nor dispatched, and they are told it is not added to the running
+// redraft. Asking the supervisor agent would only produce a "who should do
+// it?" question, whose answer would turn the note into somebody's task. It
+// reports whether it answered.
+func (o *Orchestrator) noteDuringRedraft(ctx context.Context, r *replier, sender domain.Employee, text string,
+	pending *domain.Task) (bool, error) {
+	redrafting, err := o.redraftingTasks(ctx, sender.ID)
+	if err != nil || len(redrafting) == 0 {
+		return false, err
+	}
+	named, err := o.namesSubordinate(ctx, sender, text)
+	if err != nil || named {
+		return false, err
+	}
+	r.log.Info("text during a redraft names nobody on the team; not planned", slog.String("task_id", redrafting[0].ID))
+	reply := msgRedraftInProgress(redrafting[0])
+	if pending != nil {
+		reply += "\n\n" + msgFeedbackStillPending(*pending)
+	}
+	r.text(ctx, reply)
+	return true, nil
+}
+
 // answerEmptyText answers a text message without content: a LINE fill-in
 // such as 「修改意見：」 sent as it is. Whoever owes feedback is asked for it
-// again; everybody else gets the generic help.
+// again; everybody else is told that nothing waits for their feedback.
 func (o *Orchestrator) answerEmptyText(ctx context.Context, r *replier, sender domain.Employee) error {
 	task, err := o.tasks.LatestAwaitingFeedback(ctx, sender.ID)
 	switch {
 	case errors.Is(err, ports.ErrNotFound):
-		r.text(ctx, msgUnsupportedDefault)
-		return nil
+		return o.answerNoFeedbackAwaited(ctx, r, sender)
 	case err != nil:
 		return fmt.Errorf("find task awaiting feedback from %s: %w", sender.ID, err)
 	}
@@ -164,10 +193,22 @@ func (o *Orchestrator) answerEmptyText(ctx context.Context, r *replier, sender d
 //
 // When text is taken as a new instruction the task keeps waiting and is
 // returned as pending, so the answer can remind the sender of it.
+//
+// Text marked as explicit feedback while none of the sender's tasks waits
+// for feedback (typed in the box an outdated card's reject button opened)
+// is never taken as an instruction: the sender is told that nothing waits
+// for their feedback (answerNoFeedbackAwaited).
+//
+// When another of the sender's tasks still waits for feedback after this
+// one took the text, the acknowledgement says so: their next message will
+// be taken as that task's feedback.
 func (o *Orchestrator) takeFeedback(ctx context.Context, r *replier, sender domain.Employee, ev domain.IncomingEvent,
 	text string) (handled bool, pending *domain.Task, err error) {
 	task, err := o.tasks.LatestAwaitingFeedback(ctx, sender.ID)
 	if errors.Is(err, ports.ErrNotFound) {
+		if ev.ExplicitFeedback {
+			return true, nil, o.answerNoFeedbackAwaited(ctx, r, sender)
+		}
 		return false, nil, nil
 	}
 	if err != nil {
@@ -212,9 +253,59 @@ func (o *Orchestrator) takeFeedback(ctx context.Context, r *replier, sender doma
 		return false, nil, err
 	}
 	r.log.Info("feedback received", slog.String("task_id", task.ID))
-	r.text(ctx, msgRedrafting(*updated))
+	r.text(ctx, o.redraftingReply(ctx, r.log, sender, *updated))
 	o.nudge(ctx, task.ID)
 	return true, nil, nil
+}
+
+// redraftingReply acknowledges feedback taken for task. When another of
+// the sender's tasks still waits for feedback, it adds that their next
+// message goes to that task. A failing lookup only costs the addition.
+func (o *Orchestrator) redraftingReply(ctx context.Context, log *slog.Logger, sender domain.Employee, task domain.Task) string {
+	next, err := o.tasks.LatestAwaitingFeedback(ctx, sender.ID)
+	switch {
+	case errors.Is(err, ports.ErrNotFound):
+	case err != nil:
+		log.Warn("cannot look up other tasks awaiting feedback", slog.Any("error", err))
+	case next.ID != task.ID:
+		return msgRedraftingWithNext(task, *next)
+	}
+	return msgRedrafting(task)
+}
+
+// answerNoFeedbackAwaited answers feedback (explicit, or the empty fill-in)
+// from a sender none of whose tasks waits for feedback: the text goes
+// nowhere. It names the sender's task being redrafted, or else the cards
+// still waiting for their approval.
+func (o *Orchestrator) answerNoFeedbackAwaited(ctx context.Context, r *replier, sender domain.Employee) error {
+	redrafting, err := o.redraftingTasks(ctx, sender.ID)
+	if err != nil {
+		return err
+	}
+	if len(redrafting) > 0 {
+		r.text(ctx, msgRedraftInProgress(redrafting[0]))
+		return nil
+	}
+	waiting, err := o.waitingApproval(ctx, sender.ID)
+	if err != nil {
+		return err
+	}
+	r.text(ctx, msgNoFeedbackAwaited(waiting))
+	return nil
+}
+
+// waitingApproval returns the assignee's tasks whose cards wait for their
+// approval, newest first (at most five).
+func (o *Orchestrator) waitingApproval(ctx context.Context, assigneeID string) ([]domain.Task, error) {
+	waiting, err := o.tasks.List(ctx, ports.TaskFilter{
+		AssigneeID: assigneeID,
+		Statuses:   []domain.TaskStatus{domain.StatusWaitingApproval},
+		Limit:      5,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list tasks waiting for %s: %w", assigneeID, err)
+	}
+	return waiting, nil
 }
 
 // namesSubordinate reports whether text mentions one of the sender's
@@ -267,7 +358,10 @@ func (o *Orchestrator) repeatedFeedback(ctx context.Context, sender domain.Emplo
 }
 
 // dispatch lets the supervisor agent turn text into tasks and acknowledges
-// them in one message. pending is the sender's own task still waiting for
+// them in one message. A task's OriginalRequest is what the supervisor
+// actually asked for (resolvedRequest): when text answers the agent's
+// clarifying question, that is the request the question was about plus the
+// answer. pending is the sender's own task still waiting for
 // their feedback, if any; the answer reminds them of it. When nothing was
 // dispatched and one of the sender's own tasks is being redrafted, the text
 // may well have been meant for that redraft (a follow-up note), so the
@@ -282,8 +376,9 @@ func (o *Orchestrator) dispatch(ctx context.Context, r *replier, sender domain.E
 	if err != nil {
 		return fmt.Errorf("list recent tasks of %s: %w", sender.ID, err)
 	}
+	history := o.loadHistory(ctx, r.log, sender.ID)
 	plan, err := o.supervisor.Plan(ctx, ports.SupervisorInput{
-		Sender: sender, Team: team, Text: text, History: o.loadHistory(ctx, r.log, sender.ID),
+		Sender: sender, Team: team, Text: text, History: history,
 		RecentTasks: recent, Now: o.clock.Now(),
 	})
 	if err != nil {
@@ -300,6 +395,7 @@ func (o *Orchestrator) dispatch(ctx context.Context, r *replier, sender domain.E
 		plan = &ports.SupervisorPlan{}
 	}
 
+	request := resolvedRequest(history, text)
 	var (
 		created     []dispatched
 		unreachable []domain.Employee
@@ -326,7 +422,7 @@ func (o *Orchestrator) dispatch(ctx context.Context, r *replier, sender domain.E
 		}
 		k := perAssignee[assignee.ID]
 		perAssignee[assignee.ID]++
-		task, err := o.createTask(ctx, sender, assignee, d, ev, text, k)
+		task, err := o.createTask(ctx, sender, assignee, d, ev, request, k)
 		if err != nil {
 			return err
 		}
@@ -426,17 +522,51 @@ func dedupKey(ev domain.IncomingEvent, assigneeID string, k int) string {
 	return fmt.Sprintf("%s:%s:%s:%d", ev.Channel, ev.ID, assigneeID, k)
 }
 
+// resolvedRequest is the supervisor's request that text completes. When
+// the stored conversation ends in the agent asking a question (a line
+// ending in ？ or ?), text is the answer: the request is the user turn the
+// questions started from, followed by every answer, e.g.
+// 「幫我叫阿德查一下大安科技上季的報價（補充：小明）」 (several answers are
+// joined with 「；」). Otherwise text is the request itself.
+func resolvedRequest(history []domain.ChatMessage, text string) string {
+	answers := []string{text}
+	i := len(history) - 1
+	for i >= 1 && history[i].Role == domain.ChatRoleAssistant && asksQuestion(history[i].Content) &&
+		history[i-1].Role == domain.ChatRoleUser {
+		turn := strings.TrimSpace(history[i-1].Content)
+		if i >= 2 && history[i-2].Role == domain.ChatRoleAssistant && asksQuestion(history[i-2].Content) {
+			answers = append([]string{turn}, answers...) // an earlier answer
+			i -= 2
+			continue
+		}
+		return fmt.Sprintf("%s（補充：%s）", turn, strings.Join(answers, "；"))
+	}
+	return text
+}
+
+// asksQuestion reports whether an answer of the agent asks something: one
+// of its lines ends in a question mark.
+func asksQuestion(reply string) bool {
+	for line := range strings.Lines(reply) {
+		line = strings.TrimSpace(line)
+		if strings.HasSuffix(line, "？") || strings.HasSuffix(line, "?") {
+			return true
+		}
+	}
+	return false
+}
+
 // createTask stores one dispatched task (idempotently, by DedupKey) and
-// queues it. On a redelivered event it returns the task created the first
-// time, as stored.
+// queues it. request becomes its OriginalRequest. On a redelivered event it
+// returns the task created the first time, as stored.
 func (o *Orchestrator) createTask(ctx context.Context, sender, assignee domain.Employee, d ports.DispatchPlan,
-	ev domain.IncomingEvent, text string, k int) (domain.Task, error) {
+	ev domain.IncomingEvent, request string, k int) (domain.Task, error) {
 	now := o.clock.Now()
 	task := domain.Task{
 		ID:              domain.NewID(),
 		Title:           d.Title,
 		Instructions:    d.Instructions,
-		OriginalRequest: text,
+		OriginalRequest: request,
 		AssignerID:      sender.ID,
 		AssigneeID:      assignee.ID,
 		SourceChannel:   ev.Channel,
@@ -485,13 +615,9 @@ func (o *Orchestrator) guide(ctx context.Context, r *replier, sender domain.Empl
 		r.text(ctx, msgRedraftInProgress(redrafting[0]))
 		return nil
 	}
-	waiting, err := o.tasks.List(ctx, ports.TaskFilter{
-		AssigneeID: sender.ID,
-		Statuses:   []domain.TaskStatus{domain.StatusWaitingApproval},
-		Limit:      5,
-	})
+	waiting, err := o.waitingApproval(ctx, sender.ID)
 	if err != nil {
-		return fmt.Errorf("list tasks waiting for %s: %w", sender.ID, err)
+		return err
 	}
 	r.text(ctx, msgStaffGuidance(waiting))
 	return nil

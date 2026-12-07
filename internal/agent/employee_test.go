@@ -795,6 +795,19 @@ func assertSchemaKeywords(t *testing.T, path string, node map[string]any) {
 	}
 }
 
+func TestEmployeePromptWidensTheSearchWhenTheWindowIsFull(t *testing.T) {
+	sys := employeeSystemPrompt(draftInput(), taipei)
+	for _, want := range []string{"沒有空檔時，不要放棄安排會議", "擴大範圍查詢", "同一天的其他時段", "之後的工作日",
+		"最接近原本要求的空檔", "原本要求的時段已滿", "擴大查詢後仍完全沒有空檔"} {
+		if !strings.Contains(sys, want) {
+			t.Errorf("system prompt misses %q", want)
+		}
+	}
+	if strings.Count(sys, "\n12. ") != 0 || !strings.Contains(sys, "\n11. 一律使用台灣繁體中文") {
+		t.Errorf("the rules are not numbered 1–11:\n%s", sys)
+	}
+}
+
 func TestEmployeePromptAsksForLocalOffsetAndAlternatives(t *testing.T) {
 	sys := employeeSystemPrompt(draftInput(), taipei)
 	for _, want := range []string{"+08:00", "不要用 Z", "meeting.alternatives", "notes"} {

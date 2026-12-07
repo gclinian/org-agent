@@ -50,6 +50,15 @@ var errAudioTooLarge = errors.New("audio exceeds size limit")
 // request_timeout. When webhook redelivery is enabled LINE may then send the
 // same event again (same webhookEventId, isRedelivery true); voiceCache
 // keeps this process from transcribing it a second time.
+//
+// Because of that delay, a text a user types right after a voice message
+// would otherwise overtake it (LINE sends the two as separate, concurrent
+// webhooks). A request therefore returns only after every earlier request of
+// the same user that carried a voice message has been handed to the core,
+// waiting at most the voice timeout plus a margin (see orderGate). The gate
+// is per process: with several replicas behind a load balancer the two
+// webhooks can reach different replicas and the order is then not
+// guaranteed.
 func (a *Adapter) ParseWebhook(r *http.Request) ([]domain.IncomingEvent, error) {
 	signature := r.Header.Get(SignatureHeader)
 	if signature == "" {
@@ -75,6 +84,19 @@ func (a *Adapter) ParseWebhook(r *http.Request) ([]domain.IncomingEvent, error) 
 		return nil, fmt.Errorf("line: decode webhook: %w: %w", ports.ErrBadWebhook, err)
 	}
 
+	// Keep this request behind the same users' earlier voice-carrying
+	// requests (see orderGate). If conversion panics the ticket is released
+	// at once, so later requests are not held for nothing.
+	entered := time.Now()
+	users, voiceUsers := orderUsers(cb.Events)
+	earlier, ticket := a.order.join(users, voiceUsers)
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			a.order.release(ticket)
+		}
+	}()
+
 	// LINE may give up on the HTTP request before a voice message has been
 	// downloaded and transcribed. The events are ours to process either way,
 	// so that work is detached from the request's cancellation and bounded
@@ -89,6 +111,9 @@ func (a *Adapter) ParseWebhook(r *http.Request) ([]domain.IncomingEvent, error) 
 		}
 		events = append(events, ev)
 	}
+	a.order.wait(ctx, earlier, entered.Add(a.voiceTimeout+a.order.margin))
+	a.order.handOff(r.Context(), ticket)
+	handedOff = true
 	a.log.DebugContext(ctx, "line webhook parsed", "received", len(cb.Events), "accepted", len(events))
 	return events, nil
 }

@@ -101,7 +101,7 @@ func (o *Orchestrator) rejectWithFeedback(ctx context.Context, r *replier, sende
 		return err
 	}
 	r.log.Info("draft rejected with feedback", slog.Int("revision", a.Revision))
-	r.text(ctx, msgRedrafting(*task))
+	r.text(ctx, o.redraftingReply(ctx, r.log, sender, *task))
 	o.nudge(ctx, task.ID)
 	return nil
 }
@@ -121,8 +121,30 @@ func (o *Orchestrator) requestRevision(ctx context.Context, r *replier, sender d
 		return err
 	}
 	r.log.Info("draft rejected; waiting for feedback", slog.Int("revision", a.Revision))
-	r.text(ctx, msgAskForFeedback(*task))
+	r.text(ctx, o.askForFeedback(ctx, r.log, *task))
 	return nil
+}
+
+// askForFeedback asks for the feedback of task, just rejected. When another
+// of the assignee's tasks also waits for feedback, it says that the next
+// message goes to this card and that the other one is asked for afterwards.
+// A failing lookup only costs that addition.
+func (o *Orchestrator) askForFeedback(ctx context.Context, log *slog.Logger, task domain.Task) string {
+	waiting, err := o.tasks.List(ctx, ports.TaskFilter{
+		AssigneeID: task.AssigneeID,
+		Statuses:   []domain.TaskStatus{domain.StatusRevisionRequested},
+		Limit:      5,
+	})
+	if err != nil {
+		log.Warn("cannot look up other tasks awaiting feedback", slog.Any("error", err))
+		return msgAskForFeedback(task)
+	}
+	for _, other := range waiting {
+		if other.ID != task.ID {
+			return msgAskForFeedbackBefore(task, other)
+		}
+	}
+	return msgAskForFeedback(task)
 }
 
 // reopenFeedback handles a second reject click on a card whose task already
@@ -144,7 +166,7 @@ func (o *Orchestrator) reopenFeedback(ctx context.Context, r *replier, a domain.
 		return err
 	}
 	r.log.Info("repeated reject; waiting for feedback again", slog.Int("revision", a.Revision))
-	r.text(ctx, msgAskForFeedback(*task))
+	r.text(ctx, o.askForFeedback(ctx, r.log, *task))
 	return nil
 }
 

@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/gclinian/org-agent/internal/adapters/channel/line"
 	"github.com/gclinian/org-agent/internal/adapters/channel/mock"
 	"github.com/gclinian/org-agent/internal/adapters/storage/demodata"
 	"github.com/gclinian/org-agent/internal/adapters/storage/memory"
@@ -92,6 +94,10 @@ type harnessOptions struct {
 	llm         ports.LLMProvider
 	wrapBus     func(ports.EventBus) ports.EventBus
 	wrapChannel func(ports.ChannelAdapter) ports.ChannelAdapter
+	wrapInbox   func(ports.EventInbox) ports.EventInbox
+	// env adds to (or overrides) the harness's environment.
+	env           map[string]string
+	configureLINE func(*line.Config)
 }
 
 type harnessOption func(*harnessOptions)
@@ -110,6 +116,18 @@ func withWrapBus(w func(ports.EventBus) ports.EventBus) harnessOption {
 
 func withWrapChannel(w func(ports.ChannelAdapter) ports.ChannelAdapter) harnessOption {
 	return func(o *harnessOptions) { o.wrapChannel = w }
+}
+
+func withEnv(env map[string]string) harnessOption {
+	return func(o *harnessOptions) { o.env = env }
+}
+
+func withLINE(configure func(*line.Config)) harnessOption {
+	return func(o *harnessOptions) { o.configureLINE = configure }
+}
+
+func withWrapInbox(w func(ports.EventInbox) ports.EventInbox) harnessOption {
+	return func(o *harnessOptions) { o.wrapInbox = w }
 }
 
 // backends lists the storage backends to run a scenario on.
@@ -151,6 +169,7 @@ func newHarness(t *testing.T, backend string, opts ...harnessOption) *harness {
 	if backend == config.StoragePostgres {
 		env["DATABASE_URL"] = isolatedSchemaURL(t)
 	}
+	maps.Copy(env, o.env)
 	cfg, err := config.LoadFrom(func(k string) (string, bool) { v, ok := env[k]; return v, ok })
 	if err != nil {
 		t.Fatalf("config: %v", err)
@@ -174,7 +193,8 @@ func newHarness(t *testing.T, backend string, opts ...harnessOption) *harness {
 	defer cancel()
 	a, err := app.New(ctx, app.Options{
 		Config: cfg, Logger: logger, Clock: clock, LLM: o.llm,
-		WrapBus: o.wrapBus, WrapChannel: o.wrapChannel,
+		WrapBus: o.wrapBus, WrapChannel: o.wrapChannel, WrapInbox: o.wrapInbox,
+		ConfigureLINE: o.configureLINE,
 	})
 	if err != nil {
 		t.Fatalf("app.New: %v", err)
@@ -532,9 +552,10 @@ func TestFullApprovalLoop(t *testing.T) {
 		if !strings.Contains(revised.RevisionNote, demoFeedback) {
 			t.Errorf("revision note = %q", revised.RevisionNote)
 		}
-		// The summary quotes the reviewer's words, not the instructions the
-		// agent wrapped around them when asking the model for a redraft.
-		if !strings.Contains(revised.Summary, demoFeedback) || strings.Contains(revised.Summary, "submit_draft") ||
+		// The feedback is shown through the revision note; the summary states
+		// the new result and never leaks the instructions the agent wrapped
+		// around the feedback when asking the model for a redraft.
+		if !strings.Contains(revised.Summary, "大安科技報價檢討會") || strings.Contains(revised.Summary, "submit_draft") ||
 			strings.Contains(revised.Summary, "退回修改") || strings.Contains(revised.Summary, "reviewer_feedback") {
 			t.Errorf("revised summary = %q", revised.Summary)
 		}

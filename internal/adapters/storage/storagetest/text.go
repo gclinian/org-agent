@@ -131,11 +131,14 @@ func runPoison(t *testing.T, factory Factory, p poison) {
 		if err := b.Inbox.MarkProcessed(t.Context(), idEvent.Channel, idEvent.ID, Today.Add(2*time.Hour)); err != nil {
 			t.Fatalf("MarkProcessed(original ID): %v", err)
 		}
-		if proceed, err := b.Inbox.StartProcessing(t.Context(), idEvent.Channel, domain.CleanText(idEvent.ID), Today.Add(2*time.Hour)); err != nil || proceed {
+		if proceed, err := b.Inbox.StartProcessing(t.Context(), idEvent.Channel, domain.CleanText(idEvent.ID), 1, Today.Add(2*time.Hour), time.Minute); err != nil || proceed {
 			t.Fatalf("StartProcessing(processed) = %v, %v; want false", proceed, err)
 		}
 		if err := b.Inbox.Release(t.Context(), idEvent.Channel, idEvent.ID); err != nil {
 			t.Fatalf("Release(original ID): %v", err)
+		}
+		if err := b.Inbox.StopProcessing(t.Context(), idEvent.Channel, idEvent.ID, 1); err != nil {
+			t.Fatalf("StopProcessing(original ID): %v", err)
 		}
 	})
 

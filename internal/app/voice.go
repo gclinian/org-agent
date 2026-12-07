@@ -16,6 +16,13 @@ import (
 // API (STT_MODE=gemini) accepts M4A, the format of LINE voice messages.
 const geminiHost = "generativelanguage.googleapis.com"
 
+// openAIOnlyHost reports whether host serves only OpenAI's API (OpenAI
+// itself or an Azure OpenAI resource): it has no Google generateContent
+// endpoint, so STT_MODE=gemini against it fails on every voice message.
+func openAIOnlyHost(host string) bool {
+	return host == "api.openai.com" || strings.HasSuffix(host, ".openai.azure.com")
+}
+
 // sttReporter is implemented by the real LLM client: it reports the
 // resolved speech-to-text mode (never "auto"; "off" when STT_MODE=off or
 // STT_MODEL is empty).
@@ -55,8 +62,8 @@ func logVoiceSetup(log *slog.Logger, cfg config.LLMConfig, model ports.LLMProvid
 	}
 }
 
-// voiceWarning is one finding of voiceSetupWarnings.
-type voiceWarning struct {
+// setupWarning is one finding of voiceSetupWarnings or modelSetupWarnings.
+type setupWarning struct {
 	level slog.Level
 	msg   string
 	attrs []any
@@ -68,21 +75,57 @@ func sttHost(cfg config.LLMConfig) string {
 	if base == "" {
 		base = cfg.BaseURL
 	}
+	return hostOf(base)
+}
+
+// hostOf returns the lower-case host of a base URL ("" when unparsable).
+func hostOf(base string) string {
 	if u, err := url.Parse(base); err == nil {
 		return strings.ToLower(u.Hostname())
 	}
 	return ""
 }
 
+// IsOpenAIReasoning reports whether the chat model is an OpenAI model that
+// does function calling over Chat Completions only with reasoning_effort
+// "none" (the GPT-6 family). The server warns about it at startup and
+// preflight checks it.
+func IsOpenAIReasoning(cfg config.LLMConfig) bool {
+	m := strings.ToLower(cfg.Model)
+	return strings.HasPrefix(m, "gpt-6") || (hostOf(cfg.BaseURL) == "api.openai.com" && strings.HasPrefix(m, "gpt-") && !strings.HasPrefix(m, "gpt-4"))
+}
+
+// logModelSetup warns at startup about chat-model settings under which the
+// agents cannot work, next to logVoiceSetup's speech-to-text findings.
+func logModelSetup(log *slog.Logger, cfg config.LLMConfig) {
+	for _, w := range modelSetupWarnings(cfg) {
+		log.Log(context.Background(), w.level, w.msg, w.attrs...)
+	}
+}
+
+// modelSetupWarnings lists what is wrong with the chat-model settings.
+func modelSetupWarnings(cfg config.LLMConfig) []setupWarning {
+	if cfg.Provider != config.LLMOpenAI {
+		return nil
+	}
+	var out []setupWarning
+	if IsOpenAIReasoning(cfg) && cfg.ReasoningEffort != "none" {
+		out = append(out, setupWarning{slog.LevelWarn,
+			"the agents will not call tools: this OpenAI model does tool calling over Chat Completions only with reasoning_effort none; set LLM_REASONING_EFFORT=none",
+			[]any{slog.String("llm_model", cfg.Model), slog.String("llm_reasoning_effort", cfg.ReasoningEffort)}})
+	}
+	return out
+}
+
 // voiceSetupWarnings lists what is wrong or doubtful about a speech-to-text
 // setup whose resolved mode is mode and whose endpoint is host.
-func voiceSetupWarnings(cfg config.LLMConfig, mode, host string) []voiceWarning {
+func voiceSetupWarnings(cfg config.LLMConfig, mode, host string) []setupWarning {
 	sttModel := strings.TrimSpace(cfg.STTModel)
 	lower := strings.ToLower(sttModel)
 	model := slog.String("stt_model", sttModel)
-	var out []voiceWarning
-	warn := func(msg string, attrs ...any) { out = append(out, voiceWarning{slog.LevelWarn, msg, attrs}) }
-	info := func(msg string, attrs ...any) { out = append(out, voiceWarning{slog.LevelInfo, msg, attrs}) }
+	var out []setupWarning
+	warn := func(msg string, attrs ...any) { out = append(out, setupWarning{slog.LevelWarn, msg, attrs}) }
+	info := func(msg string, attrs ...any) { out = append(out, setupWarning{slog.LevelInfo, msg, attrs}) }
 
 	if mode == config.STTModeOff {
 		if strings.EqualFold(cfg.STTMode, config.STTModeOff) {
@@ -101,7 +144,11 @@ func voiceSetupWarnings(cfg config.LLMConfig, mode, host string) []voiceWarning 
 		if strings.HasPrefix(lower, "whisper") || strings.HasPrefix(lower, "gpt-") {
 			warn("voice messages will fail: STT_MODE=gemini sends the audio to Google's native API, but STT_MODEL is an OpenAI model; use a Gemini model such as gemini-3.5-flash-lite or gemini-3.5-transcribe", model)
 		}
-		if host != geminiHost {
+		switch {
+		case openAIOnlyHost(host):
+			warn("voice messages will fail: STT_MODE=gemini sends the audio to Google's native generateContent API, but the speech endpoint is OpenAI's, which has no such API; set STT_BASE_URL to Google's endpoint and STT_API_KEY to a Gemini key, or use an OpenAI speech model",
+				slog.String("stt_host", host))
+		case host != geminiHost:
 			info("STT_MODE=gemini on a host other than Google's: this works only if it speaks Google's native generateContent API", slog.String("stt_host", host))
 		}
 	case config.STTModeTranscriptions:

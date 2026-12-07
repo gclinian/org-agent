@@ -463,10 +463,13 @@ func TestCalendarCreateMeetingRejectsPastStart(t *testing.T) {
 			requireArgErr(t, err)
 			var ae *ports.ToolArgumentError
 			errors.As(err, &ae)
-			for _, want := range []string{"已經開始或已過", "現在是 12/8（二）10:00", "請改選之後的時段"} {
+			for _, want := range []string{"已經開始或已過", "（現在是 12/8（二）10:00），無法建立會議。"} {
 				if !strings.Contains(ae.Message, want) {
 					t.Errorf("message %q lacks %q", ae.Message, want)
 				}
+			}
+			if !strings.HasSuffix(ae.Message, "無法建立會議。") || strings.Contains(ae.Message, "請") {
+				t.Errorf("message %q must end after the fact, without telling anyone what to do", ae.Message)
 			}
 			if cal.creates != 0 {
 				t.Fatal("a past meeting must not be written")
@@ -487,7 +490,7 @@ func TestCalendarCreateMeetingRejectsConflict(t *testing.T) {
 	requireArgErr(t, err)
 	var ae *ports.ToolArgumentError
 	errors.As(err, &ae)
-	want := "會議時段 12/16（三）14:00–15:00 與行事曆上的「週會」12/16（三）13:30–14:30 時間重疊，無法建立會議，請改選其他時段。"
+	want := "會議時段 12/16（三）14:00–15:00 與行事曆上的「週會」12/16（三）13:30–14:30 時間重疊，無法建立會議。"
 	if ae.Message != want {
 		t.Fatalf("message = %q\nwant      %q", ae.Message, want)
 	}

@@ -136,7 +136,59 @@ func TestTranscribeGeminiDedicatedModel(t *testing.T) {
 	if req.Path != "/v1beta/models/gemini-3.5-transcribe:generateContent" {
 		t.Fatalf("path = %s", req.Path)
 	}
-	assertJSONEqual(t, req.Body, `{"contents":[{"role":"user","parts":[{"inline_data":{"mime_type":"audio/m4a","data":"YWJj"}}]}]}`)
+	assertJSONEqual(t, req.Body, `{"contents":[{"role":"user","parts":[{"inline_data":{"mime_type":"audio/m4a","data":"YWJj"}}]}],
+		"generationConfig":{"audioTranscriptionConfig":{"languageCodes":["zh-TW"]}}}`)
+}
+
+func TestTranscribeGeminiDedicatedModelLanguageHint(t *testing.T) {
+	const audioOnly = `{"contents":[{"role":"user","parts":[{"inline_data":{"mime_type":"audio/m4a","data":"YWJj"}}]}]`
+	for _, tc := range []struct{ language, want string }{
+		{"zh", audioOnly + `,"generationConfig":{"audioTranscriptionConfig":{"languageCodes":["zh-TW"]}}}`},
+		{" ZH ", audioOnly + `,"generationConfig":{"audioTranscriptionConfig":{"languageCodes":["zh-TW"]}}}`},
+		{"zh-TW", audioOnly + `,"generationConfig":{"audioTranscriptionConfig":{"languageCodes":["zh-TW"]}}}`},
+		{"zh_HK", audioOnly + `,"generationConfig":{"audioTranscriptionConfig":{"languageCodes":["zh-HK"]}}}`},
+		{"zh-Hant", audioOnly + `,"generationConfig":{"audioTranscriptionConfig":{"languageCodes":["zh-Hant"]}}}`},
+		{"en-US", audioOnly + `,"generationConfig":{"audioTranscriptionConfig":{"languageCodes":["en-US"]}}}`},
+		{"en", audioOnly + `,"generationConfig":{"audioTranscriptionConfig":{"languageCodes":["en"]}}}`},
+		{"", audioOnly + `}`},
+	} {
+		t.Run(tc.language, func(t *testing.T) {
+			srv := newScriptedServer(t, respondJSON(200, `{"candidates":[{"content":{"parts":[{"audioTranscription":{"text":"好"}}]}}]}`))
+			c, _ := newTestClient(t, Config{BaseURL: srv.URL, STTModel: "gemini-3.5-transcribe", STTMode: STTModeGemini})
+			if _, err := c.Transcribe(context.Background(), ports.TranscribeRequest{Audio: strings.NewReader("abc"), Language: tc.language}); err != nil {
+				t.Fatal(err)
+			}
+			assertJSONEqual(t, srv.request(t, 0).Body, tc.want)
+		})
+	}
+}
+
+func TestTranscribeGeminiDedicatedModelLogsUnusedPromptOnce(t *testing.T) {
+	srv := newScriptedServer(t,
+		respondJSON(200, `{"candidates":[{"content":{"parts":[{"audioTranscription":{"text":"好"}}]}}]}`),
+		respondJSON(200, `{"candidates":[{"content":{"parts":[{"audioTranscription":{"text":"好"}}]}}]}`))
+	var logs syncBuffer
+	c, _ := newTestClient(t, Config{BaseURL: srv.URL, STTModel: "gemini-3.5-transcribe", STTMode: STTModeGemini,
+		Logger: slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo}))})
+	for range 2 {
+		if _, err := c.Transcribe(context.Background(), ports.TranscribeRequest{Audio: strings.NewReader("a"), Language: "zh", Prompt: "以下是繁體中文（台灣）的語音訊息。"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := strings.Count(logs.String(), "STT_PROMPT"); n != 1 || !strings.Contains(logs.String(), `"level":"INFO"`) {
+		t.Fatalf("want one INFO line about STT_PROMPT, got %d:\n%s", n, logs.String())
+	}
+
+	var general syncBuffer
+	srv2 := newScriptedServer(t, respondJSON(200, geminiOKBody))
+	c2, _ := newTestClient(t, Config{BaseURL: srv2.URL, STTModel: "gemini-3.5-flash-lite", STTMode: STTModeGemini,
+		Logger: slog.New(slog.NewJSONHandler(&general, &slog.HandlerOptions{Level: slog.LevelInfo}))})
+	if _, err := c2.Transcribe(context.Background(), ports.TranscribeRequest{Audio: strings.NewReader("a"), Prompt: "p"}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(general.String(), "STT_PROMPT") {
+		t.Fatalf("a general model uses the prompt; nothing to log:\n%s", general.String())
+	}
 }
 
 func TestGeminiAudioMIME(t *testing.T) {
@@ -184,6 +236,10 @@ func TestTranscribeGeminiResponses(t *testing.T) {
 		{name: "blocked prompt in snake case", status: 200, body: `{"prompt_feedback":{"block_reason":"OTHER"}}`, wantErr: "OTHER"},
 		{name: "no candidates", status: 200, body: `{}`, wantErr: "no candidates"},
 		{name: "candidate stopped for safety", status: 200, body: `{"candidates":[{"finishReason":"SAFETY"}]}`, wantErr: "SAFETY"},
+		{name: "candidate stopped for safety in snake case", status: 200,
+			body: `{"candidates":[{"content":{"parts":[]},"finish_reason":"SAFETY"}]}`, wantErr: "SAFETY"},
+		{name: "snake-case STOP with empty transcript", status: 200,
+			body: `{"candidates":[{"content":{"parts":[{"text":""}]},"finish_reason":"STOP"}]}`, want: ""},
 		{name: "error envelope on 200", status: 200,
 			body: `{"error":{"code":400,"message":"Unsupported MIME type","status":"INVALID_ARGUMENT"}}`, apiStatus: 200},
 		{name: "Google error envelope", status: 403,
@@ -253,6 +309,9 @@ func TestTranscribeGPTTranscribeLanguages(t *testing.T) {
 	for _, tc := range []struct{ model, field, absent string }{
 		{"gpt-transcribe", "languages[]", "language"},
 		{"gpt-transcribe-2026-11-01", "languages[]", "language"},
+		{"openai/gpt-transcribe", "languages[]", "language"},
+		{"azure/GPT-Transcribe-2", "languages[]", "language"},
+		{"openai/whisper-1", "language", "languages[]"},
 		{"whisper-1", "language", "languages[]"},
 		{"gpt-4o-mini-transcribe", "language", "languages[]"},
 	} {

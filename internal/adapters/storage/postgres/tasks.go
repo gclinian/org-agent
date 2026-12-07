@@ -478,24 +478,56 @@ func (r *TaskRepository) MarkClosureNotified(ctx context.Context, taskID string,
 }
 
 // RecordDeliveryFailure implements ports.TaskRepository in one atomic
-// statement, so concurrent failures on several replicas never overwrite the
-// start of the failure run that was recorded first and none of them is
-// lost from the count. A failure that starts a new run (DeliveryFailedSince
-// unset) counts as the first one, whatever a replica of the previous
-// release left in delivery_failures.
-func (r *TaskRepository) RecordDeliveryFailure(ctx context.Context, taskID string, at time.Time) (*domain.Task, error) {
+// conditional statement, so concurrent failures on several replicas never
+// overwrite the start of the failure run that was recorded first and none
+// of them is lost from the count, and a failure is never counted against a
+// task that has left the status and revision it belongs to (the row lock
+// makes the condition re-checked against any concurrent transition). A
+// failure that starts a new run (DeliveryFailedSince unset) counts as the
+// first one, whatever a replica of the previous release left in
+// delivery_failures. Only when nothing changed is the row looked up, to
+// tell ErrNotFound from ErrConflict.
+func (r *TaskRepository) RecordDeliveryFailure(ctx context.Context, taskID string, status domain.TaskStatus, revision int, at time.Time) (*domain.Task, error) {
 	t, err := scanTask(r.pool.QueryRow(ctx, `
 		UPDATE tasks SET
 			delivery_failures     = CASE WHEN delivery_failed_since IS NULL THEN 1 ELSE delivery_failures + 1 END,
 			delivery_failed_since = COALESCE(delivery_failed_since, $2),
-			closure_claimed_until = NULL,
 			updated_at            = $2
-		WHERE id = $1
-		RETURNING `+taskColumns, taskID, at))
-	if err != nil {
-		return nil, fmt.Errorf("postgres: record delivery failure on task %s: %w", taskID, notFound(err))
+		WHERE id = $1 AND status = $3 AND revision = $4
+		RETURNING `+taskColumns, taskID, at, string(status), revision))
+	if err == nil {
+		return t, nil
 	}
-	return t, nil
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("postgres: record delivery failure on task %s: %w", taskID, err)
+	}
+	var (
+		cur    string
+		curRev int
+	)
+	err = r.pool.QueryRow(ctx, `SELECT status, revision FROM tasks WHERE id = $1`, taskID).Scan(&cur, &curRev)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return nil, fmt.Errorf("postgres: record delivery failure on task %s: %w", taskID, ports.ErrNotFound)
+	case err != nil:
+		return nil, fmt.Errorf("postgres: record delivery failure on task %s: %w", taskID, err)
+	default:
+		return nil, fmt.Errorf("postgres: record delivery failure on task %s: failure of %s r%d, task is %s r%d: %w",
+			taskID, status, revision, cur, curRev, ports.ErrConflict)
+	}
+}
+
+// ReleaseClosure implements ports.TaskRepository with one compare-and-clear
+// UPDATE. claimedUntil is compared at the microsecond precision the column
+// stores (the driver truncates it the same way), so the value ClaimClosure
+// returned always matches its own claim.
+func (r *TaskRepository) ReleaseClosure(ctx context.Context, taskID string, claimedUntil time.Time) error {
+	if _, err := r.pool.Exec(ctx, `
+		UPDATE tasks SET closure_claimed_until = NULL
+		WHERE id = $1 AND closure_claimed_until = $2`, taskID, claimedUntil); err != nil {
+		return fmt.Errorf("postgres: release closure of task %s: %w", taskID, err)
+	}
+	return nil
 }
 
 // ClaimClosure implements ports.TaskRepository with one conditional UPDATE:

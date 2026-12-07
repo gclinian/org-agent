@@ -439,7 +439,10 @@ func TestBrainEmployeeDemoFlow(t *testing.T) {
 	if quotes, ok := section(redraft, "報價重點"); !ok || !strings.Contains(quotes.Items[0], "Q-2026-0915") {
 		t.Errorf("revised draft lost the quotations: %+v", redraft.Sections)
 	}
-	if !strings.Contains(redraft.Summary, "改成下週四早上") || !strings.Contains(redraft.Summary, "調整") {
+	// The summary states the result; the feedback is shown on the card by
+	// the service, and the summary is quoted in the boss's closing report.
+	if !strings.Contains(redraft.Summary, "12/17（四）09:00–10:00") ||
+		strings.Contains(redraft.Summary, "改成下週四早上") || strings.Contains(redraft.Summary, "回饋") {
 		t.Errorf("revised summary = %q", redraft.Summary)
 	}
 }
@@ -547,8 +550,8 @@ func TestBrainEmployeeUnparseableFeedbackSubmitsDirectly(t *testing.T) {
 	conv.user("語氣再客氣一些")
 
 	draft := submitted(t, conv.step(b))
-	if !strings.Contains(draft.Summary, "語氣再客氣一些") {
-		t.Errorf("summary = %q", draft.Summary)
+	if strings.Contains(draft.Summary, "語氣再客氣一些") || strings.Contains(draft.Summary, "回饋") {
+		t.Errorf("summary = %q, want the result only", draft.Summary)
 	}
 	if _, ok := section(draft, "報價重點"); !ok || draft.Meeting == nil {
 		t.Errorf("draft lost earlier results: %+v", draft)
@@ -571,12 +574,22 @@ func TestBrainEmployeeNoFreeSlotsAndMultipleQuotes(t *testing.T) {
 		ports.ToolCRMSearchQuotes:       two,
 		ports.ToolCalendarFindFreeSlots: slotsResult("2026-12-16", "2026-12-16", "afternoon"),
 	})
+	// The requested afternoon is full: one wider search follows.
+	calls := callsByName(t, conv.step(b))
+	want := ports.FreeSlotsArgs{DateFrom: "2026-12-17", DateTo: "2026-12-23", PartOfDay: ports.PartOfDayAny, DurationMinutes: 60}
+	if got := decode[ports.FreeSlotsArgs](t, calls[ports.ToolCalendarFindFreeSlots]); len(calls) != 1 || got != want {
+		t.Fatalf("calls = %v, want one widened search %+v", calls, want)
+	}
+	conv.answer(map[string]any{ports.ToolCalendarFindFreeSlots: slotsResult("2026-12-17", "2026-12-23", "any")})
 	draft := submitted(t, conv.step(b))
 	if draft.Meeting != nil {
 		t.Errorf("meeting = %+v, want none", draft.Meeting)
 	}
-	if !strings.Contains(draft.Summary, "沒有可用的空檔") || !strings.Contains(draft.Summary, "12/16（三）") {
+	if !strings.Contains(draft.Summary, "都已排滿") || !strings.Contains(draft.Summary, "12/16（三）下午") {
 		t.Errorf("summary = %q", draft.Summary)
+	}
+	if !strings.Contains(draft.Notes, "12/16（三）下午及之後 5 個工作天的行事曆都已排滿") || !strings.Contains(draft.Notes, "不附會議") {
+		t.Errorf("notes = %q", draft.Notes)
 	}
 	sec, _ := section(draft, "報價重點")
 	if len(sec.Items) != 3 || !strings.Contains(sec.Items[1], "已成交") || !strings.Contains(sec.Items[2], "NT$2,100,000") {

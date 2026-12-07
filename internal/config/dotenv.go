@@ -13,10 +13,13 @@ import (
 // It is a convenience for running the binary directly during development;
 // containers receive their environment from the orchestrator instead.
 //
-// Variables that are already set are never overridden, a missing file is not
-// an error, and the number of variables applied is returned. Supported
-// syntax: blank lines, # comments, an optional "export " prefix, and values
-// optionally wrapped in single or double quotes.
+// Variables that were already set in the process environment are never
+// overridden. When the file sets a key more than once, the last line wins,
+// which is also what Docker Compose does with an env_file: the same .env
+// then means the same configuration under "make run" and "docker compose".
+// A missing file is not an error. The number of distinct variables applied
+// is returned. Supported syntax: blank lines, # comments, an optional
+// "export " prefix, and values optionally wrapped in single or double quotes.
 func LoadDotEnv(path string) (int, error) {
 	f, err := os.Open(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -27,28 +30,36 @@ func LoadDotEnv(path string) (int, error) {
 	}
 	defer f.Close()
 
-	applied := 0
+	// preset remembers, per key, whether the environment already had it
+	// before this file was read; fromFile are the keys this call applied.
+	preset := map[string]bool{}
+	fromFile := map[string]bool{}
 	sc := bufio.NewScanner(f)
 	for line := 1; sc.Scan(); line++ {
 		key, value, ok, err := parseDotEnvLine(sc.Text())
 		if err != nil {
-			return applied, fmt.Errorf("%s:%d: %w", path, line, err)
+			return len(fromFile), fmt.Errorf("%s:%d: %w", path, line, err)
 		}
 		if !ok {
 			continue
 		}
-		if _, exists := os.LookupEnv(key); exists {
-			continue
+		if !fromFile[key] {
+			if _, known := preset[key]; !known {
+				_, preset[key] = os.LookupEnv(key)
+			}
+			if preset[key] {
+				continue
+			}
 		}
 		if err := os.Setenv(key, value); err != nil {
-			return applied, fmt.Errorf("%s:%d: %w", path, line, err)
+			return len(fromFile), fmt.Errorf("%s:%d: %w", path, line, err)
 		}
-		applied++
+		fromFile[key] = true
 	}
 	if err := sc.Err(); err != nil {
-		return applied, fmt.Errorf("read %s: %w", path, err)
+		return len(fromFile), fmt.Errorf("read %s: %w", path, err)
 	}
-	return applied, nil
+	return len(fromFile), nil
 }
 
 func parseDotEnvLine(line string) (key, value string, ok bool, err error) {

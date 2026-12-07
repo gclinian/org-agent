@@ -307,7 +307,7 @@ func (r *TaskRepository) MarkReportDelivered(ctx context.Context, taskID string,
 
 // RecordDeliveryFailure implements ports.TaskRepository. A failure that
 // starts a new run (DeliveryFailedSince unset) counts as the first one.
-func (r *TaskRepository) RecordDeliveryFailure(ctx context.Context, taskID string, at time.Time) (*domain.Task, error) {
+func (r *TaskRepository) RecordDeliveryFailure(ctx context.Context, taskID string, status domain.TaskStatus, revision int, at time.Time) (*domain.Task, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -317,6 +317,10 @@ func (r *TaskRepository) RecordDeliveryFailure(ctx context.Context, taskID strin
 	if !ok {
 		return nil, fmt.Errorf("memory: record delivery failure on task %s: %w", taskID, ports.ErrNotFound)
 	}
+	if t.Status != status || t.Revision != revision {
+		return nil, fmt.Errorf("memory: record delivery failure on task %s: failure of %s r%d, task is %s r%d: %w",
+			taskID, status, revision, t.Status, t.Revision, ports.ErrConflict)
+	}
 	if t.DeliveryFailedSince == nil {
 		since := at
 		t.DeliveryFailedSince = &since
@@ -324,8 +328,23 @@ func (r *TaskRepository) RecordDeliveryFailure(ctx context.Context, taskID strin
 	}
 	t.DeliveryFailures++
 	t.UpdatedAt = at
-	t.ClosureClaimedUntil = nil
 	return cloneTask(t), nil
+}
+
+// ReleaseClosure implements ports.TaskRepository. Claims are compared at
+// microsecond precision, like the PostgreSQL backend stores them, so both
+// backends release the same claims.
+func (r *TaskRepository) ReleaseClosure(ctx context.Context, taskID string, claimedUntil time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t, ok := r.tasks[taskID]
+	if ok && t.ClosureClaimedUntil != nil && t.ClosureClaimedUntil.Equal(claimedUntil.Truncate(time.Microsecond)) {
+		t.ClosureClaimedUntil = nil
+	}
+	return nil
 }
 
 // MarkClosureNotified implements ports.TaskRepository. The first recorded
@@ -351,7 +370,8 @@ func (r *TaskRepository) MarkClosureNotified(ctx context.Context, taskID string,
 }
 
 // ClaimClosure implements ports.TaskRepository. A claim that ends at or
-// before now has expired.
+// before now has expired. The claim is kept at microsecond precision, like
+// PostgreSQL stores it, so ReleaseClosure matches it alike on both backends.
 func (r *TaskRepository) ClaimClosure(ctx context.Context, taskID string, now time.Time, hold time.Duration) (*domain.Task, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -370,7 +390,7 @@ func (r *TaskRepository) ClaimClosure(ctx context.Context, taskID string, now ti
 	case t.ClosureClaimedUntil != nil && t.ClosureClaimedUntil.After(now):
 		return nil, fmt.Errorf("memory: claim closure of task %s: claimed until %v: %w", taskID, *t.ClosureClaimedUntil, ports.ErrConflict)
 	}
-	until := now.Add(hold)
+	until := now.Add(hold).Truncate(time.Microsecond)
 	t.ClosureClaimedUntil = &until
 	return cloneTask(t), nil
 }

@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/gclinian/org-agent/internal/adapters/channel/line"
 	"github.com/gclinian/org-agent/internal/adapters/llm"
+	"github.com/gclinian/org-agent/internal/app"
 	"github.com/gclinian/org-agent/internal/config"
 	"github.com/gclinian/org-agent/internal/domain"
 	"github.com/gclinian/org-agent/internal/ports"
@@ -99,7 +101,7 @@ func checkConfig(cfg config.Config, model ports.LLMProvider) Result {
 		"儲存="+cfg.Storage.Driver,
 		"時區="+cfg.Location.String())
 	summary := strings.Join(parts, "，")
-	if cfg.LLM.Provider == config.LLMOpenAI && isOpenAIReasoning(cfg.LLM) && cfg.LLM.ReasoningEffort != "none" {
+	if cfg.LLM.Provider == config.LLMOpenAI && app.IsOpenAIReasoning(cfg.LLM) && cfg.LLM.ReasoningEffort != "none" {
 		return warn("設定", summary,
 			"OpenAI GPT-6 系列在 Chat Completions 上只有 reasoning_effort=none 才會呼叫工具，agent 需要工具：建議設定 LLM_REASONING_EFFORT=none")
 	}
@@ -202,17 +204,19 @@ func describeErr(err error) string {
 	return clip(err.Error(), 200)
 }
 
+// apiKeyRejected reports whether a provider's lower-cased error text says
+// the API key is wrong. Google answers a wrong or truncated key with HTTP
+// 400 (INVALID_ARGUMENT, reason API_KEY_INVALID, "API key not valid"), not
+// 401, so a 400 is checked for it before the hints about request
+// parameters.
+func apiKeyRejected(msg string) bool {
+	return strings.Contains(msg, "api_key_invalid") || strings.Contains(msg, "api key") || strings.Contains(msg, "api-key") ||
+		strings.Contains(msg, "apikey")
+}
+
 // isGemini reports whether the chat goes to Google's Gemini.
 func isGemini(cfg config.LLMConfig) bool {
 	return hostOf(cfg.BaseURL) == geminiHost || strings.HasPrefix(strings.ToLower(cfg.Model), "gemini")
-}
-
-// isOpenAIReasoning reports whether the chat model is an OpenAI model
-// that does function calling over Chat Completions only with
-// reasoning_effort "none" (the GPT-6 family).
-func isOpenAIReasoning(cfg config.LLMConfig) bool {
-	m := strings.ToLower(cfg.Model)
-	return strings.HasPrefix(m, "gpt-6") || (hostOf(cfg.BaseURL) == "api.openai.com" && strings.HasPrefix(m, "gpt-") && !strings.HasPrefix(m, "gpt-4"))
 }
 
 // llmHints picks the next steps for a failed tool round trip. err is the
@@ -221,7 +225,7 @@ func isOpenAIReasoning(cfg config.LLMConfig) bool {
 func llmHints(cfg config.LLMConfig, stage toolStage, err error, noToolCall bool) []string {
 	var hints []string
 	if noToolCall {
-		if isOpenAIReasoning(cfg) && cfg.ReasoningEffort != "none" {
+		if app.IsOpenAIReasoning(cfg) && cfg.ReasoningEffort != "none" {
 			hints = append(hints, "OpenAI GPT-6 系列在 Chat Completions 上只有 reasoning_effort=none 才會呼叫工具：請設定 LLM_REASONING_EFFORT=none")
 		}
 		return append(hints, "確認 LLM_MODEL 支援 function calling（工具呼叫）；不支援的模型無法擔任 agent")
@@ -231,11 +235,11 @@ func llmHints(cfg config.LLMConfig, stage toolStage, err error, noToolCall bool)
 		if errors.Is(err, context.DeadlineExceeded) {
 			return []string{"供應商太慢或無法連線：確認網路與 LLM_BASE_URL，必要時調高 LLM_TIMEOUT 或 -timeout"}
 		}
-		return []string{"無法連線到 LLM_BASE_URL（" + cfg.BaseURL + "）：確認網址、網路與 proxy 設定"}
+		return []string{"無法連線到 LLM_BASE_URL（" + config.RedactURL(cfg.BaseURL) + "）：確認網址、網路與 proxy 設定"}
 	}
 	msg := strings.ToLower(apiErr.Message + " " + apiErr.Body)
 	switch code := apiErr.StatusCode; {
-	case code == 401 || code == 403:
+	case code == 401 || code == 403 || (code == 400 && apiKeyRejected(msg)):
 		hints = append(hints, "金鑰無效或沒有這個模型的權限：檢查 LLM_API_KEY（以及它是否屬於 LLM_BASE_URL 的供應商）")
 	case code == 404:
 		hints = append(hints, "找不到模型或端點：檢查 LLM_MODEL 的名稱，以及 LLM_BASE_URL（OpenAI 是 https://api.openai.com/v1，Gemini 是 https://generativelanguage.googleapis.com/v1beta/openai）")
@@ -303,7 +307,7 @@ func sttHints(cfg config.LLMConfig, mode string, err error) []string {
 		return []string{"無法連線到語音端點（" + host + "）：確認 STT_BASE_URL、網路與 proxy 設定"}
 	}
 	switch code := apiErr.StatusCode; {
-	case code == 401 || code == 403:
+	case code == 401 || code == 403 || (code == 400 && apiKeyRejected(strings.ToLower(apiErr.Message+" "+apiErr.Body))):
 		return []string{"金鑰無效或沒有權限：檢查 STT_API_KEY（空白時沿用 LLM_API_KEY）是否屬於 " + host}
 	case code == 404 && mode == config.STTModeTranscriptions && host == geminiHost:
 		return []string{"Gemini 沒有 /audio/transcriptions：設定 STT_MODE=gemini（或 auto）"}
@@ -341,6 +345,9 @@ func checkLINE(ctx context.Context, cfg config.Config, api LINEAPI) []Result {
 	out = append(out, pass("LINE Bot", "%s（%s），存取權杖有效", bot.DisplayName, bot.BasicID))
 
 	hook, err := api.WebhookInfo(ctx)
+	if err == nil {
+		hook.Endpoint = config.RedactURL(hook.Endpoint)
+	}
 	switch {
 	case err != nil:
 		out = append(out, fail("LINE Webhook", "讀取 Webhook 設定失敗："+lineErr(err), "確認 LINE_CHANNEL_ACCESS_TOKEN 屬於這個 channel"))
@@ -397,6 +404,84 @@ func lineErr(err error) string {
 }
 
 // ---- helpers ---------------------------------------------------------------
+
+// redactor hides the configured secrets in text preflight prints: provider
+// and LINE error messages sometimes repeat the key or token they were sent.
+type redactor struct {
+	secrets []string
+}
+
+// minSecretLength is the length from which a secret is shown in part
+// (prefix…suffix); shorter ones are hidden completely.
+const minSecretLength = 12
+
+// newRedactor collects the secrets of cfg: the API keys, the LINE
+// credentials, the mock channel token and the passwords inside the
+// configured URLs.
+func newRedactor(cfg config.Config) redactor {
+	var r redactor
+	add := func(s string) {
+		if s = strings.TrimSpace(s); len(s) >= 4 {
+			r.secrets = append(r.secrets, s)
+		}
+	}
+	add(cfg.LLM.APIKey)
+	add(cfg.LLM.STTAPIKey)
+	add(cfg.LINE.ChannelAccessToken)
+	add(cfg.LINE.ChannelSecret)
+	add(cfg.Mock.Token)
+	for _, raw := range []string{cfg.LLM.BaseURL, cfg.LLM.STTBaseURL, cfg.Storage.DatabaseURL} {
+		if u, err := url.Parse(raw); err == nil && u.User != nil {
+			if pw, ok := u.User.Password(); ok {
+				add(pw)
+			}
+		}
+	}
+	// Longer secrets first, so one that contains another is masked whole.
+	slices.SortFunc(r.secrets, func(a, b string) int { return len(b) - len(a) })
+	return r
+}
+
+// maskSecret shows a long secret as its first three and last four
+// characters (「sk-…abcd」) and a short one not at all.
+func maskSecret(s string) string {
+	r := []rune(s)
+	if len(r) < minSecretLength {
+		return "****"
+	}
+	return string(r[:3]) + "…" + string(r[len(r)-4:])
+}
+
+// text masks every secret in s, including a secret cut short by clip at
+// the end of s.
+func (r redactor) text(s string) string {
+	for _, secret := range r.secrets {
+		s = strings.ReplaceAll(s, secret, maskSecret(secret))
+	}
+	if body, ok := strings.CutSuffix(s, "…"); ok {
+		for _, secret := range r.secrets {
+			for n := len(secret) - 1; n >= 4; n-- {
+				if strings.HasSuffix(body, secret[:n]) {
+					return body[:len(body)-n] + maskSecret(secret)
+				}
+			}
+		}
+	}
+	return s
+}
+
+// result masks the secrets in a result's detail and hints.
+func (r redactor) result(res Result) Result {
+	res.Detail = r.text(res.Detail)
+	if len(res.Hints) > 0 {
+		hints := make([]string, len(res.Hints))
+		for i, h := range res.Hints {
+			hints[i] = r.text(h)
+		}
+		res.Hints = hints
+	}
+	return res
+}
 
 // clip shortens s to at most n runes.
 func clip(s string, n int) string {

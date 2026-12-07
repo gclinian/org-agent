@@ -252,9 +252,15 @@ func (c *Client) buildTranscribeBody(req ports.TranscribeRequest) ([]byte, strin
 
 // languageField is the multipart field of the language hint: gpt-transcribe
 // replaces the singular "language" with the list "languages[]" and rejects
-// a request that sends both; every other model takes "language".
+// a request that sends both; every other model takes "language". The choice
+// looks at the last path segment of the name, so a proxy's provider prefix
+// ("openai/gpt-transcribe", "azure/gpt-transcribe-2") does not hide it.
 func languageField(model string) string {
-	if strings.HasPrefix(strings.ToLower(model), "gpt-transcribe") {
+	name := strings.ToLower(strings.TrimSpace(model))
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		name = name[i+1:]
+	}
+	if strings.HasPrefix(name, "gpt-transcribe") {
 		return "languages[]"
 	}
 	return "language"

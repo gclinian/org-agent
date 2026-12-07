@@ -28,6 +28,8 @@ import (
 // Rows without a payload were written by a replica on a version before
 // migration 0003 (during a rolling deploy): that replica processes them
 // itself, so they are never claimed and Purge treats them as processed.
+// Rows of a replica on a version before migration 0005 carry no start mark
+// (started_delivery, started_at), which reads as "no copy started".
 type EventInbox struct {
 	pool *pgxpool.Pool
 }
@@ -83,42 +85,84 @@ func cleanKey(channel domain.ChannelType, eventID string) (domain.ChannelType, s
 	return domain.ChannelType(sanitize.Text(string(channel))), sanitize.Text(eventID)
 }
 
-// StartProcessing implements ports.EventInbox. The stamp is a conditional
-// UPDATE, which waits for a concurrent MarkProcessed and re-checks the row
-// after it; only when it changed nothing is the row looked up, in a fresh
-// statement that sees every completed MarkProcessed, to tell a processed
-// event from an unknown one.
-func (b *EventInbox) StartProcessing(ctx context.Context, channel domain.ChannelType, eventID string, now time.Time) (bool, error) {
+// StartProcessing implements ports.EventInbox. Check and mark are one
+// conditional UPDATE: the row is changed only when it is unprocessed and no
+// other copy holds a start mark younger than busyFor.
+//
+// Concurrency, under READ COMMITTED: the UPDATE evaluates its condition on
+// the latest committed row. When a concurrent statement is changing that
+// row (another StartProcessing, StopProcessing, MarkProcessed, Release or
+// ClaimStale), the UPDATE waits for its row lock and then re-evaluates the
+// condition on the row version that statement left. Every outcome is thus
+// that of running entirely before or entirely after each concurrent change:
+// of two copies with different numbers starting at once, the second one
+// sees the first one's fresh mark and is refused, and no copy starts once
+// the processing mark has committed. ClaimStale locks with SKIP LOCKED, so
+// it passes over a row this UPDATE holds, which is right: the new hand-out
+// time makes the event not due anyway; a row ClaimStale holds is waited
+// for, and since a claim does not touch the start mark the re-check gives
+// the same answer.
+//
+// Only when the UPDATE changed nothing is the row looked up, in a fresh
+// statement, to tell an event that was never recorded (proceed) from a
+// recorded one that refuses this copy. Rows are only deleted by Purge, and
+// only once processed. Should the event have been recorded, or its start
+// mark cleared, between the two statements, the copy is refused, which is
+// safe: an unprocessed event is handed out again by ClaimStale.
+func (b *EventInbox) StartProcessing(ctx context.Context, channel domain.ChannelType, eventID string, delivery int, now time.Time, busyFor time.Duration) (bool, error) {
 	channel, eventID = cleanKey(channel, eventID)
 	tag, err := b.pool.Exec(ctx, `
-		UPDATE inbound_events SET handed_out_at = $3
-		WHERE channel_type = $1 AND event_id = $2 AND processed_at IS NULL`,
-		string(channel), eventID, now)
+		UPDATE inbound_events SET started_delivery = $3, started_at = $4, handed_out_at = $4
+		WHERE channel_type = $1 AND event_id = $2 AND processed_at IS NULL
+		  AND (started_at IS NULL OR started_delivery = $3 OR started_at <= $5)`,
+		string(channel), eventID, delivery, now, now.Add(-busyFor))
 	if err != nil {
 		return false, fmt.Errorf("postgres: start processing %s event %s: %w", channel, eventID, err)
 	}
 	if tag.RowsAffected() == 1 {
 		return true, nil
 	}
-	var processed bool
+	var recorded bool
 	if err := b.pool.QueryRow(ctx, `
-		SELECT EXISTS (SELECT 1 FROM inbound_events
-		               WHERE channel_type = $1 AND event_id = $2 AND processed_at IS NOT NULL)`,
-		string(channel), eventID).Scan(&processed); err != nil {
+		SELECT EXISTS (SELECT 1 FROM inbound_events WHERE channel_type = $1 AND event_id = $2)`,
+		string(channel), eventID).Scan(&recorded); err != nil {
 		return false, fmt.Errorf("postgres: start processing %s event %s: %w", channel, eventID, err)
 	}
-	return !processed, nil
+	return !recorded, nil
 }
 
-// Release implements ports.EventInbox. The event becomes due at once
-// because its hand-out time is moved back to when it was received, which
-// is never later than the hand-out ClaimStale replaced.
+// dueNow is the hand-out time of an event that must be handed out by the
+// next ClaimStale whatever its staleAfter (StopProcessing, Release). It is
+// before every real hand-out, so such events also come first.
+var dueNow = time.Unix(0, 0).UTC()
+
+// StopProcessing implements ports.EventInbox with one conditional UPDATE
+// that applies only while delivery holds the start mark; the row lock
+// orders it against concurrent StartProcessing calls like any other change.
+// The event becomes due at once by moving its hand-out time to dueNow (its
+// receive time may be far too recent to be stale).
+func (b *EventInbox) StopProcessing(ctx context.Context, channel domain.ChannelType, eventID string, delivery int) error {
+	channel, eventID = cleanKey(channel, eventID)
+	if _, err := b.pool.Exec(ctx, `
+		UPDATE inbound_events SET started_delivery = NULL, started_at = NULL, handed_out_at = $4
+		WHERE channel_type = $1 AND event_id = $2 AND processed_at IS NULL AND started_delivery = $3`,
+		string(channel), eventID, delivery, dueNow); err != nil {
+		return fmt.Errorf("postgres: stop processing %s event %s: %w", channel, eventID, err)
+	}
+	return nil
+}
+
+// Release implements ports.EventInbox. The event becomes due at once by
+// moving its hand-out time to dueNow (its receive time is not enough: an
+// event stopped right after it was received is claimed long before that is
+// stale). The start mark is kept: Release only undoes a claim, and a copy
+// that started earlier may still be running.
 func (b *EventInbox) Release(ctx context.Context, channel domain.ChannelType, eventID string) error {
 	channel, eventID = cleanKey(channel, eventID)
 	if _, err := b.pool.Exec(ctx, `
-		UPDATE inbound_events SET deliveries = GREATEST(deliveries - 1, 1), handed_out_at = received_at
+		UPDATE inbound_events SET deliveries = GREATEST(deliveries - 1, 1), handed_out_at = $3
 		WHERE channel_type = $1 AND event_id = $2 AND processed_at IS NULL`,
-		string(channel), eventID); err != nil {
+		string(channel), eventID, dueNow); err != nil {
 		return fmt.Errorf("postgres: release %s event %s: %w", channel, eventID, err)
 	}
 	return nil
@@ -128,8 +172,13 @@ func (b *EventInbox) Release(ctx context.Context, channel domain.ChannelType, ev
 // are locked with FOR UPDATE SKIP LOCKED and re-stamped in the same
 // statement, so concurrent callers on any replica split the due events
 // between them instead of waiting or sharing. "Oldest first" means the least
-// recently handed out first, ties broken by receive time and then by
+// recently handed out first (stopped and released events, at dueNow, come
+// before every stale one), ties broken by receive time and then by
 // (channel, event id). A limit of zero or less means no limit.
+//
+// A claim leaves the start mark alone: it hands out a new copy, but the
+// copy that started may still be running, and StartProcessing must keep
+// refusing other copies until that one has been busy for busyFor.
 func (b *EventInbox) ClaimStale(ctx context.Context, now time.Time, staleAfter time.Duration, limit int) ([]ports.InboxEntry, error) {
 	var lim any
 	if limit > 0 {

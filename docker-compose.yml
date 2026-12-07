@@ -37,6 +37,9 @@ services:
       # Inside the compose network the database is always reachable as "postgres".
       DATABASE_URL: postgres://orgagent:orgagent@postgres:5432/orgagent?sslmode=disable
       HTTP_ADDR: ":8080"
+      # Tells the app which host interface the port below is published on, so
+      # it can warn when an unprotected mock channel is reachable from outside.
+      APP_BIND: ${APP_BIND:-127.0.0.1}
     depends_on:
       postgres:
         condition: service_healthy

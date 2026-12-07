@@ -12,7 +12,7 @@ import (
 	"github.com/gclinian/org-agent/internal/ports"
 )
 
-const slotTakenNotice = "會議時段 12/16（三）14:00–15:00 與行事曆上的「週會」時間重疊，無法建立會議，請改選其他時段。"
+const slotTakenNotice = "核准後執行時發現原方案無法執行：會議時段 12/16（三）14:00–15:00 與行事曆上的「週會」12/16（三）13:30–14:30 時間重疊，無法建立會議。"
 
 // redraftRequest runs a redraft of in and returns the user message that
 // asks the model for the new draft (the last message of the first request).
@@ -133,7 +133,7 @@ func TestEmployeePromptAsksForANeutralSummary(t *testing.T) {
 		}
 	}
 	// The rules stay numbered consecutively.
-	for i := 1; i <= 10; i++ {
+	for i := 1; i <= 11; i++ {
 		if !strings.Contains(sys, fmt.Sprintf("\n%d. ", i)) {
 			t.Errorf("rule %d missing", i)
 		}

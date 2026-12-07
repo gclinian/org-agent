@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/gclinian/org-agent/internal/ports"
@@ -21,7 +22,12 @@ import (
 //	 "generationConfig":{"temperature":0}}
 //
 // A dedicated transcription model (gemini-3.5-transcribe) is sent the audio
-// part alone and no generationConfig, as Google documents it; it answers in
+// part alone, as Google documents it, plus the optional language hint:
+//
+//	{"contents":[{"role":"user","parts":[{"inline_data":{...}}]}],
+//	 "generationConfig":{"audioTranscriptionConfig":{"languageCodes":["zh-TW"]}}}
+//
+// It takes no instruction, so the STT prompt is not sent. It answers in
 // parts[].audioTranscription.text instead of parts[].text.
 
 type geminiRequestWire struct {
@@ -45,7 +51,26 @@ type geminiInlineData struct {
 }
 
 type geminiGenConfig struct {
-	Temperature float64 `json:"temperature"`
+	Temperature              *float64                  `json:"temperature,omitempty"`
+	AudioTranscriptionConfig *geminiAudioTranscription `json:"audioTranscriptionConfig,omitempty"`
+}
+
+type geminiAudioTranscription struct {
+	LanguageCodes []string `json:"languageCodes"`
+}
+
+// geminiLanguageCode turns the speech-to-text language hint into the BCP-47
+// code a dedicated transcription model takes. A bare "zh" becomes "zh-TW":
+// this product's users write Traditional Chinese (Taiwan), and a bare "zh"
+// leaves the writing system to the model. A code that already names a region
+// or script ("zh-TW", "zh-Hant", "en-US") and any other bare code ("en") are
+// passed as they are; "_" is accepted in place of "-".
+func geminiLanguageCode(lang string) string {
+	lang = strings.ReplaceAll(strings.TrimSpace(lang), "_", "-")
+	if strings.EqualFold(lang, "zh") {
+		return "zh-TW"
+	}
+	return lang
 }
 
 // isGeminiTranscriptionModel reports whether model is a dedicated
@@ -61,9 +86,21 @@ func (c *Client) buildGeminiTranscribeBody(req ports.TranscribeRequest) ([]byte,
 	envelope := geminiRequestWire{Contents: []geminiContentWire{{Role: "user"}}}
 	if isGeminiTranscriptionModel(c.sttModel) {
 		envelope.Contents[0].Parts = []geminiPartWire{audio}
+		if code := geminiLanguageCode(req.Language); code != "" {
+			envelope.GenerationConfig = &geminiGenConfig{
+				AudioTranscriptionConfig: &geminiAudioTranscription{LanguageCodes: []string{code}},
+			}
+		}
+		if strings.TrimSpace(req.Prompt) != "" {
+			c.promptUnusedOnce.Do(func() {
+				c.log.Info("the speech-to-text prompt (STT_PROMPT) is not used by a dedicated transcription model; only the language hint (STT_LANGUAGE) is sent",
+					slog.String("model", c.sttModel))
+			})
+		}
 	} else {
+		zero := 0.0
 		envelope.Contents[0].Parts = []geminiPartWire{{Text: transcriptionInstruction(req)}, audio}
-		envelope.GenerationConfig = &geminiGenConfig{Temperature: 0}
+		envelope.GenerationConfig = &geminiGenConfig{Temperature: &zero}
 	}
 	return encodeWithAudio(envelope, req.Audio)
 }
@@ -101,7 +138,8 @@ type geminiResponseWire struct {
 		Content *struct {
 			Parts []geminiResponsePart `json:"parts"`
 		} `json:"content"`
-		FinishReason string `json:"finishReason"`
+		FinishReason      string `json:"finishReason"`
+		FinishReasonSnake string `json:"finish_reason"`
 	} `json:"candidates"`
 	PromptFeedback      *geminiPromptFeedback `json:"promptFeedback"`
 	PromptFeedbackSnake *geminiPromptFeedback `json:"prompt_feedback"`
@@ -156,8 +194,12 @@ func parseGeminiTranscription(resp *response) (string, error) {
 		}
 	}
 	text := strings.TrimSpace(b.String())
-	if text == "" && cand.FinishReason != "" && cand.FinishReason != "STOP" {
-		return "", fmt.Errorf("llm: transcribe: no transcript (finishReason %s)", cand.FinishReason)
+	reason := cand.FinishReason
+	if reason == "" {
+		reason = cand.FinishReasonSnake
+	}
+	if text == "" && reason != "" && reason != "STOP" {
+		return "", fmt.Errorf("llm: transcribe: no transcript (finishReason %s)", reason)
 	}
 	return text, nil
 }

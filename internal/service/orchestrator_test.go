@@ -66,9 +66,10 @@ func TestAccept(t *testing.T) {
 	if len(msgs) != 1 || msgs[0].Key != "mock:"+boss {
 		t.Fatalf("published = %+v", msgs)
 	}
-	var decoded domain.IncomingEvent
-	if err := json.Unmarshal(msgs[0].Payload, &decoded); err != nil || decoded.Text != demoRequest || decoded.ID != ev.ID {
-		t.Fatalf("payload = %s (%v)", msgs[0].Payload, err)
+	var decoded ports.IncomingEventPayload
+	if err := json.Unmarshal(msgs[0].Payload, &decoded); err != nil || decoded.Event.Text != demoRequest ||
+		decoded.Event.ID != ev.ID || decoded.Delivery != 1 {
+		t.Fatalf("payload = %s (%v), want the event as delivery 1", msgs[0].Payload, err)
 	}
 	// Delivering the queued event dispatches the task.
 	h.drain()
@@ -132,7 +133,7 @@ func TestSubscribeWiring(t *testing.T) {
 	}
 
 	// Garbage is dropped, not retried.
-	for _, payload := range []string{"{not json", `"a string"`} {
+	for _, payload := range []string{"{not json", `"a string"`, `{"delivery":1}`} {
 		if err := incoming(h.ctx, ports.BusMessage{Payload: []byte(payload)}); err != nil {
 			t.Errorf("incoming garbage %q: %v", payload, err)
 		}
@@ -145,9 +146,9 @@ func TestSubscribeWiring(t *testing.T) {
 	}
 
 	// A real incoming event is handled.
-	payload, _ := json.Marshal(domain.IncomingEvent{
+	payload, _ := json.Marshal(ports.IncomingEventPayload{Event: domain.IncomingEvent{
 		ID: "e1", Channel: domain.ChannelMock, ExternalUserID: boss, Kind: domain.EventText, Text: demoRequest,
-	})
+	}})
 	if err := incoming(h.ctx, ports.BusMessage{Payload: payload}); err != nil {
 		t.Fatal(err)
 	}

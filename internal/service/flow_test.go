@@ -458,7 +458,7 @@ func TestFollowAndUnsupported(t *testing.T) {
 		t.Errorf("action without payload = %q", got)
 	}
 	h.handle(domain.IncomingEvent{ID: "u4", ExternalUserID: boss, Kind: domain.EventText, Text: "   "})
-	if got := h.lastText(boss); got != msgUnsupportedDefault {
+	if got := h.lastText(boss); got != msgNoFeedbackAwaited(nil) {
 		t.Errorf("blank text = %q", got)
 	}
 	if len(h.sup.planCalls()) != 0 || len(h.bossTasks()) != 0 {

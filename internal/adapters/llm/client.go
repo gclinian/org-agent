@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gclinian/org-agent/internal/ports"
@@ -142,6 +143,10 @@ type Client struct {
 	maxRetries int
 	http       *http.Client
 	log        *slog.Logger
+
+	// promptUnusedOnce logs, once per client, that a dedicated Gemini
+	// transcription model does not take the STT prompt.
+	promptUnusedOnce sync.Once
 
 	// Retry knobs; tests shrink them or replace wait to stay fast.
 	baseBackoff time.Duration

@@ -16,6 +16,10 @@ const meetingMinutes = 60
 // maxAlternativeSlots bounds meeting.alternatives of a submitted draft.
 const maxAlternativeSlots = 2
 
+// widenWorkingDays is how many working days after the requested window a
+// widened free-slot search covers.
+const widenWorkingDays = 5
+
 // sectionQuotes is the title of the quotation section of a draft.
 const sectionQuotes = "報價重點"
 
@@ -48,6 +52,25 @@ type conversation struct {
 	latestArgs    map[string]string
 	latestResults map[string]string
 	freshResults  map[string]bool
+	// slotQueries are the calendar_find_free_slots calls answered after the
+	// last user message, in order: the requested window and, when it was
+	// full, the widened search.
+	slotQueries []slotQuery
+}
+
+// slotQuery is one answered calendar_find_free_slots call.
+type slotQuery struct {
+	args    ports.FreeSlotsArgs
+	content string
+}
+
+// widened reports whether the latest free-slot search widened an earlier
+// one of this turn: the first query is the window that was asked for.
+func (c conversation) widened() (requested ports.FreeSlotsArgs, ok bool) {
+	if len(c.slotQueries) < 2 {
+		return ports.FreeSlotsArgs{}, false
+	}
+	return c.slotQueries[0].args, true
 }
 
 func newConversation(msgs []domain.ChatMessage) conversation {
@@ -67,11 +90,13 @@ func newConversation(msgs []domain.ChatMessage) conversation {
 	}
 	c.needsPlan = true
 	callNames := map[string]string{}
+	callArgs := map[string]string{}
 	for i, m := range msgs {
 		switch m.Role {
 		case domain.ChatRoleAssistant:
 			for _, tc := range m.ToolCalls {
 				callNames[tc.ID] = tc.Name
+				callArgs[tc.ID] = tc.Arguments
 				c.latestArgs[tc.Name] = tc.Arguments
 			}
 		case domain.ChatRoleTool:
@@ -82,6 +107,11 @@ func newConversation(msgs []domain.ChatMessage) conversation {
 			if name != "" {
 				c.latestResults[name] = m.Content
 				c.freshResults[name] = i > last
+			}
+			if name == ports.ToolCalendarFindFreeSlots && i > last {
+				var a ports.FreeSlotsArgs
+				_ = json.Unmarshal([]byte(callArgs[m.ToolCallID]), &a)
+				c.slotQueries = append(c.slotQueries, slotQuery{args: a, content: m.Content})
 			}
 			if i > last {
 				c.needsPlan = false
@@ -132,6 +162,13 @@ func (b *Brain) employ(req ports.ChatRequest, system string, now time.Time) (dom
 		if len(cb.calls) > 0 {
 			return cb.message(), nil
 		}
+	}
+	if args, ok := widenSearch(conv, req.Tools, now); ok {
+		var cb callBuilder
+		if err := cb.add(ports.ToolCalendarFindFreeSlots, args); err != nil {
+			return domain.ChatMessage{}, err
+		}
+		return cb.message(), nil
 	}
 	var cb callBuilder
 	if err := cb.add(ports.FuncSubmitDraft, b.compose(conv, system, now)); err != nil {
@@ -222,6 +259,68 @@ func (b *Brain) plan(conv conversation, tools []ports.ToolSpec, now time.Time) (
 		}
 	}
 	return cb, nil
+}
+
+// widenSearch returns the follow-up calendar_find_free_slots query when the
+// only search of this turn found the requested window full: one call
+// covering the rest of the last requested day (after a morning) and the
+// following widenWorkingDays working days, so the draft still fits in a few
+// agent steps.
+func widenSearch(conv conversation, tools []ports.ToolSpec, now time.Time) (ports.FreeSlotsArgs, bool) {
+	if len(conv.slotQueries) != 1 || !offersTool(tools, ports.ToolCalendarFindFreeSlots) {
+		return ports.FreeSlotsArgs{}, false
+	}
+	q := conv.slotQueries[0]
+	res, errMsg := decodeResult[ports.FreeSlotsResult](q.content, true)
+	if res == nil || errMsg != "" || len(res.FreeSlots) > 0 {
+		return ports.FreeSlotsArgs{}, false
+	}
+	last := q.args.DateTo
+	if last == "" {
+		last = q.args.DateFrom
+	}
+	day, err := time.ParseInLocation(time.DateOnly, last, now.Location())
+	if err != nil {
+		return ports.FreeSlotsArgs{}, false
+	}
+	from := day
+	if q.args.PartOfDay != ports.PartOfDayMorning {
+		from = day.AddDate(0, 0, 1)
+	}
+	to := day
+	for n := 0; n < widenWorkingDays; {
+		to = to.AddDate(0, 0, 1)
+		if wd := to.Weekday(); wd != time.Saturday && wd != time.Sunday {
+			n++
+		}
+	}
+	minutes := q.args.DurationMinutes
+	if minutes == 0 {
+		minutes = meetingMinutes
+	}
+	return ports.FreeSlotsArgs{
+		DateFrom:        from.Format(time.DateOnly),
+		DateTo:          to.Format(time.DateOnly),
+		PartOfDay:       ports.PartOfDayAny,
+		DurationMinutes: minutes,
+	}, true
+}
+
+// windowEnd is the end of the requested search window on its last day:
+// 12:00 for a morning, otherwise the end of that day.
+func windowEnd(q ports.FreeSlotsArgs, loc *time.Location) (time.Time, bool) {
+	last := q.DateTo
+	if last == "" {
+		last = q.DateFrom
+	}
+	day, err := time.ParseInLocation(time.DateOnly, last, loc)
+	if err != nil {
+		return time.Time{}, false
+	}
+	if q.PartOfDay == ports.PartOfDayMorning {
+		return day.Add(12 * time.Hour), true
+	}
+	return day.AddDate(0, 0, 1), true
 }
 
 // previousQuoteArgs returns the latest crm_search_quotes arguments, or the
@@ -345,11 +444,39 @@ func (b *Brain) compose(conv conversation, system string, now time.Time) ports.S
 	}
 
 	if slots != nil {
-		title := meetingTitle(customer, quotes != nil, conv.brief)
+		meetingCustomer, contact := customer, ""
+		if meetingCustomer == "" {
+			meetingCustomer, contact = extractMeetingParty(conv.brief)
+		}
+		title := meetingTitle(meetingCustomer, quotes != nil, conv.brief)
 		te := asked
-		chosen, hourMissed := chooseSlot(slots.FreeSlots, te)
+		free := slots.FreeSlots
 		rangeLabel := dateRangeLabel(slots.DateFrom, slots.DateTo) + partOfDayLabel(slots.PartOfDay)
+		requested, widened := conv.widened()
+		if widened {
+			// The requested window was full: take the nearest slot after it.
+			rangeLabel = dateRangeLabel(requested.DateFrom, requested.DateTo) + partOfDayLabel(requested.PartOfDay)
+			if end, ok := windowEnd(requested, now.Location()); ok {
+				later := make([]domain.TimeSlot, 0, len(free))
+				for _, s := range free {
+					if !s.Start.Before(end) {
+						later = append(later, s)
+					}
+				}
+				free = later
+			}
+			te = TimeExpression{}
+		}
+		chosen, hourMissed := chooseSlot(free, te)
 		switch {
+		case chosen < 0 && widened:
+			summary = append(summary, fmt.Sprintf("%s的行事曆在 %s及之後 %d 個工作天都已排滿，暫未安排會議",
+				assigneeLabel(assignee), rangeLabel, widenWorkingDays))
+			if conv.notice != "" {
+				notes = append(notes, fmt.Sprintf("核准後發現原定的會議無法建立：%s。", noticeReason(conv.notice)))
+			}
+			notes = append(notes, fmt.Sprintf("%s及之後 %d 個工作天的行事曆都已排滿，因此這次不附會議；如仍需開會，請向主管確認新的日期。",
+				rangeLabel, widenWorkingDays))
 		case chosen < 0 && conv.notice != "":
 			summary = append(summary, fmt.Sprintf("%s的行事曆在原定的 %s 已沒有可行的時段，這次不安排會議",
 				assigneeLabel(assignee), rangeLabel))
@@ -359,24 +486,30 @@ func (b *Brain) compose(conv conversation, system string, now time.Time) ports.S
 			summary = append(summary, fmt.Sprintf("%s的行事曆在 %s 沒有可用的空檔，暫未安排會議",
 				assigneeLabel(assignee), dateRangeLabel(slots.DateFrom, slots.DateTo)))
 		default:
-			slot := slots.FreeSlots[chosen]
+			slot := free[chosen]
 			out.Meeting = &ports.MeetingArgs{
 				Title:     title,
 				Start:     slot.Start.Format(time.RFC3339),
 				End:       slot.End.Format(time.RFC3339),
-				Attendees: attendees(assignee, quotes, customer),
+				Attendees: attendees(assignee, quotes, meetingCustomer, contact),
 				Agenda:    agenda(customer, period, quotes != nil, title),
 			}
 			when := domain.FormatTimeRange(slot.Start, slot.End)
 			summary = append(summary, fmt.Sprintf("會議「%s」：%s", title, when))
-			if conv.notice != "" {
+			switch {
+			case conv.notice != "" && widened:
+				notes = append(notes, fmt.Sprintf("核准後發現原定的會議無法建立：%s。", noticeReason(conv.notice)))
+			case conv.notice != "":
 				notes = append(notes, fmt.Sprintf("核准後發現原定的會議無法建立：%s。已重新查詢原定的 %s，改為目前最早的可行時段 %s。",
 					noticeReason(conv.notice), rangeLabel, when))
+			}
+			if widened {
+				notes = append(notes, fmt.Sprintf("%s已無空檔，改提最接近的 %s。", rangeLabel, when))
 			}
 			if hourMissed {
 				notes = append(notes, fmt.Sprintf("指定的 %02d:%02d 沒有空檔，改提該範圍內最早的可行時段。", te.Hour, te.Minute))
 			}
-			out.Meeting.Alternatives = alternatives(slots.FreeSlots, chosen)
+			out.Meeting.Alternatives = alternatives(free, chosen)
 		}
 	} else if slotErr != "" {
 		summary = append(summary, "行事曆查詢失敗，暫未安排會議")
@@ -386,17 +519,12 @@ func (b *Brain) compose(conv conversation, system string, now time.Time) ports.S
 		notes = append(notes, fmt.Sprintf("核准後發現原定的會議無法建立：%s。目前無法重新查詢行事曆，因此不安排會議。", noticeReason(conv.notice)))
 	}
 
-	body := strings.Join(summary, "，")
-	switch {
-	case conv.notice != "" && body != "":
+	// The summary states the result only: it is quoted word for word in the
+	// boss's closing report, and the reviewer's feedback is shown on the card
+	// by the service.
+	if body := strings.Join(summary, "，"); body != "" {
 		out.Summary = body + "。"
-	case conv.redraft && conv.notice == "" && body != "":
-		out.Summary = fmt.Sprintf("已依回饋「%s」調整草稿：%s。", truncateRunes(conv.instruction, 40), body)
-	case conv.redraft && conv.notice == "":
-		out.Summary = fmt.Sprintf("已依回饋「%s」調整草稿，請確認。", truncateRunes(conv.instruction, 40))
-	case body != "":
-		out.Summary = body + "。"
-	default:
+	} else {
 		out.Summary = "已閱讀交辦內容，這項工作不需要查詢系統資料，請確認後回覆主管。"
 	}
 	if conv.redraft && conv.notice == "" && !ParseTimeExpression(conv.instruction, now).Found() &&
@@ -558,13 +686,17 @@ func meetingTitle(customer string, aboutQuotes bool, brief string) string {
 	return title
 }
 
-// attendees lists the assignee and the customer's contact person.
-func attendees(assignee ports.RosterEntry, quotes *ports.QuoteSearchResult, customer string) []string {
+// attendees lists the assignee and the customer's contact person: the one
+// on the quotation, else the one the brief named (contact).
+func attendees(assignee ports.RosterEntry, quotes *ports.QuoteSearchResult, customer, contact string) []string {
 	var out []string
 	if assignee.Name != "" {
 		out = append(out, assignee.Name)
 	}
 	if quotes == nil {
+		if contact != "" && customer != "" {
+			out = append(out, fmt.Sprintf("%s（%s）", contact, customer))
+		}
 		return out
 	}
 	for _, q := range quotes.Quotes {

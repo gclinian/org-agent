@@ -72,10 +72,20 @@ type TaskFilter struct {
 
 // TaskRepository persists tasks and their audit log. Implementations must
 // make every method safe for concurrent use by many service replicas.
+//
+// Every repository in this file stores text that people or a model wrote
+// cleaned by domain.CleanText (no NUL, valid UTF-8), and matches event IDs
+// and de-duplication keys after the same cleaning. Callers need not clean
+// text before a write, and all backends return the same text.
 type TaskRepository interface {
 	// Create inserts task. When task.DedupKey is non-empty and a task with
 	// that key already exists, nothing is inserted: *task is overwritten with
 	// the existing task and created is false.
+	//
+	// The stored task is written back into *task: text is stored cleaned
+	// (domain.CleanText), and the delivery-failure fields are made
+	// consistent (DeliveryFailures is 0 without DeliveryFailedSince and at
+	// least 1 with it).
 	Create(ctx context.Context, task *domain.Task) (created bool, err error)
 
 	// Get returns the task or ErrNotFound.
@@ -115,18 +125,23 @@ type TaskRepository interface {
 	// DeliveryFailedSince, DeliveryFailures and ClosureClaimedUntil.
 	MarkClosureNotified(ctx context.Context, taskID string, at time.Time) error
 
-	// RecordDeliveryFailure notes that a delivery for the task just failed:
-	// DeliveryFailedSince becomes at unless it is already set,
-	// DeliveryFailures increases by one, and UpdatedAt becomes at, so the
-	// reconciler waits a full grace period before the next try and other
-	// stuck tasks get their turn. A closure claim is released
-	// (ClosureClaimedUntil becomes nil): the failed attempt is over. It
-	// returns the updated task, or ErrNotFound. Status, revision, attempt and
-	// the work lease are untouched.
+	// RecordDeliveryFailure notes that a delivery made for the task in the
+	// given status and revision just failed. It applies only while the task
+	// still has that status and revision: DeliveryFailedSince becomes at
+	// unless it is already set, DeliveryFailures increases by one, and
+	// UpdatedAt becomes at, so the reconciler waits a full grace period
+	// before the next try and other stuck tasks get their turn. It returns
+	// the updated task.
+	//
+	// When the task has moved on (another status or revision), the failed
+	// delivery belongs to a state the task has left: nothing changes and
+	// ErrConflict is returned. ErrNotFound when the task does not exist.
+	// Status, revision, attempt, the work lease and a closure claim are
+	// never touched.
 	//
 	// Wherever DeliveryFailedSince is cleared (a successful delivery, a
 	// status change), DeliveryFailures is reset to zero with it.
-	RecordDeliveryFailure(ctx context.Context, taskID string, at time.Time) (*domain.Task, error)
+	RecordDeliveryFailure(ctx context.Context, taskID string, status domain.TaskStatus, revision int, at time.Time) (*domain.Task, error)
 
 	// ClaimClosure atomically takes the right to send the closing messages of
 	// a terminal task (COMPLETED or FAILED) whose ClosureNotifiedAt is unset:
@@ -135,8 +150,16 @@ type TaskRepository interface {
 	// (ClosureClaimedUntil after now), when the closure was already notified,
 	// or when the task is not terminal; ErrNotFound when the task does not
 	// exist. UpdatedAt is untouched. The claim ends with MarkClosureNotified
-	// or RecordDeliveryFailure, or by expiring.
+	// or ReleaseClosure, or by expiring.
 	ClaimClosure(ctx context.Context, taskID string, now time.Time, hold time.Duration) (*domain.Task, error)
+
+	// ReleaseClosure gives back a closure claim so another attempt need not
+	// wait for it to expire. claimedUntil is the ClosureClaimedUntil of the
+	// task ClaimClosure returned; the claim is released only while it is
+	// still that one, so a worker whose claim expired and was taken over
+	// cannot release its successor's. Anything else (no claim, another
+	// claim, an unknown task) is ignored.
+	ReleaseClosure(ctx context.Context, taskID string, claimedUntil time.Time) error
 
 	// List returns tasks matching filter, newest first.
 	List(ctx context.Context, filter TaskFilter) ([]domain.Task, error)
@@ -186,7 +209,10 @@ type EmployeeRepository interface {
 type InboxEntry struct {
 	Event domain.IncomingEvent
 	// Deliveries counts how often the event has been handed out for
-	// processing: 1 after Record, plus one for every ClaimStale that returned it.
+	// processing: 1 after Record, plus one for every ClaimStale that returned
+	// it. It also numbers the copies of the event: the copy queued for a
+	// hand-out carries that hand-out's number (IncomingEventPayload.Delivery),
+	// which is how StartProcessing tells one queued copy from another.
 	Deliveries int
 }
 
@@ -207,15 +233,42 @@ type EventInbox interface {
 	// Unknown and already processed events are ignored.
 	MarkProcessed(ctx context.Context, channel domain.ChannelType, eventID string, now time.Time) error
 
-	// StartProcessing is called by a worker right before it handles a
-	// handed-out copy of the event. It reports proceed=false when the event
-	// is recorded and already processed: the copy is stale (the event was
-	// handled, or abandoned, by another copy) and must be dropped. Otherwise
-	// it stamps the event as handed out at now, so ClaimStale does not hand
-	// it out again while this worker is on it, and reports true. An event
-	// that was never recorded also yields true (and stores nothing).
-	// Deliveries is not changed.
-	StartProcessing(ctx context.Context, channel domain.ChannelType, eventID string, now time.Time) (proceed bool, err error)
+	// StartProcessing is called by a worker right before it handles a queued
+	// copy of the event. delivery identifies the copy: 1 for the copy queued
+	// after Record, InboxEntry.Deliveries for a copy handed out by ClaimStale
+	// (0 is a copy of unknown origin and is treated as one more copy).
+	//
+	// It reports proceed=false, and changes nothing, when the event is
+	// recorded and
+	//   - is already processed (it was handled, or abandoned, by another
+	//     copy), or
+	//   - another copy (one with a different delivery number) started on it
+	//     less than busyFor before now and has not stopped (StopProcessing):
+	//     that copy is handling the event.
+	// A refused copy must be dropped. Nothing is lost by that: should the
+	// copy that is handling the event fail for good, ClaimStale hands the
+	// event out again.
+	//
+	// Otherwise the event is marked as started by this copy at now and
+	// stamped as handed out at now (so ClaimStale leaves it alone for
+	// staleAfter), and proceed is true. Which copy comes first does not
+	// matter: an old copy that waited in a queue while newer copies were
+	// handed out may start, and the newer ones are then refused while it is
+	// busy. The copy that started may start again at any time (a retry).
+	//
+	// An event that was never recorded also yields true (and stores
+	// nothing). Deliveries is never changed. Check and mark are one atomic
+	// step with respect to every other method.
+	StartProcessing(ctx context.Context, channel domain.ChannelType, eventID string, delivery int, now time.Time, busyFor time.Duration) (proceed bool, err error)
+
+	// StopProcessing is called when the copy that started gives the event up
+	// without having processed it and will not try again by itself (its
+	// worker is shutting down). When delivery is the copy that started last,
+	// the start mark is cleared and the event is claimable by ClaimStale at
+	// once, whatever staleAfter, ahead of events that are merely stale;
+	// otherwise nothing changes. Deliveries is not changed. Unknown and
+	// processed events are ignored.
+	StopProcessing(ctx context.Context, channel domain.ChannelType, eventID string, delivery int) error
 
 	// ClaimStale hands out unprocessed events that were last handed out at
 	// or before now-staleAfter, oldest first and at most limit: each returned
