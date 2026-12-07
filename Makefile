@@ -3,7 +3,9 @@ SHELL := /bin/bash
 
 VERSION  ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 IMAGE    ?= org-agent:$(VERSION)
-BASE_URL ?= http://localhost:8080
+# BASE_URL 留空時，mockcli 會自己從 .env 的 HTTP_ADDR 推得位址（預設 http://localhost:8080）。
+BASE_URL ?=
+MOCKCLI  := go run ./cmd/mockcli $(if $(BASE_URL),-url $(BASE_URL))
 TEST_PG_PORT ?= 55433
 TEST_DATABASE_URL ?= postgres://postgres:test@localhost:$(TEST_PG_PORT)/postgres?sslmode=disable
 
@@ -22,8 +24,14 @@ run: ## 本機執行（讀取 .env；需要可連線的 PostgreSQL，可先 make
 	go run ./cmd/server
 
 .PHONY: run-offline
-run-offline: ## 零依賴執行：記憶體儲存 + 規則式假 LLM（免資料庫、免金鑰、免 LINE）
-	STORAGE_DRIVER=memory LLM_PROVIDER=mock LOG_FORMAT=text go run ./cmd/server
+run-offline: ## 零依賴執行：記憶體儲存 + 規則式假 LLM（免資料庫、免金鑰、免 LINE；即使 .env 已填 LINE 金鑰也一樣）
+	APP_ENV=development STORAGE_DRIVER=memory LLM_PROVIDER=mock LOG_FORMAT=text \
+	LINE_CHANNEL_SECRET= LINE_CHANNEL_ACCESS_TOKEN= MOCK_CHANNEL_ENABLED=true \
+	go run ./cmd/server
+
+.PHONY: preflight
+preflight: ## Demo 前自我檢查：資料庫、LLM 工具呼叫、語音轉文字、LINE 金鑰與綁定（讀取 .env，會實際呼叫各服務）
+	go run ./cmd/server preflight
 
 .PHONY: fmt
 fmt: ## gofmt
@@ -66,7 +74,7 @@ docker-build: ## 建置映像檔
 .PHONY: up
 up: ## docker compose up --build（背景執行）
 	docker compose up --build -d
-	@echo "→ $(BASE_URL)/readyz"
+	@echo "→ $(or $(BASE_URL),http://localhost:8080)/readyz"
 
 .PHONY: down
 down: ## 停止並移除容器（保留資料）
@@ -91,15 +99,15 @@ psql: ## 進入資料庫
 # ---- 免 LINE 測試 -----------------------------------------------------------
 .PHONY: demo
 demo: ## 對執行中的服務自動跑完整 Demo 劇本（派工→草擬→退回→重擬→核准→回報）
-	go run ./cmd/mockcli -url $(BASE_URL) demo
+	$(MOCKCLI) demo
 
 .PHONY: chat-boss
 chat-boss: ## 以老闆身分互動（mock channel）
-	go run ./cmd/mockcli -url $(BASE_URL) chat -as mock-boss
+	$(MOCKCLI) chat -as mock-boss
 
 .PHONY: chat-staff
 chat-staff: ## 以小明身分互動（mock channel）
-	go run ./cmd/mockcli -url $(BASE_URL) chat -as mock-xiaoming
+	$(MOCKCLI) chat -as mock-xiaoming
 
 .PHONY: clean
 clean: ## 清除建置產物

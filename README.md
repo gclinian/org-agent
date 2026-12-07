@@ -19,14 +19,15 @@
 3. [架構](#架構)
 4. [任務狀態機與可靠性設計](#任務狀態機與可靠性設計)
 5. [用 Docker Compose 啟動](#用-docker-compose-啟動)
-6. [LINE 現場 Demo（ngrok / cloudflared）](#line-現場-demongrok--cloudflared)
-7. [免 LINE 本機測試（CLI 與 curl）](#免-line-本機測試cli-與-curl)
-8. [環境變數](#環境變數)
-9. [測試](#測試)
-10. [部署到 Kubernetes](#部署到-kubernetes)
-11. [擴充指南：Slack / Teams、MCP、NATS / Kafka、真實 CRM](#擴充指南)
-12. [已知限制與尚未驗證的部分](#已知限制與尚未驗證的部分)
-13. [疑難排解](#疑難排解)
+6. [Demo 前自我檢查（make preflight）](#demo-前自我檢查make-preflight)
+7. [LINE 現場 Demo（ngrok / cloudflared）](#line-現場-demongrok--cloudflared)
+8. [免 LINE 本機測試（CLI 與 curl）](#免-line-本機測試cli-與-curl)
+9. [環境變數](#環境變數)
+10. [測試](#測試)
+11. [部署到 Kubernetes](#部署到-kubernetes)
+12. [擴充指南：Slack / Teams、MCP、NATS / Kafka、真實 CRM](#擴充指南)
+13. [已知限制與尚未驗證的部分](#已知限制與尚未驗證的部分)
+14. [疑難排解](#疑難排解)
 
 ---
 
@@ -44,6 +45,9 @@ make demo
 
 `make demo` 會以內建的 mock 帳號扮演老闆與小明，逐步印出雙方在聊天視窗看到的內容。
 想自己操作可以開兩個終端機分別執行 `make chat-boss` 與 `make chat-staff`。
+
+`make run-offline` 不看 `.env` 裡的 LINE 與 LLM 設定（強制使用記憶體儲存、假模型與 mock channel），
+所以就算 `.env` 已經填好正式 Demo 的金鑰，它仍然是現場出狀況時可以立刻切換的備案。
 
 > 離線模式的「LLM」是一個規則式的假模型（`internal/adapters/llm/mockllm`），只看得懂 Demo 劇本這類句型，
 > 用途是讓流程在沒有金鑰時也能完整展示。正式 Demo 請接上真實模型（見下文）。
@@ -67,6 +71,7 @@ sequenceDiagram
 
     Boss->>CH: 文字或語音：「幫我叫小明查一下大安科技上季的報價，<br/>順便約下週三下午跟他們開檢討會。」
     CH->>ORC: IncomingEvent（驗簽、語音轉文字、統一格式）
+    ORC->>DB: 事件先落地（inbound_events）再回 200
     ORC->>DB: 以身分對應表找出員工 → boss
     ORC->>SUP: Plan（意圖解析、找出下屬小明）
     ORC->>DB: 建立任務（DISPATCHED）
@@ -94,7 +99,8 @@ sequenceDiagram
     ORC-->>Boss: 結構化結案回報（TaskReport）
 ```
 
-內建示範資料（每次啟動會以「今天」為基準重新產生，所以「上季」「下週三」永遠查得到東西）：
+內建示範資料（啟動時與每天換日時，都會以「今天」為基準重新產生，所以「上季」「下週三」永遠查得到東西；
+助理建立的會議不會被清掉）：
 
 | 類別 | 內容 |
 | --- | --- |
@@ -186,8 +192,8 @@ org-agent/
 │   │   │   ├── demodata/       # 示範資料（Go 版，與 SQL 種子等價）
 │   │   │   └── storagetest/    # 兩種儲存實作共用的一致性測試
 │   │   └── bus/                # EventBus：in-process 分區 worker pool（可替換為 NATS / Kafka）
-│   └── app/                    # composition root + 端到端整合測試（e2e_test.go）
-├── migrations/                 # 0001_init.sql、0002_seed_org.sql、R__demo_data.sql（embed.FS，啟動時自動執行）
+│   └── app/                    # composition root + 端到端整合測試（e2e_test.go、e2e_resilience_test.go）
+├── migrations/                 # 0001_init、0002_seed_org、0003_durable_inbox_and_conversations、R__demo_data（embed.FS，啟動時自動執行）
 ├── deploy/k8s/                 # Deployment / Service / Ingress / HPA / PDB / ConfigMap / Secret 範例
 ├── Dockerfile                  # 多階段建置 → distroless static、nonroot
 ├── docker-compose.yml          # app + postgres（皆有 healthcheck）
@@ -204,7 +210,8 @@ type ChannelAdapter interface {
     Type() domain.ChannelType
     // 驗簽、語音轉文字、把平台事件轉成統一的 IncomingEvent
     ParseWebhook(r *http.Request) ([]domain.IncomingEvent, error)
-    // 純文字、ApprovalCard、TaskReport；怎麼畫由 adapter 決定（LINE → Flex Message）
+    // 純文字、ApprovalCard、TaskReport；怎麼畫由 adapter 決定（LINE → Flex Message）。
+    // msg.IdempotencyKey 非空時，同一個 key 重送不可讓使用者收到兩次（LINE → X-Line-Retry-Key）
     SendMessage(ctx context.Context, recipientExternalID string, msg domain.OutboundMessage) error
 }
 
@@ -220,7 +227,8 @@ type ChannelRegistry interface {
 | `ChannelAdapter` / `ChannelRegistry` | 進出聊天平台 | `channel/line`、`channel/mock` |
 | `LLMProvider`（含 `Transcriber`） | Chat completion + tool calling、語音轉文字 | `llm`（OpenAI 相容）、`llm/mockllm` |
 | `Tool` / `ToolRegistry` / `ToolProvider` | Agent 可呼叫的能力；`ToolProvider` 是 MCP 擴充點 | `tools`（CRM、Calendar） |
-| `TaskRepository` / `EmployeeRepository` / `EventInbox` | 任務、稽核事件、員工與身分、Webhook 去重 | `storage/postgres`、`storage/memory` |
+| `TaskRepository` / `EmployeeRepository` | 任務（CAS 轉移、租約、送達紀錄）、稽核事件、員工與身分 | `storage/postgres`、`storage/memory` |
+| `EventInbox` / `ConversationRepository` | Webhook 事件落地、去重與重新派送；主管與助理的對話紀錄 | `storage/postgres`、`storage/memory` |
 | `CRMGateway` / `CalendarGateway` | 業務系統 | `storage/postgres`（mock 資料表）、`storage/memory` |
 | `EventBus` | 非同步派送（at-least-once、同 key 有序） | `bus`（in-process） |
 
@@ -241,7 +249,9 @@ stateDiagram-v2
     WAITING_APPROVAL --> REVISION_REQUESTED: 退回修改
     REVISION_REQUESTED --> REVISING: 收到修改意見
     REVISING --> IN_PROGRESS: Claim（重擬，revision + 1）
+    APPROVED --> REVISING: 核准的動作已無法執行（時段被占用或已過期）→ 自動重擬
     IN_PROGRESS --> FAILED: 重試次數用盡
+    WAITING_APPROVAL --> FAILED: 審批卡片持續送不到承辦人
     APPROVED --> FAILED: 執行多次失敗
     COMPLETED --> [*]
     FAILED --> [*]
@@ -251,15 +261,23 @@ stateDiagram-v2
 | --- | --- |
 | 重複點擊「核准」／兩個副本同時處理 | 所有狀態轉移都是 SQL **compare-and-swap**（`WHERE status = $from AND revision = $rev`）；輸的一方收到 `ErrConflict`，回覆「已經核准過了」而不重做 |
 | 點了舊卡片 | 按鈕資料帶 `task_id + revision`；revision 不符回覆「這張卡片已過期」 |
-| LINE 重送同一個 Webhook | `inbound_events (channel, event_id)` 去重；任務另有 `dedup_key` 唯一鍵 |
+| LINE 重送同一個 Webhook | `inbound_events (channel, event_id)` 去重；任務另有 `dedup_key` 唯一鍵（`<channel>:<event>:<assignee>:<n>`） |
+| 收到 Webhook 後、處理前當機或被重啟 | 事件本身（payload）在回 200 之前就寫進 `inbound_events`；reconciler 會把超過 5 分鐘仍未處理完的事件重新派送，連續 5 次都沒處理成功才放棄並請使用者重傳 |
+| 同一則訊息被處理兩次（重新派送與原本的處理撞在一起） | 每次開始處理前先向收件匣登記（`StartProcessing`）：已處理過的副本直接丟棄；處理中的事件不會再被派出去，而且單次處理有時間上限，一定在可以重新派送之前結束 |
 | 核准後執行到一半當機 | 會議寫入帶冪等鍵 `<task>:r<revision>:a<i>`（唯一索引），重跑不會多建一場會 |
-| 草擬到一半 Pod 被砍 | 任務有租約（`TASK_LEASE`）與 fencing token（`attempt`）；租約逾時後由 reconciler 重新排入，舊 worker 的寫入會被擋下 |
-| Bus 中的訊息遺失（in-process） | `AdvanceTask` 是 level-triggered 且冪等的；每個副本定期執行 reconciler 掃描「該動卻沒動」的任務 |
-| 卡片／回報發送失敗 | `card_delivered_revision`、`closure_notified_at` 記錄是否已送達，未送達者由 reconciler 補送 |
+| 核准時時段已被占用或已過期 | 建立會議前重新檢查行事曆；無法執行時任務退回重擬（`APPROVED → REVISING`），承辦人會收到說明與新的審批卡片，不會重複訂會議 |
+| 草擬到一半 Pod 被砍 | 任務有租約（`TASK_LEASE`）與 fencing token（`attempt`）；被關機中斷的草擬會立刻釋放租約，當機的則在租約逾時後由 reconciler 重新排入，舊 worker 的寫入會被擋下 |
+| Bus 中的訊息遺失（in-process） | `AdvanceTask` 是 level-triggered 且冪等的；每個副本定期執行 reconciler 掃描「該動卻沒動」的任務與事件 |
+| 卡片／回報發送失敗 | 逐項記錄是否送達（`card_delivered_revision`、`report_delivered_at`、`closure_notified_at`）：老闆的結案回報**最多送一次**，即使承辦人的通知一直失敗；重送帶固定的冪等鍵（LINE：`X-Line-Retry-Key`）。連續失敗超過 10 分鐘**而且**至少試過 5 次才停止重試（筆電休眠或服務重啟造成的空檔不算）：卡片送不到 → 任務失敗並回報老闆 |
+| 兩個副本同時替同一個任務結案 | 發送結案訊息前先以 compare-and-swap 取得「結案發送權」（`closure_claimed_until`），同一時間只有一個副本在送，稽核紀錄也只會有一筆 |
+| 使用者貼了資料庫不接受的字元（NUL、壞掉的 UTF-8） | 進門時就清掉（`IncomingEvent.Sanitized`），不會讓 Webhook 回 500 |
+| 交辦給沒有綁定聊天帳號的人 | 派工當下就檢查，直接回覆主管「此人尚未綁定帳號，無法交辦」 |
 | Agent 自己亂寫資料 | EmployeeAgent 只拿得到**唯讀**工具；有副作用的動作只能以 `PlannedAction` 形式放進草稿，核准後由 Orchestrator 執行 |
 
-**完全無狀態**：任務、草稿、LLM 對話紀錄（重擬時回放）、稽核事件（`task_events`）、去重紀錄全部存在 PostgreSQL。
-任何一個副本都可以接手任何一步——實際驗證過：卡片送出後重啟 app 容器，新行程照樣完成核准與回報。
+**完全無狀態**：任務、草稿、員工助理的 LLM 對話紀錄（重擬時回放）、主管與助理的對話紀錄（`conversation_turns`，讓主管回答助理的追問時不會失去上下文；只保留 24 小時）、
+稽核事件（`task_events`）、尚未處理的 Webhook 事件全部存在 PostgreSQL。
+任何一個副本都可以接手任何一步——實際驗證過：卡片送出後重啟 app 容器，新行程照樣完成核准與回報；
+直接在資料庫放一筆「已接收但未處理」的事件，reconciler 也會把它撿回來建立任務並回覆主管。
 
 ---
 
@@ -275,8 +293,11 @@ docker compose up --build   # 或 make up（背景執行）
 ```bash
 curl -s localhost:8080/healthz   # {"status":"ok"}
 curl -s localhost:8080/readyz    # {"channels":["mock"],"checks":{"postgres":"ok"},"status":"ready"}
-make demo                        # 透過 mock channel 跑完整劇本
+make demo                        # 透過 mock channel 跑完整劇本（情境 A）
 ```
+
+> `.env` 填了 LINE 金鑰之後（情境 B），`channels` 會變成 `["line"]`，mock channel 自動關閉，`make demo` 會得到 404——
+> 這是刻意的安全預設，說明與同時啟用的方法見[免 LINE 本機測試](#免-line-本機測試cli-與-curl)。
 
 ### `.env` 怎麼填
 
@@ -292,25 +313,41 @@ LLM_PROVIDER=mock
 LLM_PROVIDER=openai
 LLM_BASE_URL=https://api.openai.com/v1
 LLM_API_KEY=sk-...
-LLM_MODEL=gpt-4o-mini
-STT_MODEL=whisper-1
+LLM_MODEL=gpt-6-luna
+LLM_REASONING_EFFORT=none   # GPT-6 系列在 Chat Completions 上要設為 none 才能呼叫工具
+STT_MODEL=gpt-transcribe
 
 LINE_CHANNEL_SECRET=...
 LINE_CHANNEL_ACCESS_TOKEN=...
-SEED_BOSS_LINE_ID=U...     # 老闆的 LINE userId（取得方式見下一節）
+SEED_BOSS_LINE_ID=U...     # 老闆的 LINE userId（取得方式見 LINE 現場 Demo）
 SEED_STAFF_LINE_ID=U...    # 小明的 LINE userId
 ```
 
-切換 LLM 供應商只要改三個變數：
+切換 LLM 供應商只需要改這幾個變數，程式不用動：
 
-| 供應商 | `LLM_BASE_URL` | `LLM_MODEL` 範例 | 語音轉文字 |
-| --- | --- | --- | --- |
-| OpenAI | `https://api.openai.com/v1` | `gpt-4o-mini` | `STT_MODEL=whisper-1` |
-| Google Gemini | `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-2.5-flash` | Gemini 的 OpenAI 相容端點沒有 `/audio/transcriptions`，請另外設定 `STT_BASE_URL` / `STT_API_KEY` 指向有提供的服務（OpenAI、LiteLLM…），或只用文字 Demo |
-| LiteLLM Proxy | `http://litellm:4000/v1` | proxy 上設定的模型名稱 | proxy 有設定轉寫模型即可（`STT_MODEL=<名稱>`） |
+| 供應商 | `LLM_BASE_URL` | `LLM_MODEL` | `LLM_REASONING_EFFORT` | 語音轉文字 |
+| --- | --- | --- | --- | --- |
+| OpenAI | `https://api.openai.com/v1` | `gpt-6-luna` | `none` | `STT_MODEL=gpt-transcribe`（`/audio/transcriptions`，接受 M4A） |
+| Google Gemini | `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-3.5-flash-lite` | 留空 | `STT_MODEL=gemini-3.5-flash-lite`；`STT_MODE=auto` 會自動改走 Gemini **原生** `generateContent`（OpenAI 相容層沒有轉寫端點，`input_audio` 也不保證收 M4A） |
+| LiteLLM Proxy 等相容服務 | `http://litellm:4000/v1` | proxy 上的聊天模型名稱 | 視模型而定 | `STT_MODEL=<proxy 上的轉寫模型名稱>` |
+
+> **模型名稱沒有內建預設值**，`LLM_MODEL` 必填。各家模型汰換得很快：上表取自 2026 年 12 月的官方文件
+> （例如 OpenAI 的 `gpt-4o-mini`、`whisper-1` 與 Google 的 `gemini-2.5-flash` 都已公告停用或已停用），
+> 而且**我們沒有任何一家的金鑰，沒有實際呼叫過**。填好 `.env` 後請先執行 [`make preflight`](#demo-前自我檢查make-preflight)，
+> 它會用你的金鑰實際跑一次工具呼叫與語音轉文字。
+>
+> `STT_MODEL` 留空 = 不做語音轉文字（收到語音時會請對方改用文字）。語音也可以指向另一個端點：
+> `STT_BASE_URL` / `STT_API_KEY`（例如聊天用 LiteLLM、語音用 OpenAI）。
 
 > `docker compose` 會自動把 `DATABASE_URL` 與 `HTTP_ADDR` 覆寫成容器內的值，`.env` 裡的這兩項只影響 `make run`（本機直接執行）。
-> `.env` 已列在 `.gitignore`，請勿提交。
+> app 的埠預設只綁在本機（`127.0.0.1:8080`）：ngrok / cloudflared 在同一台機器上連得到，區網上的其他人連不到；
+> 真的要對外開放時設定 `APP_BIND=0.0.0.0`。`.env` 已列在 `.gitignore`，請勿提交。
+
+---
+
+## Demo 前自我檢查（make preflight）
+
+<!-- PREFLIGHT_SECTION -->
 
 ---
 
@@ -349,7 +386,7 @@ cloudflared tunnel --url http://localhost:8080
 ### 4. 綁定兩個 Demo 帳號
 
 1. 兩支手機都掃 Messaging API 分頁上的 QR code，把 Bot 加為好友。
-2. 各自傳任意訊息給 Bot，Bot 會回覆：
+2. 各自傳一則**文字**訊息給 Bot（尚未綁定的帳號傳語音不會被轉寫），Bot 會回覆：
 
    ```text
    您好！這個帳號尚未綁定員工身分，暫時無法使用助理。
@@ -366,6 +403,8 @@ cloudflared tunnel --url http://localhost:8080
    ```
 
 4. `docker compose up -d` 讓 app 以新設定重啟（啟動時自動綁定，可重複執行）。
+5. 執行 `make preflight`：確認 LINE 金鑰有效、Webhook 網址已啟用、兩個帳號都已加 Bot 好友，
+   以及 LLM 與語音轉文字真的能用。
 
 ### 5. 開始 Demo
 
@@ -381,6 +420,10 @@ cloudflared tunnel --url http://localhost:8080
 現場小提醒：
 
 - **推播額度**：審批卡片與結案回報是主動推播（push），會計入官方帳號的每月免費訊息則數；即時回覆（reply）不計。Demo 前確認額度沒用完。
+- **語音訊息會慢幾秒**：語音的下載與轉寫在 Webhook 請求內完成（文字訊息則是立刻回 200、非同步處理），所以語音 Webhook 的回應會超過 LINE 建議的 2 秒，
+  Console 的錯誤統計可能出現 `request_timeout`——功能不受影響。**請讓「Webhook redelivery」維持關閉（預設值）**；
+  就算開啟，重送的事件也會被去重，不會變成兩個任務。
+- **設定 LINE 之後 mock channel 會自動關閉**（它可以冒充任何員工，而 Webhook 網址是公開的）。現場要備案請用 `make run-offline`。
 - **隧道網址會變**：免費版 ngrok / cloudflared quick tunnel 每次重啟都換網址，記得回 Console 更新 Webhook URL。
 - **想重來一次**：`make reset && make up` 清空資料庫（示範資料會自動重建）。
 - **看發生了什麼事**：`make logs`（JSON 日誌，每筆帶 `task_id`）；`make psql` 後查 `tasks`、`task_events`、`mock_meetings`。
@@ -390,7 +433,16 @@ cloudflared tunnel --url http://localhost:8080
 ## 免 LINE 本機測試（CLI 與 curl）
 
 mock channel 與 LINE 走**完全相同**的路徑（`POST /webhooks/{channel}` → Registry → Orchestrator），差別只在 adapter。
-開發環境預設啟用（`MOCK_CHANNEL_ENABLED=true`）；`APP_ENV=production` 預設關閉。
+
+mock channel 可以冒充任何員工，所以預設值刻意保守：
+
+| 情況 | mock channel |
+| --- | --- |
+| 開發環境、**沒有**設定 LINE | 自動啟用，不需要 token（`make run-offline`、情境 A 就是這個狀態） |
+| 已設定 LINE（`LINE_CHANNEL_SECRET` + `LINE_CHANNEL_ACCESS_TOKEN`） | 自動**關閉**；要同時使用請設 `MOCK_CHANNEL_ENABLED=true` **並且**設定 `MOCK_CHANNEL_TOKEN` |
+| `APP_ENV=production` | 自動**關閉**；手動啟用時同樣必須設定 `MOCK_CHANNEL_TOKEN`，否則啟動失敗 |
+
+`docker compose` 另外只把埠綁在 `127.0.0.1`，mock 端點不會暴露到區網（見上一節）。
 
 ### CLI（`cmd/mockcli`）
 
@@ -406,8 +458,10 @@ go run ./cmd/mockcli reject  -as mock-xiaoming -comment "改成下週四早上"
 go run ./cmd/mockcli approve -as mock-xiaoming
 ```
 
-全域選項：`-url`（預設 `http://localhost:8080`，或環境變數 `ORG_AGENT_URL`）、`-token`（或 `MOCK_CHANNEL_TOKEN`）。
+全域選項：`-url`（預設取自 `ORG_AGENT_URL`，否則是本機 `HTTP_ADDR` 的埠，也就是 `http://localhost:8080`）、`-token`（或 `MOCK_CHANNEL_TOKEN`）。
+mockcli 和伺服器一樣會讀目前目錄的 `.env`，所以設定過 token 之後不用另外帶參數。
 內建帳號：`mock-boss`、`mock-xiaoming`、`mock-xiaohua`、`mock-meiling`、`mock-ajie`。
+outbox 的每則訊息會顯示它的冪等鍵（例如 `<task>:card:r1`、`<task>:report`），方便確認重送沒有變成兩則。
 
 ### 純 curl
 
@@ -445,8 +499,8 @@ curl -s "$B/mock/outbox?user_id=mock-boss&after=1&wait=15"
 | --- | --- |
 | `user_id` | 必填，mock 帳號 |
 | `type` | `text`（預設）、`voice`、`action`、`follow` |
-| `text` | 訊息內容；`voice` 時代表「說了什麼」 |
-| `audio_base64` | 選填，真的把音檔送去 STT |
+| `text` | 訊息內容；`voice` 且沒有附音檔時代表「說了什麼」（直接當成轉寫結果，不經過 STT） |
+| `audio_base64` | 選填，真的把音檔送去 STT；離線假模型不會轉寫，會回覆「目前無法處理語音訊息」 |
 | `action` | `{"type":"approve"\|"reject","task_id":"…","revision":1,"comment":"…"}` |
 | `action_data` | 也可以直接貼 outbox 裡 `actions[].data` 的字串 |
 | `event_id` | 選填；重送相同 `event_id` 可測試 Webhook 去重 |
@@ -461,24 +515,37 @@ curl -s "$B/mock/outbox?user_id=mock-boss&after=1&wait=15"
 
 | 變數 | 預設 | 說明 |
 | --- | --- | --- |
-| `APP_ENV` | `development` | `production` 時 mock channel 預設關閉 |
+| `APP_ENV` | `development` | `production` 時不允許記憶體儲存，mock channel 預設關閉 |
 | `HTTP_ADDR` | `:8080` | 監聽位址 |
 | `LOG_LEVEL` / `LOG_FORMAT` | `info` / `json` | `slog` 輸出 |
 | `APP_TIMEZONE` | `Asia/Taipei` | 「下週三」「上季」以此時區計算 |
 | `SHUTDOWN_TIMEOUT` | `25s` | Graceful shutdown 上限（需小於 K8s `terminationGracePeriodSeconds`） |
 | `STORAGE_DRIVER` | `postgres` | `memory` 僅供本機試玩與測試 |
 | `DATABASE_URL` | — | PostgreSQL 連線字串（`postgres` 時必填） |
-| `LLM_PROVIDER` | `openai` | `mock` = 離線假模型 |
-| `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | — | OpenAI 相容端點 |
-| `STT_MODEL` | `whisper-1` | 語音轉文字模型 |
+| `DB_MAX_CONNS` / `DB_CONNECT_TIMEOUT` | `10` / `30s` | 連線池上限、啟動時等待資料庫的時間 |
+| `LLM_PROVIDER` | `openai` | `openai` = 任何 OpenAI 相容端點；`mock` = 離線假模型 |
+| `LLM_BASE_URL` / `LLM_API_KEY` | OpenAI / — | OpenAI 相容端點與金鑰 |
+| `LLM_MODEL` | **無，必填** | 聊天模型（需支援 tool calling） |
+| `LLM_REASONING_EFFORT` | 空（不送） | 送出 `reasoning_effort`；OpenAI GPT-6 系列要設 `none` |
+| `LLM_TEMPERATURE` | 空（不送） | 部分推理模型不接受自訂溫度 |
+| `LLM_TIMEOUT` / `LLM_MAX_RETRIES` | `60s` / `2` | 單次請求逾時、重試次數（429 / 5xx / 逾時才重試） |
+| `STT_MODEL` | 空（停用語音） | 語音轉文字模型 |
+| `STT_MODE` | `auto` | `transcriptions`（`/audio/transcriptions`）、`gemini`（Google 原生 API）、`chat`（`input_audio`）、`off`；`auto` 依端點選擇 |
+| `STT_LANGUAGE` / `STT_PROMPT` | `zh` / 繁體中文提示 | 語言提示與轉寫提示詞 |
 | `STT_BASE_URL` / `STT_API_KEY` | 同 LLM | 語音轉文字改走另一個端點時使用 |
 | `LINE_CHANNEL_SECRET` / `LINE_CHANNEL_ACCESS_TOKEN` | — | 兩者皆填才啟用 LINE |
 | `SEED_BOSS_LINE_ID` / `SEED_STAFF_LINE_ID` | — | 啟動時綁定 Demo 帳號 |
-| `SEED_DEMO_DATA` | `true` | 每次啟動刷新 Mock CRM 與行事曆 |
-| `MOCK_CHANNEL_ENABLED` / `MOCK_CHANNEL_TOKEN` | dev 啟用 / 空 | 免 LINE 測試通路 |
-| `TASK_LEASE` / `TASK_MAX_ATTEMPTS` / `RECONCILE_INTERVAL` | `3m` / `3` / `30s` | 任務租約、重試上限、對帳週期 |
+| `SEED_DEMO_DATA` | `true` | 啟動時與每天換日時刷新 Mock CRM 與行事曆（助理建立的會議會保留） |
+| `MOCK_CHANNEL_ENABLED` | 開發環境且未設定 LINE 時 `true`，其餘 `false` | 免 LINE 測試通路 |
+| `MOCK_CHANNEL_TOKEN` | 空 | mock 請求的共用密碼；在 production 或與 LINE 並存時啟用 mock 就必填 |
+| `TASK_LEASE` / `TASK_MAX_ATTEMPTS` / `RECONCILE_INTERVAL` | `3m` / `3` / `30s` | 任務租約、草擬重試上限、對帳週期 |
 | `BUS_WORKERS` / `BUS_QUEUE_SIZE` / `BUS_MAX_ATTEMPTS` | `8` / `256` / `5` | in-process bus |
 | `AGENT_MAX_STEPS` | `8` | 單次草擬最多幾輪工具呼叫 |
+| `APP_BIND` / `APP_PORT` / `POSTGRES_PORT` | `127.0.0.1` / `8080` / `5432` | 只給 `docker compose` 用：對外綁定的介面與埠 |
+
+以下時間常數寫在 `internal/service`（`service.Config` 的預設值），目前沒有開成環境變數：
+
+<!-- SERVICE_DEFAULTS -->
 
 ---
 
@@ -501,6 +568,18 @@ make cover              # 覆蓋率報告
 - **冪等**：12 個並行的重複核准點擊只產生一場會議、一份回報；舊卡片點擊被拒；Webhook 重送只建立一個任務
 - 語音訊息派工、未綁定帳號、非承辦人點擊等防護
 
+[`internal/app/e2e_resilience_test.go`](internal/app/e2e_resilience_test.go) 再補上「出事的時候」：
+
+- 已接收但沒處理到的 Webhook 事件（bus 把訊息弄丟）→ reconciler 補做，而且只做一次
+- 兩個任務核准同一個時段 → 第二個不會重複訂，退回重擬並附上新的卡片
+- 助理追問「要交辦給誰？」→ 主管只回一個名字也接得上（對話紀錄）
+- 承辦人的結案通知一直送不出去 → 老闆的結案回報仍然只送一次
+- 交辦給沒有綁定聊天帳號的下屬 → 當下就拒絕並說明
+- 草稿的備註與其他可行時段會出現在審批卡片上
+- 通路的 Webhook 握手（例如 Slack `url_verification`）由 adapter 回應，不會被當成事件
+- 沒有語音轉文字時婉拒語音；有的時候音檔真的經過 STT 再派工
+- 示範資料隨著日期更新，不會因為服務開太久而查不到「上季」
+
 同一組測試在設定 `TEST_DATABASE_URL` 時會對真實 PostgreSQL 再跑一遍（各自使用隔離的 schema）。
 儲存層另有一套共用的一致性測試（`storagetest`），確保記憶體與 PostgreSQL 兩種實作行為一致。
 CI（GitHub Actions，`.github/workflows/ci.yml`）每次 push 都會跑 gofmt、`go vet`、對 PostgreSQL 16 的完整測試，以及 `docker build`。
@@ -512,10 +591,12 @@ CI（GitHub Actions，`.github/workflows/ci.yml`）每次 push 都會跑 gofmt�
 `deploy/k8s/` 提供一組 Kustomize manifests：
 
 ```bash
-# 1. 建置並推送映像檔
-docker build -t ghcr.io/<your-org>/org-agent:v0.1.0 .
-docker push ghcr.io/<your-org>/org-agent:v0.1.0
-#    並修改 deploy/k8s/kustomization.yaml 的 images.newName / newTag
+# 1. 建置並推送映像檔。每次建置都用新的 tag（例如 git commit）：
+#    Deployment 是 imagePullPolicy: IfNotPresent，重複使用同一個 tag 的話，節點會繼續跑快取裡的舊版。
+TAG=$(git rev-parse --short HEAD)
+docker build -t ghcr.io/<your-org>/org-agent:$TAG .
+docker push ghcr.io/<your-org>/org-agent:$TAG
+(cd deploy/k8s && kustomize edit set image org-agent=ghcr.io/<your-org>/org-agent:$TAG)
 
 # 2. 建立 Secret（請勿把真實金鑰提交進版本庫）
 kubectl create namespace org-agent
@@ -552,8 +633,13 @@ kubectl apply -k deploy/k8s
 1. 在 `internal/adapters/channel/slack/` 實作 `ports.ChannelAdapter`：
    - `Type()` 回傳 `domain.ChannelSlack`（常數已定義；Teams 為 `domain.ChannelTeams`）
    - `ParseWebhook`：驗證 `X-Slack-Signature`，把 message / `block_actions` 事件轉成 `domain.IncomingEvent`
-     （按鈕的 `value` 直接放 `CardAction.Encode()` 的字串，收到時用 `domain.ParseCardAction` 還原）
-   - `SendMessage`：把 `domain.ApprovalCard` 畫成 Block Kit（Teams 則是 Adaptive Card），純文字走 `chat.postMessage`
+     （按鈕的 `value` 直接放 `CardAction.Encode()` 的字串，收到時用 `domain.ParseCardAction` 還原）。
+     每個事件都要帶平台給的穩定 ID（Slack 的 `event_id`），去重與當機後的重新派送都靠它。
+   - 平台的握手請求（Slack 的 `url_verification` 要把 `challenge` 原樣回傳）：驗簽後回傳 `*ports.WebhookReply`，
+     HTTP 層會照著寫回應，不需要為了它改路由。
+   - `SendMessage`：把 `domain.ApprovalCard` 畫成 Block Kit（Teams 則是 Adaptive Card），純文字走 `chat.postMessage`。
+     `msg.IdempotencyKey` 非空代表這則訊息可能被重送（審批卡片、結案回報）：平台有冪等機制就用，
+     沒有的話在 adapter 內自行去重。
 2. 在 `internal/config` 加上 `SLACK_SIGNING_SECRET`、`SLACK_BOT_TOKEN`。
 3. 在 `internal/app/app.go` 的 `newChannels` 註冊：`registry.Register(slackAdapter)`。
 4. `POST /webhooks/slack` 立即可用；在 `employee_identities` 新增 `(employee_id, 'slack', 'U…')` 即完成綁定。
@@ -591,15 +677,30 @@ Handler 本身是冪等的，所以重送無害。
 
 ## 已知限制與尚未驗證的部分
 
-誠實列出，方便評估下一步：
+誠實列出，方便評估下一步。
 
-- **尚未以真實 LINE 帳號與真實 LLM 金鑰實測**。LINE adapter 以官方 SDK 與文件實作並有 golden test；LLM client 以假的 HTTP 伺服器測試。
-  現場 Demo 前請先照[上面的步驟](#line-現場-demongrok--cloudflared)完整走一遍。
-- **in-process bus 不持久**：已排入但尚未處理的訊息在行程崩潰時會遺失。任務本身不會丟（reconciler 會從資料庫撿回來），
-  但要等一個 `RECONCILE_INTERVAL`。要更即時請換成 NATS / Kafka。
+**沒有實測過的部分**
+
+- **真實的 LINE 平台與真實的 LLM／語音供應商都沒有實際呼叫過**（開發時沒有任何金鑰）。LINE adapter 依官方 SDK 與文件實作，
+  Flex Message 有 golden test；LLM client 以假的 HTTP 伺服器逐項測試請求格式。供應商的行為（模型名稱、`reasoning_effort`、
+  Gemini 的 thought signature 回傳位置、M4A 是否被接受）全部以 2026 年 12 月的官方文件為準。
+  這正是 [`make preflight`](#demo-前自我檢查make-preflight) 存在的原因：**現場 Demo 前請一定要跑一次**，再照 [LINE Demo 步驟](#line-現場-demongrok--cloudflared)完整走一遍。
+- **Kubernetes manifests 只做過 schema 驗證**（kustomize + kubeconform），沒有實際部署到叢集。
+
+**設計上的取捨**
+
+- **語音在 Webhook 請求內轉寫**：語音訊息的回應時間會超過 LINE 建議的 2 秒（見 LINE Demo 的小提醒）；滾動更新時正在轉寫的語音可能被中斷，使用者需要重傳。
+- **in-process bus 不持久**：已排入但尚未處理的訊息在行程崩潰時會從記憶體消失。東西不會丟——任務由 reconciler 在一個 `RECONCILE_INTERVAL` 後撿回來，
+  收到但沒處理完的 Webhook 事件則在 5 分鐘後重新派送——但會有延遲。要更即時請換成 NATS / Kafka。
+- **訊息是 at-least-once**：承辦人的結案通知、審批卡片在極端情況（送出成功但來不及記錄就當機）可能重送；在 LINE 上會被 `X-Line-Retry-Key` 擋下（24 小時內），
+  其他通路要靠各自 adapter 的去重。
+- **主管同時是承辦人時**：按下「退回修改」之後 30 分鐘內的下一則訊息會被當成修改意見，除非訊息裡點名了自己的下屬（那就視為新的交辦）。
+  LINE 上從退回按鈕開啟的輸入框送出的內容一律視為修改意見。
+- **重擬期間補充的意見不會併入**：助理正在重擬時再傳訊息，系統會明講「這則不會併入，請等新卡片再退回」，不會默默吃掉。
+- **會議時段的檢查不是原子操作**：建立會議前會重查行事曆，但兩個任務在同一毫秒核准同一個時段時仍可能都通過。真實的行事曆 API 要靠它自己的衝突檢查。
 - **Mock CRM / 行事曆**：資料存在 `mock_quotes`、`mock_meetings`，僅供 Demo。
-- **權限模型刻意簡化**：只有「主管可交辦給直屬下屬」「只有承辦人能核准自己的任務」兩條規則。
-- **離線假模型不代表真實模型的表現**：`LLM_PROVIDER=mock` 只認得 Demo 句型。
+- **權限模型刻意簡化**：只有「主管可交辦給下屬」「只有承辦人能核准自己的任務」兩條規則。
+- **離線假模型不代表真實模型的表現**：`LLM_PROVIDER=mock` 是規則式的，只認得 Demo 劇本這類句型。
 - **LINE 推播額度**：審批卡片與結案回報屬於 push message，受官方帳號方案的每月則數限制。
 
 ---
@@ -613,7 +714,10 @@ Handler 本身是冪等的，所以重送無害。
 | Bot 回覆「尚未綁定」 | `SEED_BOSS_LINE_ID` / `SEED_STAFF_LINE_ID` 沒填或填成加好友用的 ID；填好後要重啟 app |
 | 同時收到罐頭訊息 | Official Account Manager 的「自動回應訊息」沒關 |
 | 老闆收到回覆但小明沒收到卡片 | `make logs` 看 `task_id` 的錯誤：常見是 LLM 金鑰／模型名稱錯誤，或小明的帳號沒加 Bot 好友（push 會失敗） |
-| 語音訊息回覆無法辨識 | 供應商沒有 `/audio/transcriptions`（例如 Gemini）→ 設定 `STT_BASE_URL` / `STT_API_KEY` |
+| 傳語音得到「尚未開放語音辨識」 | `STT_MODEL` 是空的、`STT_MODE=off`，或供應商拒絕了這個請求（模型名稱、金鑰、音檔格式）。看啟動日誌的 `speech-to-text` 那幾行，並執行 `make preflight`——它會用一段 M4A 樣本實際轉寫一次並印出供應商的錯誤訊息 |
+| 傳語音得到「語音辨識暫時發生問題」 | 供應商逾時、限流（429）或 5xx，稍後再試；持續發生請看 `make logs` |
+| 老闆交辦後助理沒有任何動作，日誌有 LLM 400 | 模型不接受某個參數：OpenAI GPT-6 系列要 `LLM_REASONING_EFFORT=none`，舊模型則要把它留空；`make preflight` 會指出是哪一種 |
 | `/readyz` 回 503 | 資料庫連不上；`docker compose ps` 確認 postgres 為 healthy |
-| mock 請求回 404 | `MOCK_CHANNEL_ENABLED` 不是 `true`（production 預設關閉） |
+| mock 請求（`make demo`、`make chat-*`）回 404 | mock channel 沒有啟用：設定了 LINE 或 `APP_ENV=production` 時預設關閉。要離線展示請用 `make run-offline`；要與 LINE 並存請設 `MOCK_CHANNEL_ENABLED=true` 和 `MOCK_CHANNEL_TOKEN` |
+| mock 請求回 401 | `MOCK_CHANNEL_TOKEN` 不一致：mockcli 會讀目前目錄的 `.env`，確認它和伺服器用的是同一份 |
 | 「下週三」算錯日 | 確認 `APP_TIMEZONE`；日期一律以該時區的「今天」為基準 |
