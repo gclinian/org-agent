@@ -115,7 +115,21 @@ const (
 	// TagAssignee wraps a JSON RosterEntry of the task's assignee in the
 	// employee agent's system prompt.
 	TagAssignee = "assignee"
+	// TagRecentTasks wraps a JSON []TaskBrief (newest first) in the
+	// supervisor's system prompt, for answering progress questions.
+	TagRecentTasks = "recent_tasks"
 )
+
+// TaskBrief is how a task is presented to the supervisor model.
+type TaskBrief struct {
+	ID          string `json:"id"`
+	ShortID     string `json:"short_id"`
+	Title       string `json:"title"`
+	Assignee    string `json:"assignee"`
+	Status      string `json:"status"`
+	StatusLabel string `json:"status_label"`
+	UpdatedAt   string `json:"updated_at"`
+}
 
 // RosterEntry is how a team member is presented to the model.
 type RosterEntry struct {
