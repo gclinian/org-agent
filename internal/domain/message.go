@@ -27,6 +27,11 @@ type OutboundMessage struct {
 	// any. Adapters may use it for a cheaper reply and must fall back to a
 	// normal send when it is empty, expired or already used.
 	ReplyToken string `json:"reply_token,omitempty"`
+	// IdempotencyKey, when set, names this logical delivery (for example
+	// "<task id>:card:r2"). Sending the same key again must not deliver a
+	// second copy on channels that can de-duplicate (LINE: X-Line-Retry-Key);
+	// channels that cannot simply ignore it. Empty means no de-duplication.
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
 // TextMessage builds a plain text message.
@@ -47,6 +52,13 @@ func ReportMessage(report TaskReport) OutboundMessage {
 // WithReplyToken returns a copy of m that answers the given reply token.
 func (m OutboundMessage) WithReplyToken(token string) OutboundMessage {
 	m.ReplyToken = token
+	return m
+}
+
+// WithIdempotencyKey returns a copy of m that is delivered at most once per
+// key on channels that support it.
+func (m OutboundMessage) WithIdempotencyKey(key string) OutboundMessage {
+	m.IdempotencyKey = key
 	return m
 }
 
@@ -87,6 +99,10 @@ type ApprovalCard struct {
 	Sections []CardSection `json:"sections,omitempty"`
 	// Meeting is the proposed meeting slot, if the task involves one.
 	Meeting *MeetingProposal `json:"meeting,omitempty"`
+	// AlternativeSlots are other slots that would also work for Meeting.
+	AlternativeSlots []TimeSlot `json:"alternative_slots,omitempty"`
+	// Notes are the agent's caveats for the reviewer.
+	Notes string `json:"notes,omitempty"`
 	// RevisionNote quotes the feedback this revision responds to (revision > 1).
 	RevisionNote string       `json:"revision_note,omitempty"`
 	Actions      []CardAction `json:"actions"`
@@ -117,6 +133,15 @@ func (c ApprovalCard) PlainText() string {
 	fmt.Fprintf(&b, "任務摘要：%s\n", c.Summary)
 	writeSections(&b, c.Sections)
 	writeMeeting(&b, "建議會議時段", c.Meeting)
+	if len(c.AlternativeSlots) > 0 {
+		b.WriteString("其他可行時段：\n")
+		for _, s := range c.AlternativeSlots {
+			fmt.Fprintf(&b, "・%s\n", FormatTimeRange(s.Start, s.End))
+		}
+	}
+	if c.Notes != "" {
+		fmt.Fprintf(&b, "備註：%s\n", c.Notes)
+	}
 	if len(c.Actions) > 0 {
 		labels := make([]string, 0, len(c.Actions))
 		for _, a := range c.Actions {
@@ -143,6 +168,8 @@ type TaskReport struct {
 	Meeting *MeetingProposal `json:"meeting,omitempty"`
 	// Outcomes are one-line results of the executed actions.
 	Outcomes []string `json:"outcomes,omitempty"`
+	// Notes are the agent's caveats, carried over from the approved draft.
+	Notes string `json:"notes,omitempty"`
 	// FailureReason is set when Status is FAILED.
 	FailureReason string    `json:"failure_reason,omitempty"`
 	Revisions     int       `json:"revisions"`
@@ -174,6 +201,9 @@ func (r TaskReport) PlainText() string {
 		for _, o := range r.Outcomes {
 			fmt.Fprintf(&b, "・%s\n", o)
 		}
+	}
+	if r.Notes != "" {
+		fmt.Fprintf(&b, "備註：%s\n", r.Notes)
 	}
 	return strings.TrimRight(b.String(), "\n")
 }

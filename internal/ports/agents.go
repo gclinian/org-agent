@@ -16,6 +16,10 @@ type SupervisorInput struct {
 	Team []domain.Employee
 	// Text is the message (already transcribed when it was voice).
 	Text string
+	// History is the recent exchange between Sender and this agent before
+	// Text, oldest first: plain user and assistant turns, no tool calls. It
+	// is what makes the answer to a clarifying question understandable.
+	History []domain.ChatMessage
 	// RecentTasks are Sender's latest dispatched tasks, newest first, so the
 	// agent can answer progress questions.
 	RecentTasks []domain.Task
@@ -154,15 +158,24 @@ type DispatchTaskArgs struct {
 	Instructions string `json:"instructions"`
 }
 
+// SlotArgs is a time interval as the model writes it: RFC 3339 timestamps
+// with a UTC offset.
+type SlotArgs struct {
+	Start string `json:"start"`
+	End   string `json:"end"`
+}
+
 // MeetingArgs is a proposed meeting as the model writes it. Start and End
-// are RFC 3339 timestamps with a UTC offset.
+// are RFC 3339 timestamps with a UTC offset. Alternatives are other slots
+// that would also work; they become domain.Draft.AlternativeSlots.
 type MeetingArgs struct {
-	Title     string   `json:"title"`
-	Start     string   `json:"start"`
-	End       string   `json:"end"`
-	Attendees []string `json:"attendees,omitempty"`
-	Location  string   `json:"location,omitempty"`
-	Agenda    string   `json:"agenda,omitempty"`
+	Title        string     `json:"title"`
+	Start        string     `json:"start"`
+	End          string     `json:"end"`
+	Attendees    []string   `json:"attendees,omitempty"`
+	Location     string     `json:"location,omitempty"`
+	Agenda       string     `json:"agenda,omitempty"`
+	Alternatives []SlotArgs `json:"alternatives,omitempty"`
 }
 
 // SubmitDraftArgs are the arguments of FuncSubmitDraft.

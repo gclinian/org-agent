@@ -9,7 +9,8 @@ import (
 )
 
 // Errors a ChannelAdapter returns from ParseWebhook. The HTTP layer maps
-// ErrInvalidSignature to 401 and ErrBadWebhook to 400; anything else is 500.
+// ErrInvalidSignature to 401 and ErrBadWebhook to 400, writes a *WebhookReply
+// as the response it describes, and answers anything else with 500.
 var (
 	ErrInvalidSignature = errors.New("webhook signature verification failed")
 	ErrBadWebhook       = errors.New("malformed webhook payload")
@@ -37,7 +38,28 @@ type ChannelAdapter interface {
 	// ApprovalCard into a Flex Message) and falls back to msg.PlainText()
 	// for kinds it cannot render. When msg.ReplyToken is set the adapter may
 	// use it and must fall back to a normal send if the token is rejected.
+	// When msg.IdempotencyKey is set and the platform can de-duplicate
+	// sends, sending the same key again must not deliver a second copy and
+	// must return nil.
 	SendMessage(ctx context.Context, recipientExternalID string, msg domain.OutboundMessage) error
+}
+
+// WebhookReply is returned by ParseWebhook, as its error, when the request
+// is not a delivery of events but a platform handshake that must be answered
+// with a specific response: Slack's url_verification challenge or a Teams
+// validation token, for example. The HTTP layer writes Status, ContentType
+// and Body as they are and processes no events. An adapter returns it only
+// after it has authenticated the request.
+type WebhookReply struct {
+	// Status is the HTTP status code; 0 means 200.
+	Status int
+	// ContentType defaults to "text/plain; charset=utf-8" when empty.
+	ContentType string
+	Body        []byte
+}
+
+func (r *WebhookReply) Error() string {
+	return "webhook handshake: the adapter answers the request itself"
 }
 
 // ErrChannelNotRegistered is returned when no adapter serves a channel type.

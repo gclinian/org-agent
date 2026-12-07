@@ -66,8 +66,16 @@ func parseDotEnvLine(line string) (key, value string, ok bool, err error) {
 	if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
 		return key, value[1 : len(value)-1], true, nil
 	}
-	// Unquoted values may carry a trailing comment: KEY=value # note
+	// Unquoted values may carry a trailing comment: KEY=value # note. A value
+	// that starts with "#" is a comment after an empty value (KEY=  # note),
+	// which is also how Docker Compose reads it.
+	if strings.HasPrefix(value, "#") {
+		return key, "", true, nil
+	}
 	if i := strings.Index(value, " #"); i >= 0 {
+		value = strings.TrimSpace(value[:i])
+	}
+	if i := strings.Index(value, "\t#"); i >= 0 {
 		value = strings.TrimSpace(value[:i])
 	}
 	return key, value, true, nil

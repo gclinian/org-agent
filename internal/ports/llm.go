@@ -3,6 +3,7 @@ package ports
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 
 	"github.com/gclinian/org-agent/internal/domain"
@@ -72,6 +73,13 @@ type TranscribeRequest struct {
 	// Prompt optionally biases vocabulary and script (e.g. Traditional Chinese).
 	Prompt string
 }
+
+// ErrTranscriptionUnavailable is returned (wrapped) by a Transcriber that
+// cannot transcribe at all as it is configured: no speech-to-text model, or a
+// provider that offers no transcription. Retrying does not help, so channel
+// adapters tell the user that voice is not available instead of asking them
+// to try again.
+var ErrTranscriptionUnavailable = errors.New("speech-to-text is not available")
 
 // Transcriber turns speech into text. Channel adapters depend on this narrow
 // interface rather than on the whole LLMProvider.

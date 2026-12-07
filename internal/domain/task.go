@@ -11,7 +11,10 @@ import (
 //	                       ▲                     │ reject
 //	                       └─claim─ REVISING ◀─feedback─ REVISION_REQUESTED
 //
-// Every non-terminal state may also move to FAILED.
+// APPROVED may also fall back to REVISING: when an approved action turns out
+// to be impossible by the time it runs (the proposed slot was taken or is
+// already past), the agent redrafts instead of the task failing. Every
+// non-terminal state may also move to FAILED.
 type TaskStatus string
 
 const (
@@ -39,7 +42,7 @@ var transitions = map[TaskStatus][]TaskStatus{
 	StatusWaitingApproval:   {StatusApproved, StatusRevisionRequested, StatusRevising, StatusFailed},
 	StatusRevisionRequested: {StatusRevising, StatusFailed},
 	StatusRevising:          {StatusInProgress, StatusFailed},
-	StatusApproved:          {StatusCompleted, StatusFailed},
+	StatusApproved:          {StatusCompleted, StatusRevising, StatusFailed},
 }
 
 // CanTransition reports whether from → to is an edge of the state machine.
@@ -107,8 +110,9 @@ type Feedback struct {
 // holds no state.
 type Task struct {
 	ID string `json:"id"`
-	// DedupKey makes creation idempotent ("<channel>:<event id>:<n>").
-	// Empty means no de-duplication.
+	// DedupKey makes creation idempotent
+	// ("<channel>:<event id>:<assignee id>:<n>"). Empty means no
+	// de-duplication.
 	DedupKey        string      `json:"dedup_key,omitempty"`
 	Title           string      `json:"title"`
 	Instructions    string      `json:"instructions"`
@@ -133,12 +137,22 @@ type Task struct {
 	// CardDeliveredRevision is the latest revision whose approval card is
 	// known to have reached the assignee.
 	CardDeliveredRevision int `json:"card_delivered_revision"`
-	// ClosureNotifiedAt is set once the closing notifications (assignee +
-	// assigner) for a terminal task have been delivered.
+	// ReportDeliveredAt is set once the closing report of a terminal task
+	// reached the assigner. It is tracked apart from ClosureNotifiedAt so
+	// that retrying the assignee's notice never re-sends the report.
+	ReportDeliveredAt *time.Time `json:"report_delivered_at,omitempty"`
+	// ClosureNotifiedAt is set once nothing more will be sent about a
+	// terminal task: both closing messages were delivered, or delivery was
+	// given up.
 	ClosureNotifiedAt *time.Time `json:"closure_notified_at,omitempty"`
-	CreatedAt         time.Time  `json:"created_at"`
-	UpdatedAt         time.Time  `json:"updated_at"`
-	ClosedAt          *time.Time `json:"closed_at,omitempty"`
+	// DeliveryFailedSince is when the current run of failed deliveries (of
+	// the approval card, or of the closing messages) began; nil while
+	// deliveries work. It is cleared by a successful delivery and by every
+	// status change, and bounds how long delivery is retried.
+	DeliveryFailedSince *time.Time `json:"delivery_failed_since,omitempty"`
+	CreatedAt           time.Time  `json:"created_at"`
+	UpdatedAt           time.Time  `json:"updated_at"`
+	ClosedAt            *time.Time `json:"closed_at,omitempty"`
 }
 
 // LatestFeedback returns the most recent feedback, if any.
@@ -171,6 +185,9 @@ const (
 	TaskEventActionExecuted   = "task.action_executed"
 	TaskEventNotified         = "channel.notified"
 	TaskEventError            = "task.error"
+	// TaskEventDeliveryAbandoned: a card or closing message could not be
+	// delivered within the allowed time and is no longer retried.
+	TaskEventDeliveryAbandoned = "channel.delivery_abandoned"
 )
 
 // Actors that are not employees.

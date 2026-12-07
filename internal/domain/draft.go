@@ -35,11 +35,17 @@ type PlannedAction struct {
 // Draft is what an employee agent proposes for a task: its findings plus the
 // actions to perform once a human approves.
 type Draft struct {
-	Summary        string           `json:"summary"`
-	Sections       []CardSection    `json:"sections,omitempty"`
-	Meeting        *MeetingProposal `json:"meeting,omitempty"`
-	Notes          string           `json:"notes,omitempty"`
-	PlannedActions []PlannedAction  `json:"planned_actions,omitempty"`
+	Summary  string           `json:"summary"`
+	Sections []CardSection    `json:"sections,omitempty"`
+	Meeting  *MeetingProposal `json:"meeting,omitempty"`
+	// AlternativeSlots are other meeting slots that would also work. They are
+	// shown on the approval card, so the reviewer can ask for one of them, and
+	// never in the closing report.
+	AlternativeSlots []TimeSlot `json:"alternative_slots,omitempty"`
+	// Notes are the agent's caveats for the reviewer: data it could not find,
+	// why it proposes something other than what was asked.
+	Notes          string          `json:"notes,omitempty"`
+	PlannedActions []PlannedAction `json:"planned_actions,omitempty"`
 }
 
 // ActionResult records one executed PlannedAction.

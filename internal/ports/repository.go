@@ -84,7 +84,8 @@ type TaskRepository interface {
 	// Transition applies tr atomically and returns the updated task.
 	// It returns ErrNotFound when the task does not exist and ErrConflict
 	// when a precondition fails. The lease is cleared whenever the resulting
-	// status is not IN_PROGRESS. Transition does not validate the state
+	// status is not IN_PROGRESS, and DeliveryFailedSince is cleared whenever
+	// the status actually changes. Transition does not validate the state
 	// machine; callers check domain.CanTransition.
 	Transition(ctx context.Context, tr TaskTransition) (*domain.Task, error)
 
@@ -100,12 +101,26 @@ type TaskRepository interface {
 	LatestAwaitingFeedback(ctx context.Context, assigneeID string) (*domain.Task, error)
 
 	// MarkCardDelivered records that the approval card of revision reached
-	// the assignee. It never lowers the stored value.
+	// the assignee. It never lowers the stored value, and clears
+	// DeliveryFailedSince.
 	MarkCardDelivered(ctx context.Context, taskID string, revision int) error
 
-	// MarkClosureNotified records that closing notifications were delivered.
-	// It is a no-op when already set.
+	// MarkReportDelivered records that the closing report reached the
+	// assigner. It is a no-op when already set, and clears
+	// DeliveryFailedSince.
+	MarkReportDelivered(ctx context.Context, taskID string, at time.Time) error
+
+	// MarkClosureNotified records that nothing more will be sent about a
+	// terminal task. It is a no-op when already set, and clears
+	// DeliveryFailedSince.
 	MarkClosureNotified(ctx context.Context, taskID string, at time.Time) error
+
+	// RecordDeliveryFailure notes that a delivery for the task just failed:
+	// DeliveryFailedSince becomes at unless it is already set, and UpdatedAt
+	// becomes at, so the reconciler waits a full grace period before the
+	// next try and other stuck tasks get their turn. It returns the updated
+	// task, or ErrNotFound. Status, revision, attempt and lease are untouched.
+	RecordDeliveryFailure(ctx context.Context, taskID string, at time.Time) (*domain.Task, error)
 
 	// List returns tasks matching filter, newest first.
 	List(ctx context.Context, filter TaskFilter) ([]domain.Task, error)
@@ -151,15 +166,54 @@ type EmployeeRepository interface {
 	BindIdentity(ctx context.Context, identity domain.Identity) error
 }
 
-// EventInbox de-duplicates inbound events so a webhook redelivered by the
+// InboxEntry is a stored inbound event that still has to be processed.
+type InboxEntry struct {
+	Event domain.IncomingEvent
+	// Deliveries counts how often the event has been handed out for
+	// processing: 1 after Record, plus one for every ClaimStale that returned it.
+	Deliveries int
+}
+
+// EventInbox is the durable intake of inbound events. An event is stored
+// before the webhook is acknowledged, so it survives a crash, a shutdown or a
+// lost bus message, and it is de-duplicated, so a webhook redelivered by the
 // platform (or received by two replicas) is processed once.
+//
+// Events are identified by (Event.Channel, Event.ID); the ID must not be
+// empty. Implementations must be safe for concurrent use by many replicas.
 type EventInbox interface {
-	// MarkSeen records the event and reports whether this is the first time
-	// it was seen. Events with an empty eventID are always first-time.
-	MarkSeen(ctx context.Context, channel domain.ChannelType, eventID string) (first bool, err error)
-	// Forget removes the record, so the event is accepted again. It is used
-	// when an event was marked but could not be queued.
-	Forget(ctx context.Context, channel domain.ChannelType, eventID string) error
+	// Record stores ev as unprocessed, handed out once at now, and reports
+	// whether this is the first time the event was seen. When it was seen
+	// before, nothing changes and first is false.
+	Record(ctx context.Context, ev domain.IncomingEvent, now time.Time) (first bool, err error)
+
+	// MarkProcessed records that the event needs no further processing.
+	// Unknown and already processed events are ignored.
+	MarkProcessed(ctx context.Context, channel domain.ChannelType, eventID string, now time.Time) error
+
+	// ClaimStale hands out unprocessed events that were last handed out at
+	// or before now-staleAfter, oldest first and at most limit: each returned
+	// event is stamped as handed out at now and its Deliveries is increased,
+	// atomically, so concurrent replicas never claim the same event in the
+	// same pass.
+	ClaimStale(ctx context.Context, now time.Time, staleAfter time.Duration, limit int) ([]InboxEntry, error)
+
+	// Purge deletes processed events that were recorded before cutoff and
+	// returns how many were removed. Unprocessed events are never purged.
+	Purge(ctx context.Context, cutoff time.Time) (int64, error)
+}
+
+// ConversationRepository stores the dialogue between supervisors and their
+// agents (domain.ConversationTurn), so the service itself keeps no
+// conversation state.
+type ConversationRepository interface {
+	// AppendTurns stores turns in the given order. A zero At defaults to the
+	// current time; ID is assigned by the repository.
+	AppendTurns(ctx context.Context, turns ...domain.ConversationTurn) error
+
+	// RecentTurns returns the employee's turns at or after since, oldest
+	// first, keeping only the latest limit of them.
+	RecentTurns(ctx context.Context, employeeID string, since time.Time, limit int) ([]domain.ConversationTurn, error)
 }
 
 // Pinger reports whether a backing service is reachable; GET /readyz uses it.

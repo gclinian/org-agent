@@ -158,3 +158,45 @@ func TestCardActionCaptionFallsBackToDefaults(t *testing.T) {
 		t.Errorf("plain text must never show empty button captions:\n%s", text)
 	}
 }
+
+func TestApprovedMayFallBackToRevising(t *testing.T) {
+	if !CanTransition(StatusApproved, StatusRevising) {
+		t.Error("APPROVED -> REVISING must be allowed: an approved action that can no longer run is redrafted")
+	}
+	if CanTransition(StatusCompleted, StatusRevising) || CanTransition(StatusApproved, StatusWaitingApproval) {
+		t.Error("unexpected edges out of APPROVED / COMPLETED")
+	}
+}
+
+func TestCardAndReportShowNotesAndAlternatives(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+	slot := func(day, hour int) TimeSlot {
+		return TimeSlot{Start: time.Date(2026, 12, day, hour, 0, 0, 0, loc), End: time.Date(2026, 12, day, hour+1, 0, 0, 0, loc)}
+	}
+	card := ApprovalCard{
+		TaskID: "70c252c8-09a8-493b-ad4a-00a2c28e2ac8", Revision: 1, Title: "報價檢討", Assigner: "林志豪 總經理",
+		Summary:          "建議下週三開會",
+		Meeting:          &MeetingProposal{Title: "檢討會", Start: slot(16, 13).Start, End: slot(16, 13).End},
+		AlternativeSlots: []TimeSlot{slot(16, 14), slot(17, 10)},
+		Notes:            "指定的 15:00 沒有空檔，改提 13:00。",
+	}
+	text := card.PlainText()
+	for _, want := range []string{"其他可行時段：", "・12/16（三）14:00–15:00", "・12/17（四）10:00–11:00", "備註：指定的 15:00 沒有空檔，改提 13:00。"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("card text lacks %q:\n%s", want, text)
+		}
+	}
+	if strings.Index(text, "建議會議時段") > strings.Index(text, "其他可行時段") {
+		t.Errorf("alternatives must follow the proposed slot:\n%s", text)
+	}
+
+	report := TaskReport{TaskID: card.TaskID, Title: card.Title, Status: StatusCompleted, Assignee: "王小明", Notes: "聯絡窗口休假到 12/14。"}
+	if got := report.PlainText(); !strings.Contains(got, "備註：聯絡窗口休假到 12/14。") {
+		t.Errorf("report text lacks the notes:\n%s", got)
+	}
+
+	msg := CardMessage(card).WithIdempotencyKey("task:card:r1")
+	if msg.IdempotencyKey != "task:card:r1" || msg.Card == nil {
+		t.Errorf("WithIdempotencyKey: %+v", msg)
+	}
+}

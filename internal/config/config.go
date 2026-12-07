@@ -71,12 +71,24 @@ type LLMConfig struct {
 	Timeout     time.Duration
 	MaxRetries  int
 
-	STTBaseURL  string
-	STTAPIKey   string
-	STTModel    string
+	STTBaseURL string
+	STTAPIKey  string
+	STTModel   string
+	// STTMode is how speech is transcribed: STTModeTranscriptions posts the
+	// audio to /audio/transcriptions (OpenAI, LiteLLM), STTModeChat sends it
+	// to the chat model as an audio input (Gemini's OpenAI-compatible API has
+	// no transcription endpoint), STTModeAuto picks by the endpoint's host.
+	STTMode     string
 	STTLanguage string
 	STTPrompt   string
 }
+
+// Values of LLMConfig.STTMode.
+const (
+	STTModeAuto           = "auto"
+	STTModeTranscriptions = "transcriptions"
+	STTModeChat           = "chat"
+)
 
 // LINEConfig holds the LINE Messaging API credentials. The LINE channel is
 // enabled when both values are set.
@@ -90,7 +102,11 @@ func (c LINEConfig) Enabled() bool {
 	return c.ChannelSecret != "" && c.ChannelAccessToken != ""
 }
 
-// MockChannelConfig configures the mock channel used for local testing.
+// MockChannelConfig configures the mock channel used for local testing. It
+// can act as any employee, so by default it is enabled only where the
+// service is not meant to be reachable from outside: not in production and
+// not when LINE is configured (a LINE deployment sits behind a public URL).
+// Enabling it there requires Token.
 type MockChannelConfig struct {
 	Enabled bool
 	// Token, when set, must be sent as X-Mock-Token on every mock request.
@@ -188,6 +204,7 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 			STTBaseURL:  r.str("STT_BASE_URL", ""),
 			STTAPIKey:   r.str("STT_API_KEY", ""),
 			STTModel:    r.str("STT_MODEL", "whisper-1"),
+			STTMode:     strings.ToLower(r.str("STT_MODE", STTModeAuto)),
 			STTLanguage: r.str("STT_LANGUAGE", "zh"),
 			STTPrompt:   r.str("STT_PROMPT", "以下是繁體中文（台灣）的語音訊息。"),
 		},
@@ -196,8 +213,7 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 			ChannelAccessToken: r.str("LINE_CHANNEL_ACCESS_TOKEN", ""),
 		},
 		Mock: MockChannelConfig{
-			Enabled: r.boolean("MOCK_CHANNEL_ENABLED", env != EnvProduction),
-			Token:   r.str("MOCK_CHANNEL_TOKEN", ""),
+			Token: r.str("MOCK_CHANNEL_TOKEN", ""),
 		},
 		Seed: SeedConfig{
 			DemoData:    r.boolean("SEED_DEMO_DATA", true),
@@ -216,6 +232,10 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 			AgentMaxSteps:     r.integer("AGENT_MAX_STEPS", 8, 2, 50),
 		},
 	}
+
+	// The mock channel defaults to on only where nothing public points at
+	// the service; see MockChannelConfig.
+	cfg.Mock.Enabled = r.boolean("MOCK_CHANNEL_ENABLED", !cfg.IsProduction() && !cfg.LINE.Enabled())
 
 	if cfg.LogFormat != "json" && cfg.LogFormat != "text" {
 		r.fail("LOG_FORMAT", `must be "json" or "text"`)
@@ -251,6 +271,11 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 				r.fail("STT_BASE_URL", "must be an http(s) URL")
 			}
 		}
+		switch cfg.LLM.STTMode {
+		case STTModeAuto, STTModeTranscriptions, STTModeChat:
+		default:
+			r.fail("STT_MODE", "must be %q, %q or %q", STTModeAuto, STTModeTranscriptions, STTModeChat)
+		}
 	case LLMMock:
 	default:
 		r.fail("LLM_PROVIDER", "must be %q or %q", LLMOpenAI, LLMMock)
@@ -262,8 +287,13 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 	if !cfg.LINE.Enabled() && !cfg.Mock.Enabled {
 		r.fail("MOCK_CHANNEL_ENABLED", "no channel is enabled: configure LINE or enable the mock channel")
 	}
-	if cfg.Mock.Enabled && cfg.IsProduction() && cfg.Mock.Token == "" {
-		r.fail("MOCK_CHANNEL_TOKEN", "is required when the mock channel is enabled with APP_ENV=%s (it can impersonate any employee)", EnvProduction)
+	if cfg.Mock.Enabled && cfg.Mock.Token == "" {
+		switch {
+		case cfg.IsProduction():
+			r.fail("MOCK_CHANNEL_TOKEN", "is required when the mock channel is enabled with APP_ENV=%s (it can act as any employee)", EnvProduction)
+		case cfg.LINE.Enabled():
+			r.fail("MOCK_CHANNEL_TOKEN", "is required when the mock channel is enabled together with LINE: the webhook URL is public and the mock channel can act as any employee (or set MOCK_CHANNEL_ENABLED=false)")
+		}
 	}
 
 	for name, id := range map[string]string{"SEED_BOSS_LINE_ID": cfg.Seed.BossLINEID, "SEED_STAFF_LINE_ID": cfg.Seed.StaffLINEID} {

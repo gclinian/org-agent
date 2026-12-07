@@ -196,3 +196,110 @@ func TestLoadDotEnv(t *testing.T) {
 		t.Errorf("bad file error = %v", err)
 	}
 }
+
+func TestMockChannelDefaultsAndToken(t *testing.T) {
+	base := map[string]string{"STORAGE_DRIVER": "memory", "LLM_PROVIDER": "mock"}
+	with := func(extra map[string]string) map[string]string {
+		m := map[string]string{}
+		for k, v := range base {
+			m[k] = v
+		}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return m
+	}
+	line := map[string]string{"LINE_CHANNEL_SECRET": "secret", "LINE_CHANNEL_ACCESS_TOKEN": "token"}
+
+	// Development without LINE: on, no token needed.
+	cfg, err := LoadFrom(env(base))
+	if err != nil || !cfg.Mock.Enabled {
+		t.Fatalf("dev without LINE: enabled=%v err=%v", cfg.Mock.Enabled, err)
+	}
+
+	// LINE configured: the webhook URL is public, so the mock channel is off
+	// unless asked for.
+	cfg, err = LoadFrom(env(with(line)))
+	if err != nil || cfg.Mock.Enabled {
+		t.Fatalf("dev with LINE: enabled=%v err=%v", cfg.Mock.Enabled, err)
+	}
+
+	// Asked for next to LINE without a token: refused.
+	extra := with(line)
+	extra["MOCK_CHANNEL_ENABLED"] = "true"
+	if _, err = LoadFrom(env(extra)); err == nil || !strings.Contains(err.Error(), "MOCK_CHANNEL_TOKEN") {
+		t.Fatalf("mock next to LINE without a token: err=%v", err)
+	}
+
+	// With a token it is allowed.
+	extra["MOCK_CHANNEL_TOKEN"] = "s3cret"
+	cfg, err = LoadFrom(env(extra))
+	if err != nil || !cfg.Mock.Enabled || cfg.Mock.Token != "s3cret" {
+		t.Fatalf("mock next to LINE with a token: %+v err=%v", cfg.Mock, err)
+	}
+}
+
+func TestSTTMode(t *testing.T) {
+	base := map[string]string{"STORAGE_DRIVER": "memory"}
+	cfg, err := LoadFrom(env(base))
+	if err != nil || cfg.LLM.STTMode != STTModeAuto {
+		t.Fatalf("default: mode=%q err=%v", cfg.LLM.STTMode, err)
+	}
+	base["STT_MODE"] = "Chat"
+	cfg, err = LoadFrom(env(base))
+	if err != nil || cfg.LLM.STTMode != STTModeChat {
+		t.Fatalf("chat: mode=%q err=%v", cfg.LLM.STTMode, err)
+	}
+	base["STT_MODE"] = "whisper"
+	if _, err = LoadFrom(env(base)); err == nil || !strings.Contains(err.Error(), "STT_MODE") {
+		t.Fatalf("invalid mode: err=%v", err)
+	}
+}
+
+func TestDotEnvLineComments(t *testing.T) {
+	for line, want := range map[string]string{
+		"K=            # note after an empty value": "",
+		"K=#note":                  "",
+		"K=v # note":               "v",
+		"K=v\t# note":              "v",
+		"K=a#b":                    "a#b",
+		`K="a # b"`:                "a # b",
+		"K='# not a comment'":      "# not a comment",
+		"K=https://x.test/p?q=1#f": "https://x.test/p?q=1#f",
+	} {
+		key, got, ok, err := parseDotEnvLine(line)
+		if err != nil || !ok || key != "K" || got != want {
+			t.Errorf("%q -> key=%q value=%q ok=%v err=%v, want value %q", line, key, got, ok, err, want)
+		}
+	}
+}
+
+// The shipped template must load cleanly: a value that swallowed its comment
+// (KEY=   # note) once turned the mock channel token into the comment text.
+func TestEnvExampleParses(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", ".env.example"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	values := map[string]string{}
+	for i, line := range strings.Split(string(raw), "\n") {
+		key, value, ok, err := parseDotEnvLine(line)
+		if err != nil {
+			t.Fatalf(".env.example:%d: %v", i+1, err)
+		}
+		if !ok {
+			continue
+		}
+		if strings.Contains(value, "#") {
+			t.Errorf(".env.example:%d: %s looks like it swallowed a comment: %q", i+1, key, value)
+		}
+		values[key] = value
+	}
+	// As shipped (plus nothing else) it must be a valid configuration.
+	if _, err := LoadFrom(env(values)); err != nil {
+		t.Errorf(".env.example is not a valid configuration: %v", err)
+	}
+	if v, set := values["MOCK_CHANNEL_TOKEN"]; set && v != "" {
+		t.Errorf("MOCK_CHANNEL_TOKEN must not have a default value, got %q", v)
+	}
+}
