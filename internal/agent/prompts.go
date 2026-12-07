@@ -208,10 +208,10 @@ func taskBriefMessage(in ports.DraftInput) string {
 
 // feedbackMessage asks for a complete new draft that addresses fb.
 func feedbackMessage(fb domain.Feedback, reviewer string) string {
-	return fmt.Sprintf("%s看過第 %d 版草稿後退回修改，回饋如下：\n「%s」\n\n"+
+	return fmt.Sprintf("%s看過第 %d 版草稿後退回修改，回饋如下：\n%s\n\n"+
 		"請依這個回饋修改，需要時重新呼叫工具查詢（例如改了日期就重新查空檔），"+
 		"最後用 submit_draft 提交一份完整的新草稿（不是只寫修改的部分）。",
-		reviewer, fb.Revision, strings.TrimSpace(fb.Text))
+		reviewer, fb.Revision, ports.WrapTag(ports.TagFeedback, strings.TrimSpace(fb.Text)))
 }
 
 // nudgeMessage reminds a model that answered in prose to finish properly.

@@ -128,14 +128,14 @@ func New(ctx context.Context, opts Options) (*App, error) {
 	}
 
 	supervisor, err := agent.NewSupervisor(agent.SupervisorConfig{
-		LLM: model, Location: cfg.Location, Logger: log.With("component", "supervisor_agent"),
+		LLM: model, Location: cfg.Location, Logger: log,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("supervisor agent: %w", err)
 	}
 	employee, err := agent.NewEmployee(agent.EmployeeConfig{
 		LLM: model, Tools: toolRegistry, Location: cfg.Location,
-		Logger: log.With("component", "employee_agent"), MaxSteps: cfg.Workflow.AgentMaxSteps,
+		Logger: log, MaxSteps: cfg.Workflow.AgentMaxSteps,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("employee agent: %w", err)
@@ -148,7 +148,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		// A delivery must not outlive the lease it works under; past that
 		// point another replica may legitimately take the task over.
 		HandlerTimeout: cfg.Workflow.TaskLease,
-		Logger:         log.With("component", "bus"),
+		Logger:         log,
 	})
 
 	orchestrator, err := service.New(service.Config{
@@ -306,7 +306,7 @@ func newLLM(cfg config.LLMConfig, log *slog.Logger) (ports.LLMProvider, error) {
 			BaseURL: cfg.BaseURL, APIKey: cfg.APIKey, Model: cfg.Model,
 			STTBaseURL: cfg.STTBaseURL, STTAPIKey: cfg.STTAPIKey, STTModel: cfg.STTModel,
 			DefaultTemperature: cfg.Temperature, Timeout: cfg.Timeout, MaxRetries: cfg.MaxRetries,
-			Logger: log.With("component", "llm"),
+			Logger: log,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("llm client: %w", err)

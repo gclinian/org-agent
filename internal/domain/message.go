@@ -120,7 +120,7 @@ func (c ApprovalCard) PlainText() string {
 	if len(c.Actions) > 0 {
 		labels := make([]string, 0, len(c.Actions))
 		for _, a := range c.Actions {
-			labels = append(labels, "［"+a.Label+"］")
+			labels = append(labels, "［"+a.Caption()+"］")
 		}
 		b.WriteString(strings.Join(labels, " "))
 	}

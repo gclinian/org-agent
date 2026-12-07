@@ -66,7 +66,12 @@ func (a *Adapter) ParseWebhook(r *http.Request) ([]domain.IncomingEvent, error) 
 		return nil, fmt.Errorf("line: decode webhook: %w: %w", ports.ErrBadWebhook, err)
 	}
 
-	ctx := r.Context()
+	// LINE may give up on the HTTP request before a voice message has been
+	// downloaded and transcribed. The events are ours to process either way,
+	// so that work is detached from the request's cancellation and bounded
+	// by its own deadline instead.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), a.voiceTimeout)
+	defer cancel()
 	events := make([]domain.IncomingEvent, 0, len(cb.Events))
 	for _, raw := range cb.Events {
 		ev, ok := a.convertEvent(ctx, raw)
@@ -171,7 +176,7 @@ func (a *Adapter) convertMessage(ctx context.Context, ev *domain.IncomingEvent, 
 	switch m := msg.(type) {
 	case webhook.TextMessageContent:
 		ev.Kind = domain.EventText
-		ev.Text = m.Text
+		ev.Text = stripFeedbackFillIn(m.Text)
 	case webhook.AudioMessageContent:
 		a.convertAudio(ctx, ev, m)
 	default:
@@ -276,4 +281,18 @@ func (a *Adapter) unsupported(ctx context.Context, ev *domain.IncomingEvent, lev
 	ev.Notice = notice
 	args := append([]any{"event_id", ev.ID, "reason", reason}, attrs...)
 	a.log.Log(ctx, level, "line event converted to unsupported", args...)
+}
+
+// stripFeedbackFillIn removes the prompt this adapter pre-fills into the
+// keyboard when the reviewer taps the reject button (see feedbackFillIn), so
+// the core receives only what the reviewer typed. A message that consists of
+// nothing but the prompt is passed through unchanged.
+func stripFeedbackFillIn(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if rest, ok := strings.CutPrefix(trimmed, feedbackFillIn); ok {
+		if rest = strings.TrimSpace(rest); rest != "" {
+			return rest
+		}
+	}
+	return text
 }

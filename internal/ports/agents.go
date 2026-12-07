@@ -118,6 +118,10 @@ const (
 	// TagRecentTasks wraps a JSON []TaskBrief (newest first) in the
 	// supervisor's system prompt, for answering progress questions.
 	TagRecentTasks = "recent_tasks"
+	// TagFeedback wraps the reviewer's feedback, verbatim, in the user
+	// message that asks the employee agent's model for a redraft. It keeps
+	// the reviewer's words apart from the instructions around them.
+	TagFeedback = "reviewer_feedback"
 )
 
 // TaskBrief is how a task is presented to the supervisor model.

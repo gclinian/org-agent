@@ -24,6 +24,9 @@ const (
 	// DefaultMaxAudioBytes is the largest voice message downloaded for
 	// transcription when Config.MaxAudioBytes is zero.
 	DefaultMaxAudioBytes int64 = 10 << 20
+	// DefaultVoiceTimeout bounds downloading and transcribing the voice
+	// messages of one webhook when Config.VoiceTimeout is zero.
+	DefaultVoiceTimeout = 60 * time.Second
 	// MaxWebhookBodyBytes caps the size of an accepted webhook body.
 	MaxWebhookBodyBytes int64 = 1 << 20
 	// SignatureHeader carries the base64 HMAC-SHA256 of the webhook body.
@@ -49,6 +52,9 @@ type Config struct {
 	// MaxAudioBytes caps a downloaded voice message; zero or negative means
 	// DefaultMaxAudioBytes.
 	MaxAudioBytes int64
+	// VoiceTimeout bounds downloading and transcribing the voice messages
+	// of one webhook; zero or negative means DefaultVoiceTimeout.
+	VoiceTimeout time.Duration
 	// APIEndpoint overrides the Messaging API base URL (tests).
 	APIEndpoint string
 	// DataEndpoint overrides the content (blob) API base URL (tests).
@@ -72,6 +78,7 @@ type Adapter struct {
 	sttLanguage   string
 	sttPrompt     string
 	maxAudioBytes int64
+	voiceTimeout  time.Duration
 	apiOpts       []messaging_api.MessagingApiAPIOption
 	blobOpts      []messaging_api.MessagingApiBlobAPIOption
 	clock         ports.Clock
@@ -99,10 +106,14 @@ func New(cfg Config) (*Adapter, error) {
 		sttLanguage:   cfg.STTLanguage,
 		sttPrompt:     cfg.STTPrompt,
 		maxAudioBytes: cfg.MaxAudioBytes,
+		voiceTimeout:  cfg.VoiceTimeout,
 		clock:         cfg.Clock,
 		log:           cfg.Logger,
 		apiOpts:       []messaging_api.MessagingApiAPIOption{messaging_api.WithHTTPClient(httpClient)},
 		blobOpts:      []messaging_api.MessagingApiBlobAPIOption{messaging_api.WithBlobHTTPClient(httpClient)},
+	}
+	if a.voiceTimeout <= 0 {
+		a.voiceTimeout = DefaultVoiceTimeout
 	}
 	if a.maxAudioBytes <= 0 {
 		a.maxAudioBytes = DefaultMaxAudioBytes

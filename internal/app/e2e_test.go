@@ -383,6 +383,12 @@ func TestFullApprovalLoop(t *testing.T) {
 		if !strings.Contains(revised.RevisionNote, demoFeedback) {
 			t.Errorf("revision note = %q", revised.RevisionNote)
 		}
+		// The summary quotes the reviewer's words, not the instructions the
+		// agent wrapped around them when asking the model for a redraft.
+		if !strings.Contains(revised.Summary, demoFeedback) || strings.Contains(revised.Summary, "submit_draft") ||
+			strings.Contains(revised.Summary, "退回修改") || strings.Contains(revised.Summary, "reviewer_feedback") {
+			t.Errorf("revised summary = %q", revised.Summary)
+		}
 		if revised.Meeting == nil || !revised.Meeting.Start.Equal(nextThu) || !revised.Meeting.End.Equal(nextThu.Add(time.Hour)) {
 			t.Fatalf("revised meeting = %+v, want %s (first free slot next Thursday morning)", revised.Meeting, nextThu)
 		}

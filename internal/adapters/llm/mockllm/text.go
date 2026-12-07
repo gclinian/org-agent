@@ -214,9 +214,14 @@ func meetingKind(text string) string {
 // feedbackMarkers introduce the reviewer's words in a redraft message.
 var feedbackMarkers = []string{"回饋：", "回饋:", "修改意見：", "修改意見:", "意見：", "意見:", "feedback:", "Feedback:"}
 
-// extractFeedback returns the reviewer's words from a redraft user message:
-// the text after the last feedback marker, or the whole message.
+// extractFeedback returns the reviewer's words from a redraft user message.
+// The employee agent wraps them in ports.TagFeedback; inside that block (or,
+// for messages without one, in the whole text) anything up to the last
+// feedback marker is dropped.
 func extractFeedback(text string) string {
+	if tagged, ok := ports.ExtractTag(text, ports.TagFeedback); ok {
+		text = tagged
+	}
 	best := -1
 	for _, m := range feedbackMarkers {
 		if i := strings.LastIndex(text, m); i >= 0 && i+len(m) > best {

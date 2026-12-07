@@ -72,6 +72,21 @@ type CardAction struct {
 	Comment string `json:"comment,omitempty"`
 }
 
+// Caption is the text to show on the button: Label, or the default caption
+// of the action type when Label is empty.
+func (a CardAction) Caption() string {
+	switch {
+	case a.Label != "":
+		return a.Label
+	case a.Type == ActionApprove:
+		return LabelApprove
+	case a.Type == ActionReject:
+		return LabelReject
+	default:
+		return string(a.Type)
+	}
+}
+
 const actionCodecVersion = "1"
 
 // Encode serialises the action's identity into a compact string that fits a

@@ -142,3 +142,19 @@ func TestPlainTextRenderings(t *testing.T) {
 		t.Errorf("text message: %q", got)
 	}
 }
+
+func TestCardActionCaptionFallsBackToDefaults(t *testing.T) {
+	if got := (CardAction{Type: ActionApprove}).Caption(); got != LabelApprove {
+		t.Errorf("approve caption = %q", got)
+	}
+	if got := (CardAction{Type: ActionReject}).Caption(); got != LabelReject {
+		t.Errorf("reject caption = %q", got)
+	}
+	if got := (CardAction{Type: ActionApprove, Label: "同意"}).Caption(); got != "同意" {
+		t.Errorf("explicit label = %q", got)
+	}
+	card := ApprovalCard{Title: "t", Actions: []CardAction{{Type: ActionApprove}, {Type: ActionReject}}}
+	if text := card.PlainText(); !strings.Contains(text, "［"+LabelApprove+"］") || !strings.Contains(text, "［"+LabelReject+"］") {
+		t.Errorf("plain text must never show empty button captions:\n%s", text)
+	}
+}
