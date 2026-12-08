@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"strings"
+	"unicode"
 )
 
 // LoadDotEnv reads KEY=VALUE lines from path into the process environment.
@@ -22,8 +23,7 @@ import (
 //   - KEY=VALUE, with optional white space around the key, an optional
 //     "export" prefix, and ":" accepted in place of "=";
 //   - an unquoted value is trimmed and ends at the first " #" (a space, then
-//     #): KEY=value # note. A value that starts with # is the value itself,
-//     so "KEY=  # note" sets KEY to "# note", as in Docker Compose;
+//     #): KEY=value # note;
 //   - a value in single quotes is taken literally;
 //   - a value in double quotes is taken literally too, and after the closing
 //     quote only white space or a # comment may follow;
@@ -31,16 +31,27 @@ import (
 //   - a name without a value ("KEY") is skipped: for Compose it means "take
 //     it from the environment", which is what happens here anyway.
 //
-// What Docker Compose would change is refused with an error that says so: a
-// $ in an unquoted or double-quoted value (Compose expands variables there),
-// a backslash in a double-quoted value (Compose decodes escapes), and a
-// quoted value that does not end on its line. Single quotes avoid all three.
+// What Docker Compose would read differently from what the line seems to say
+// is refused with an error that says so:
+//
+//   - a $ in an unquoted or double-quoted value (Compose expands variables
+//     there) and a backslash in a double-quoted value (Compose decodes
+//     escapes);
+//   - a quoted value that does not end on its line, and a single-quoted
+//     value with a backslash before the closing quote (for Compose that
+//     quote is escaped and the value goes on);
+//   - an unquoted value that starts with #, as in "KEY=  # note": for
+//     Compose the note is the value;
+//   - a full-width or other Unicode space next to a key or a value (Compose
+//     trims only ASCII white space, U+0085 and U+00A0), and a line that is
+//     only "export".
 //
 // Variables that were already set in the process environment are never
 // overridden. A missing file is not an error. The file is applied as a
-// whole: when a line is wrong nothing is set, and the error names the line
-// and the key but never quotes the line, which may hold a secret. The
-// number of distinct variables applied is returned.
+// whole: when a line is wrong nothing is set. The error names the line and,
+// once the key is known to be a name, the key; it never quotes anything else
+// from the line, which may hold a secret. The number of distinct variables
+// applied is returned.
 func LoadDotEnv(path string) (int, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -82,14 +93,21 @@ func LoadDotEnv(path string) (int, error) {
 }
 
 // parseDotEnvLine reads one line of a .env file. ok is false for a line that
-// sets nothing. An error never contains the value.
+// sets nothing. An error never contains the value, nor a word of a line whose
+// key is not a valid name: a secret pasted on a line of its own looks like
+// one.
 func parseDotEnvLine(line string) (key, value string, ok bool, err error) {
-	line = strings.TrimSpace(line)
+	line = trimComposeSpace(line)
 	if line == "" || strings.HasPrefix(line, "#") {
 		return "", "", false, nil
 	}
-	if rest, found := strings.CutPrefix(line, "export"); found && rest != "" && (rest[0] == ' ' || rest[0] == '\t') {
-		line = strings.TrimSpace(rest)
+	if rest, found := strings.CutPrefix(line, "export"); found {
+		switch {
+		case rest == "":
+			return "", "", false, errors.New("expected KEY=VALUE after export")
+		case rest[0] == ' ' || rest[0] == '\t':
+			line = trimComposeSpace(rest)
+		}
 	}
 	sep := strings.IndexAny(line, "=:")
 	if sep < 0 {
@@ -97,24 +115,18 @@ func parseDotEnvLine(line string) (key, value string, ok bool, err error) {
 		if validEnvKey(line) {
 			return "", "", false, nil
 		}
-		if first := strings.Fields(line)[0]; validEnvKey(first) {
-			return "", "", false, fmt.Errorf("expected KEY=VALUE: %q is not followed by =", first)
-		}
-		return "", "", false, errors.New("expected KEY=VALUE")
+		return "", "", false, errors.New("expected KEY=VALUE: there is no = on this line")
 	}
-	key = strings.TrimSpace(line[:sep])
+	key = trimComposeSpace(line[:sep])
 	switch {
 	case key == "":
 		return "", "", false, errors.New("expected KEY=VALUE: the key is empty")
-	case strings.ContainsAny(key, " \t"):
-		if first := strings.Fields(key)[0]; validEnvKey(first) {
-			return "", "", false, fmt.Errorf("expected KEY=VALUE: %q is not followed by = (a key cannot contain a space)", first)
-		}
-		return "", "", false, errors.New("expected KEY=VALUE: a key cannot contain a space")
+	case strings.IndexFunc(key, unicode.IsSpace) >= 0:
+		return "", "", false, errors.New("expected KEY=VALUE: a key cannot contain a space (also not a full-width one)")
 	case !validEnvKey(key):
 		return "", "", false, errors.New("expected KEY=VALUE: the key may only contain letters, digits, _ . and -")
 	}
-	value = strings.TrimSpace(line[sep+1:])
+	value = trimComposeSpace(line[sep+1:])
 	if value == "" {
 		return key, "", true, nil
 	}
@@ -124,7 +136,10 @@ func parseDotEnvLine(line string) (key, value string, ok bool, err error) {
 		if end < 0 {
 			return "", "", false, fmt.Errorf("%s: the quoted value does not end on this line", key)
 		}
-		inner, rest := value[1:end+1], strings.TrimSpace(value[end+2:])
+		inner, rest := value[1:end+1], trimComposeSpace(value[end+2:])
+		if q == '\'' && strings.HasSuffix(inner, `\`) {
+			return "", "", false, fmt.Errorf(`%s: the value has a \ before a single quote, which Docker Compose reads as an escaped quote; a single-quoted value cannot contain a single quote or end in \`, key)
+		}
 		if rest != "" && !strings.HasPrefix(rest, "#") {
 			return "", "", false, fmt.Errorf("%s: unexpected text after the closing quote (a quote inside the value is not supported)", key)
 		}
@@ -141,12 +156,31 @@ func parseDotEnvLine(line string) (key, value string, ok bool, err error) {
 
 	// Unquoted: the value ends at the first " #".
 	if i := strings.Index(value, " #"); i >= 0 {
-		value = strings.TrimSpace(value[:i])
+		value = trimComposeSpace(value[:i])
 	}
-	if strings.Contains(value, "$") {
+	switch {
+	case strings.HasPrefix(value, "#"):
+		return "", "", false, fmt.Errorf("%s: the value starts with #: Docker Compose reads a note after an empty value (KEY=  # note) as the value; leave the value empty and put the note on its own line (a value that really starts with # needs single quotes, and no org-agent setting may start with #)", key)
+	case value != strings.TrimSpace(value):
+		// Only a Unicode space Compose does not trim can be left at an end.
+		return "", "", false, fmt.Errorf("%s: a full-width or other Unicode space next to the value, which Docker Compose keeps as part of the value; remove it", key)
+	case strings.Contains(value, "$"):
 		return "", "", false, fmt.Errorf("%s: the value contains $, which Docker Compose expands; wrap the value in single quotes", key)
 	}
 	return key, value, true, nil
+}
+
+// trimComposeSpace trims the white space Docker Compose trims around keys
+// and values: tab, vertical tab, form feed, carriage return, space, U+0085
+// and U+00A0. Other Unicode spaces (the full-width U+3000 among them) stay.
+func trimComposeSpace(s string) string {
+	return strings.TrimFunc(s, func(r rune) bool {
+		switch r {
+		case '\t', '\v', '\f', '\r', ' ', 0x85, 0xA0:
+			return true
+		}
+		return false
+	})
 }
 
 // validEnvKey reports whether key is a name a .env file may set.

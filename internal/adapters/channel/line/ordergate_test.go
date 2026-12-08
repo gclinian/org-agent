@@ -249,6 +249,56 @@ func TestOrderJoinQueuesTextsBehindVoice(t *testing.T) {
 	}
 }
 
+// One webhook carries texts of two users while a voice message of the first
+// is transcribed. The second user's own later text must not overtake their
+// text held in that batch.
+func TestOrderBatchKeepsTheOtherUsersOrder(t *testing.T) {
+	rig := newOrderRig(t, map[string]time.Duration{"m-voice": 800 * time.Millisecond}, nil)
+	var wg sync.WaitGroup
+	rig.postAfter(&wg, 0, nil, callback(userAudio("01AVOICE", testUserID, "m-voice")))
+	rig.postAfter(&wg, 100*time.Millisecond, nil,
+		callback(userText("02ATEXT", testUserID, "順便約下週三下午"), userText("03BFIRST", otherUserID, "改成週三")))
+	rig.postAfter(&wg, 300*time.Millisecond, nil, callback(userText("04BSECOND", otherUserID, "改成週四")))
+	wg.Wait()
+	if got := rig.sink.ids(); !equalIDs(got, "01AVOICE", "02ATEXT", "03BFIRST", "04BSECOND") {
+		t.Fatalf("core received %v, want every user's messages in the order sent", got)
+	}
+	waitGateDrained(t, rig.a)
+}
+
+// A held request takes its ticket in the queue of every one of its users,
+// also of a user who had nothing in flight; so does a request that carries
+// the voice of one user and a text of another.
+func TestOrderJoinHoldsEveryUserOfAHeldRequest(t *testing.T) {
+	g := newOrderGate(discardLogger())
+	_, voice := g.join([]string{testUserID}, []string{testUserID})
+	earlier, batch := g.join([]string{testUserID, otherUserID}, nil)
+	if batch == nil || len(earlier) != 1 || earlier[0] != voice {
+		t.Fatalf("batch join: earlier=%v mine=%v, want the voice ticket and a ticket", earlier, batch)
+	}
+	earlier, later := g.join([]string{otherUserID}, nil)
+	if later == nil || len(earlier) != 1 || earlier[0] != batch {
+		t.Fatalf("the other user's later text: earlier=%v mine=%v, want it behind the batch", earlier, later)
+	}
+	for _, tk := range []*orderTicket{voice, batch, later} {
+		g.release(tk)
+	}
+	if n := g.queuedUsers(); n != 0 {
+		t.Fatalf("gate still holds %d user queues after every ticket was released", n)
+	}
+
+	_, mixed := g.join([]string{testUserID, otherUserID}, []string{testUserID})
+	earlier, text := g.join([]string{otherUserID}, nil)
+	if text == nil || len(earlier) != 1 || earlier[0] != mixed {
+		t.Fatalf("text of the user batched with a voice message: earlier=%v mine=%v, want it behind that request", earlier, text)
+	}
+	g.release(mixed)
+	g.release(text)
+	if n := g.queuedUsers(); n != 0 {
+		t.Fatalf("gate still holds %d user queues after every ticket was released", n)
+	}
+}
+
 // A later voice message is transcribed at once (not serialised) but is
 // handed over only after the earlier, slower one.
 func TestOrderVoiceThenVoiceKeepsOrder(t *testing.T) {

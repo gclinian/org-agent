@@ -234,6 +234,24 @@ func (o *Orchestrator) takeFeedback(ctx context.Context, r *replier, sender doma
 		}
 	}
 	if domain.IsCourtesy(text) {
+		// The answer asks the sender to type the change. For a sender who can
+		// also dispatch that only holds within the feedback window, so the
+		// window is restarted, as a second reject click does.
+		if sender.CanDispatch() {
+			_, err := o.transition(ctx, ports.TaskTransition{
+				TaskID:         task.ID,
+				From:           []domain.TaskStatus{domain.StatusRevisionRequested},
+				To:             domain.StatusRevisionRequested,
+				ExpectRevision: intPtr(task.Revision),
+			})
+			if errors.Is(err, ports.ErrConflict) {
+				r.log.Info("task stopped awaiting feedback meanwhile; treating text normally", slog.String("task_id", task.ID))
+				return false, nil, nil
+			}
+			if err != nil {
+				return false, nil, err
+			}
+		}
 		r.log.Info("courtesy while feedback is awaited; asking for the change again", slog.String("task_id", task.ID))
 		r.text(ctx, msgFeedbackStillWanted(*task))
 		return true, nil, nil

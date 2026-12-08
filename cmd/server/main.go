@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -50,12 +51,45 @@ func main() {
 	os.Exit(run())
 }
 
+// dotEnvModeVar selects what a .env that cannot be read does to the server:
+// nothing set stops it, "optional" goes on without the file.
+const dotEnvModeVar = "ORG_AGENT_DOTENV"
+
+// offlineAddr is where the server listens when a skipped .env leaves
+// HTTP_ADDR unset.
+const offlineAddr = "127.0.0.1:8080"
+
+// loadEnvFile applies the .env at path to the process environment, a
+// convenience for `go run`: containers get their environment injected. It
+// reports whether the server may go on.
+//
+// A .env that cannot be read as a whole is fatal: starting with half of the
+// configuration only hides the cause. The exception is ORG_AGENT_DOTENV=
+// optional, which `make run-offline` sets. That target is the fallback when
+// the real demo breaks, it takes every setting that matters from its command
+// line, and it must not be stopped by a line it would ignore anyway. The file
+// is then skipped as a whole with a warning, which is also what mockcli does
+// with such a file, so the two still agree on the address and the token. The
+// skipped file may have held HTTP_ADDR, and the mock channel has no token
+// without the file, so the server then listens on loopback only.
+func loadEnvFile(path string, stderr io.Writer) bool {
+	_, err := config.LoadDotEnv(path)
+	if err == nil {
+		return true
+	}
+	if os.Getenv(dotEnvModeVar) != "optional" {
+		fmt.Fprintln(stderr, "invalid .env file:", err)
+		return false
+	}
+	fmt.Fprintf(stderr, "warning: the .env file is skipped as a whole (%s=optional): %v\n", dotEnvModeVar, err)
+	if os.Getenv("HTTP_ADDR") == "" {
+		os.Setenv("HTTP_ADDR", offlineAddr)
+	}
+	return true
+}
+
 func run() int {
-	// Convenience for `go run`: containers get their environment injected.
-	// A .env that cannot be read as a whole is fatal, as it is for docker
-	// compose: starting with half of the configuration only hides the cause.
-	if _, err := config.LoadDotEnv(".env"); err != nil {
-		fmt.Fprintln(os.Stderr, "invalid .env file:", err)
+	if !loadEnvFile(".env", os.Stderr) {
 		return 2
 	}
 	cfg, err := config.Load()

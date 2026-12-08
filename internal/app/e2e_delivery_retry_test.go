@@ -334,3 +334,36 @@ func TestManagerTwoRejectsPromise(t *testing.T) {
 		}
 	})
 }
+
+// TestManagerCourtesyRestartsTheFeedbackWindow: 張美玲 rejects her own card
+// and, late in the feedback window, answers the prompt with 「好的」. She is
+// told to type the change, so the window starts again: the change she types
+// after the original window has passed is still her feedback.
+func TestManagerCourtesyRestartsTheFeedbackWindow(t *testing.T) {
+	forEachBackend(t, func(t *testing.T, h *harness) {
+		meiling := demodata.MockMeiling
+		h.say(boss, "請美玲約宏遠電子下週三下午開會")
+		first := h.wait(meiling, 0, "the approval card", isCardRevision(1))
+		card := first.Message.Card
+		h.waitEvents(card.TaskID, domain.TaskEventCardSent, 1)
+		h.click(meiling, mustAction(t, card, domain.ActionReject))
+		prompt := h.wait(meiling, first.Seq, "the feedback prompt", isKind(domain.MessageText))
+		h.waitStatus(card.TaskID, domain.StatusRevisionRequested)
+
+		h.clock.Advance(25 * time.Minute)
+		h.say(meiling, "好的")
+		again := h.wait(meiling, prompt.Seq, "the request for the change", isKind(domain.MessageText))
+		if !strings.Contains(again.Text, "請直接輸入需要修改的地方") {
+			t.Fatalf("answer to 好的 = %q", again.Text)
+		}
+
+		// 35 minutes after the reject, 10 after being told to type the change.
+		h.clock.Advance(10 * time.Minute)
+		h.say(meiling, demoFeedback)
+		h.wait(meiling, again.Seq, "the revised card", isCardRevision(2))
+		got := h.task(card.TaskID)
+		if len(got.Feedback) != 1 || got.Feedback[0].Text != demoFeedback {
+			t.Fatalf("feedback = %+v, want only %q", got.Feedback, demoFeedback)
+		}
+	})
+}

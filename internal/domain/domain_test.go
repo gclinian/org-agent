@@ -253,6 +253,9 @@ func TestFeedbackSource(t *testing.T) {
 func TestIsCourtesy(t *testing.T) {
 	for _, text := range []string{
 		"好的", "好", "OK", "ok 收到", "收到！", "好，謝謝", "了解👍", "謝謝你，辛苦了～", "嗯嗯", "Thanks!", "您好", "好的好的。", "👍️",
+		// With a sentence-final particle, a form of address or full-width letters.
+		"收到了", "明白了", "了解了", "好了", "好啦", "好唷", "好吧", "對啊", "OK了", "OK 喔！", "ＯＫ", "ｏｋ　收到", "好啦謝謝",
+		"感恩", "感謝您", "謝謝老闆", "老闆好", "可以", "可以了", "👌", "👍🏻",
 	} {
 		if !IsCourtesy(text) {
 			t.Errorf("IsCourtesy(%q) = false, want true", text)
@@ -261,6 +264,9 @@ func TestIsCourtesy(t *testing.T) {
 	for _, text := range []string{
 		"", "   ", "改成下週四早上", "好，改成週四早上", "OK，但請加上宏遠電子", "不好", "好像不太對", "謝謝，另外也查一下上季的報價",
 		"對方說要改期", "收到報價了嗎", "！！", "？",
+		// A particle or a form of address alone, and anything with content.
+		"了", "啦", "老闆", "不用了", "不可以", "可以改成週四嗎", "好了，改成週四", "好啦，取消吧", "老闆說要改期", "book", "this",
+		"OK 週四", "對，週四", "好，就這樣",
 	} {
 		if IsCourtesy(text) {
 			t.Errorf("IsCourtesy(%q) = true, want false", text)

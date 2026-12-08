@@ -352,8 +352,6 @@ var composeVerifiedLines = map[string]string{
 	"K=a#b":                             "a#b",
 	"K=":                                "",
 	"K=v\t# note":                       "v\t# note", // only " #" starts a comment
-	"K=   # a note":                     "# a note",  // a note after an empty value IS the value
-	"K=#note":                           "#note",
 	`K="a # b"`:                         "a # b",
 	"K='# literal'":                     "# literal",
 	"K=https://x.test/p?q=1#f":          "https://x.test/p?q=1#f",
@@ -441,9 +439,30 @@ func TestDotEnvLinesThatWouldDifferAreRefused(t *testing.T) {
 		`K="unterminated` + secret:      "does not end",
 		"K='it''s" + secret + "'":       "closing quote",
 		`K="abc"def` + secret:           "closing quote",
-		"K " + secret:                   `"K" is not followed by =`,
-		"LLM_API_KEY " + secret:         `"LLM_API_KEY" is not followed by =`,
-		"K K2=" + secret:                "cannot contain a space",
+		"K " + secret:                   "no = on this line",
+		"LLM_API_KEY " + secret:         "no = on this line",
+		// A key pasted on a line of its own looks like a name: it is not echoed.
+		secret + " # 我的金鑰": "no = on this line",
+		secret + " note":   "no = on this line",
+		"K K2=" + secret:   "cannot contain a space",
+		// Docker Compose reads the note as the value.
+		"K=   # note " + secret: "starts with #",
+		"K=#" + secret:          "starts with #",
+		// For Docker Compose \' is an escaped quote inside single quotes.
+		"K='abc" + secret + `\'`:   "escaped quote",
+		"K='a" + secret + `\' #x'`: "escaped quote",
+		// Docker Compose keeps a full-width space as part of the value, and
+		// refuses one next to the key.
+		"K=\u3000" + secret:             "Unicode space",
+		"K=" + secret + "\u3000":        "Unicode space",
+		"K=\u3000'" + secret + "'":      "Unicode space",
+		"K=" + secret + "\u3000 # note": "Unicode space",
+		"K=\u2003" + secret:             "Unicode space",
+		"K\u3000=" + secret:             "cannot contain a space",
+		"\u3000K=" + secret:             "cannot contain a space",
+		"\u3000":                        "no = on this line",
+		"export":                        "after export",
+		"export  ":                      "after export",
 		"=" + secret:                    "key is empty",
 		"K@Y=" + secret:                 "may only contain",
 		"1K=" + secret:                  "may only contain",

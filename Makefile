@@ -24,11 +24,13 @@ run: ## 本機執行（讀取 .env；需要可連線的 PostgreSQL，可先 make
 	go run ./cmd/server
 
 .PHONY: run-offline
-run-offline: ## 零依賴執行：記憶體儲存 + 規則式假 LLM（免資料庫、免金鑰、免 LINE；即使 .env 已填 LINE 金鑰也一樣）
+run-offline: ## 零依賴執行：記憶體儲存 + 規則式假 LLM（免資料庫、免金鑰、免 LINE；.env 已填金鑰或格式有誤也能啟動）
 	@# 沒有 token 的 mock channel 可以冒充任何員工，所以沒有另外指定 HTTP_ADDR 時只綁本機。
+	@# ORG_AGENT_DOTENV=optional：.env 讀不懂時整個略過並印出警告（這是現場的備案，不能被它用不到的設定擋住）。
 	@if [ -z "$$HTTP_ADDR" ] && ! grep -qs '^[[:space:]]*\(export[[:space:]]\+\)\?HTTP_ADDR=' .env; then export HTTP_ADDR=127.0.0.1:8080; fi; \
 	APP_ENV=development STORAGE_DRIVER=memory LLM_PROVIDER=mock LOG_FORMAT=text \
 	LINE_CHANNEL_SECRET= LINE_CHANNEL_ACCESS_TOKEN= MOCK_CHANNEL_ENABLED=true \
+	ORG_AGENT_DOTENV=optional \
 	go run ./cmd/server
 
 .PHONY: preflight
@@ -80,9 +82,9 @@ docker-build: ## 建置映像檔
 .PHONY: up
 up: ## docker compose up --build（背景執行）
 	docker compose up --build -d
-	@# 對外的埠由 APP_PORT 決定（環境變數優先，其次是 .env，預設 8080）。
-	@port="$${APP_PORT:-$$(sed -n 's/^[[:space:]]*\(export[[:space:]]\+\)\?APP_PORT[[:space:]]*[=:][[:space:]]*\([0-9]\+\).*/\2/p' .env 2>/dev/null | tail -1)}"; \
-	port="$${port:-8080}"; \
+	@# 對外的埠由 APP_PORT 決定（環境變數優先，其次是 .env，預設 8080）；直接問 compose 實際發佈在哪個埠。
+	@addr="$$(docker compose port app 8080 2>/dev/null | tail -1)"; \
+	port="$${addr##*:}"; port="$${port:-8080}"; \
 	echo "→ http://localhost:$$port/readyz"; \
 	if [ "$$port" != "8080" ]; then echo "  APP_PORT=$$port：make demo / make chat-* 請加上 BASE_URL=http://localhost:$$port"; fi
 

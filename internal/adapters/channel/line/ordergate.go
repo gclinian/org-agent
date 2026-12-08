@@ -3,7 +3,6 @@ package line
 import (
 	"context"
 	"log/slog"
-	"slices"
 	"sync"
 	"time"
 
@@ -41,20 +40,20 @@ type orderTicket struct {
 // A voice message is transcribed inside ParseWebhook, which takes seconds,
 // while a text message is parsed at once, so without the gate a text typed
 // right after a voice message would reach the core first. A request that
-// carries a voice message takes a ticket in the queue of every user whose
-// voice it carries, and a request queued behind a ticket takes one too in
-// that user's queue; a later request of such a user returns from
-// ParseWebhook only once every earlier ticket of that user is released, i.e.
-// once the earlier requests have been handed to the core. Several texts typed
-// during one transcription are thus handed over one by one, in order, not all
-// at once. Transcription itself is not serialised, and a user with no voice
-// message in flight has an empty queue: a text-only request then takes no
-// ticket and waits for nothing.
+// carries a voice message takes a ticket in the queue of each of its users,
+// and so does a request queued behind a ticket; a later request of such a
+// user returns from ParseWebhook only once every earlier ticket of that user
+// is released, i.e. once the earlier requests have been handed to the core.
+// Several texts typed during one transcription are thus handed over one by
+// one, in order, not all at once. Transcription itself is not serialised,
+// and a user with no held request has an empty queue: a text-only request
+// then takes no ticket and waits for nothing.
 //
 // The gate works per request because ParseWebhook returns the events of one
 // request together: a webhook that carries events of several users waits for
 // the earlier tickets of all of them, so another user's text in the same
-// batch is held while the first user's earlier voice message is transcribed.
+// batch is held while the first user's earlier voice message is transcribed,
+// and that other user's later requests are held behind it in turn.
 //
 // The gate lives in this process only. With several replicas behind a load
 // balancer the two webhooks may reach different replicas, and the order is
@@ -78,12 +77,15 @@ func newOrderGate(log *slog.Logger) *orderGate {
 }
 
 // join enters a request into the queues of users (every one-to-one sender in
-// the request) and returns the earlier tickets it must wait for. The request
-// takes a ticket of its own in the queue of every user whose voice it
-// carries (voiceUsers) and of every other user in users whose queue is not
-// empty, so that requests queued behind the same voice message are handed
-// over one after the other; release or handOff must then be called with it.
-// A request with no voice whose users all have empty queues gets no ticket.
+// the request; voiceUsers, those whose voice it carries, are among them) and
+// returns the earlier tickets it must wait for. A request that carries a
+// voice message, or that has to wait for an earlier ticket, takes a ticket
+// of its own in the queue of every one of its users: it is handed over late
+// and as one, so each of its users' later requests has to wait for it, also
+// those of a user whose own queue was empty. Requests queued behind the same
+// voice message are thus handed over one after the other. release or handOff
+// must be called with the ticket. A request with no voice whose users all
+// have empty queues gets no ticket.
 func (g *orderGate) join(users, voiceUsers []string) (earlier []*orderTicket, mine *orderTicket) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -96,17 +98,12 @@ func (g *orderGate) join(users, voiceUsers []string) (earlier []*orderTicket, mi
 			}
 		}
 	}
-	hold := append([]string(nil), voiceUsers...)
-	for _, u := range users {
-		if len(g.queues[u]) > 0 && !slices.Contains(hold, u) {
-			hold = append(hold, u)
-		}
+	if len(voiceUsers) == 0 && len(earlier) == 0 {
+		return nil, nil
 	}
-	if len(hold) > 0 {
-		mine = &orderTicket{users: hold, done: make(chan struct{})}
-		for _, u := range hold {
-			g.queues[u] = append(g.queues[u], mine)
-		}
+	mine = &orderTicket{users: append([]string(nil), users...), done: make(chan struct{})}
+	for _, u := range mine.users {
+		g.queues[u] = append(g.queues[u], mine)
 	}
 	return earlier, mine
 }

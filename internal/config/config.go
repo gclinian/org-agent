@@ -400,10 +400,12 @@ func (r *reader) fail(key, format string, args ...any) {
 
 // raw returns the trimmed value of key and whether it is set to something.
 //
-// A value that starts with "#" is refused: no setting takes such a value,
-// and it is what "KEY=   # note" in a .env becomes under Docker Compose (the
-// note is the value), where the line looks empty to whoever wrote it. The
-// value itself is not quoted in the error; it may be a secret.
+// A value that starts with "#" is refused, wherever it comes from: it is
+// what "KEY=   # note" in a .env becomes under Docker Compose (the note is
+// the value), where the line looks empty to whoever wrote it, and inside the
+// container nothing else can tell the two apart. The price is that no
+// setting can take a value that really starts with "#". The value itself is
+// not quoted in the error; it may be a secret.
 func (r *reader) raw(key string) (string, bool) {
 	v, ok := r.lookup(key)
 	v = strings.TrimSpace(v)
@@ -413,7 +415,7 @@ func (r *reader) raw(key string) (string, bool) {
 				r.commented = map[string]bool{}
 			}
 			r.commented[key] = true
-			r.fail(key, `starts with "#": a note after an empty value became the value (docker compose reads "KEY=  # note" that way); leave the value empty and put the note on its own line`)
+			r.fail(key, `starts with "#": a note after an empty value became the value (docker compose reads "KEY=  # note" that way); leave the value empty and put the note on its own line (a setting cannot start with "#")`)
 		}
 		return "", false
 	}
