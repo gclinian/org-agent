@@ -24,7 +24,7 @@ run: ## 本機執行（讀取 .env；需要可連線的 PostgreSQL，可先 make
 	go run ./cmd/server
 
 .PHONY: run-offline
-run-offline: ## 零依賴執行：記憶體儲存 + 規則式假 LLM（免資料庫、免金鑰、免 LINE；.env 已填金鑰、有讀不懂的行或設定值有誤也能啟動，只有命令列指定對外的 HTTP_ADDR 而 token 用不上時會停下）
+run-offline: ## 零依賴執行：記憶體儲存 + 規則式假 LLM（免資料庫、免金鑰、免 LINE；.env 已填金鑰、有讀不懂的行或設定值有誤也能啟動，只有命令列或環境變數指定對外的 HTTP_ADDR 而 token 用不上時會停下）
 	@# ORG_AGENT_DOTENV=optional：這是現場的備案，不能被它用不到的設定擋住。.env 讀不懂或設定值無效時會印出警告並略過，
 	@# 而且沒有另外指定 HTTP_ADDR 時只綁本機（沒有 token 的 mock channel 可以冒充任何員工）。
 	APP_ENV=development STORAGE_DRIVER=memory LLM_PROVIDER=mock LOG_FORMAT=text \

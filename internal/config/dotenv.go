@@ -64,7 +64,7 @@ func LoadDotEnv(path string) (int, error) {
 		return 0, nil
 	}
 	if err != nil {
-		return 0, fmt.Errorf("read %s: %w", path, err)
+		return 0, err // os.ReadFile's error already names the operation and the path
 	}
 
 	// values holds the last value of every key, keys their first-seen order.

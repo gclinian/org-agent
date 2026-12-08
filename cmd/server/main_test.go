@@ -267,6 +267,25 @@ func TestOptionalEnvFileWithInvalidKeptSettings(t *testing.T) {
 	}
 }
 
+// With the mock channel off there is nothing a token protects: dropping the
+// unusable token of the file does not stop the server on any address.
+func TestOptionalEnvFileTokenIsDroppedWithoutAMockChannel(t *testing.T) {
+	offlineEnv(t)
+	t.Setenv(dotEnvModeVar, "optional")
+	t.Setenv("HTTP_ADDR", ":18093")
+	t.Setenv("MOCK_CHANNEL_ENABLED", "false")
+	t.Setenv("LINE_CHANNEL_SECRET", "0123456789abcdef0123456789abcdef")
+	t.Setenv("LINE_CHANNEL_ACCESS_TOKEN", "line-access-token-for-the-test")
+	var stderr bytes.Buffer
+	cfg, ok := loadConfig(writeEnvFile(t, "ORGTEST_SRV_FIRST=1\nMOCK_CHANNEL_TOKEN='#x-s3cret'\n"), &stderr)
+	if !ok || cfg.HTTPAddr != ":18093" || cfg.Mock.Enabled {
+		t.Fatalf("ok=%v HTTPAddr=%q mock=%v, want it started on :18093 without a mock channel: %s", ok, cfg.HTTPAddr, cfg.Mock.Enabled, stderr.String())
+	}
+	if out := stderr.String(); !strings.Contains(out, "kept from the file: nothing; listening on :18093:") || strings.Contains(out, "does not start") || strings.Contains(out, "s3cret") {
+		t.Errorf("stderr = %q, want the warning that the file was dropped, no refusal and no secret", out)
+	}
+}
+
 // A .env that cannot be read is skipped as a whole, and a token in it with
 // it. That must not leave the mock channel open beyond loopback: the server
 // then does not start, unless a token comes from somewhere else.
