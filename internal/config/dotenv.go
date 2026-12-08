@@ -44,9 +44,10 @@ import (
 //     Compose the note is the value;
 //   - a full-width or other Unicode space between the key and "=" (Compose
 //     fails on it) or before the value (Compose keeps it as part of the
-//     value; it trims only ASCII white space, U+0085 and U+00A0 there). At
-//     the start of a line and at the end of a value Compose drops every
-//     Unicode space, and so does this loader;
+//     value; it trims only ASCII white space, U+0085 and U+00A0 there) or
+//     after a bare name (Compose fails on it). At the start of a line and
+//     at the end of a value Compose drops every Unicode space, and so does
+//     this loader;
 //   - a line that is only "export".
 //
 // Variables that were already set in the process environment are never
@@ -100,7 +101,10 @@ func LoadDotEnv(path string) (int, error) {
 // key is not a valid name: a secret pasted on a line of its own looks like
 // one.
 func parseDotEnvLine(line string) (key, value string, ok bool, err error) {
-	line = strings.TrimSpace(line)
+	// Compose skips any Unicode space in front of a statement. At the end of
+	// the line it depends on what stands there, so only its own white space
+	// goes here: after a bare name another space is an error for Compose.
+	line = trimComposeSpace(strings.TrimLeftFunc(line, unicode.IsSpace))
 	if line == "" || strings.HasPrefix(line, "#") {
 		return "", "", false, nil
 	}
@@ -139,7 +143,9 @@ func parseDotEnvLine(line string) (key, value string, ok bool, err error) {
 		if end < 0 {
 			return "", "", false, fmt.Errorf("%s: the quoted value does not end on this line", key)
 		}
-		inner, rest := value[1:end+1], trimComposeSpace(value[end+2:])
+		// After the closing quote Compose drops Unicode spaces at the end of
+		// the line; anything else there has to be a # comment.
+		inner, rest := value[1:end+1], trimComposeSpace(strings.TrimRightFunc(value[end+2:], unicode.IsSpace))
 		if q == '\'' && strings.HasSuffix(inner, `\`) {
 			return "", "", false, fmt.Errorf(`%s: the value has a \ before a single quote, which Docker Compose reads as an escaped quote; a single-quoted value cannot contain a single quote or end in \`, key)
 		}
@@ -160,8 +166,9 @@ func parseDotEnvLine(line string) (key, value string, ok bool, err error) {
 	// Unquoted: the value ends at the first " #", and what is left loses the
 	// white space at its end (any Unicode space, as in Compose).
 	if i := strings.Index(value, " #"); i >= 0 {
-		value = strings.TrimRightFunc(value[:i], unicode.IsSpace)
+		value = value[:i]
 	}
+	value = strings.TrimRightFunc(value, unicode.IsSpace)
 	switch {
 	case strings.HasPrefix(value, "#"):
 		return "", "", false, fmt.Errorf("%s: the value starts with #: Docker Compose reads a note after an empty value (KEY=  # note) as the value; leave the value empty and put the note on its own line (a value that really starts with # needs single quotes, and no org-agent setting may start with #)", key)

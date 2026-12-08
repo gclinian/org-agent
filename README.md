@@ -49,7 +49,7 @@ make demo
 `make run-offline` 不使用 `.env` 裡的 LINE 與 LLM 設定（強制使用記憶體儲存、假模型與 mock channel），
 所以就算 `.env` 已經填好正式 Demo 的金鑰，它仍然是現場出狀況時可以立刻切換的備案。
 `.env` 裡有讀不懂的行（見[環境變數](#環境變數)的規則）或無效的設定值時，它會印出警告、略過 `.env` 的設定，改用預設值啟動，不會因此起不來
-（讀得懂的 `.env` 仍會保留 `HTTP_ADDR` 與 `MOCK_CHANNEL_TOKEN` 兩項，因為 `make demo`、`make chat-*` 也是從同一個檔案讀這兩項；都沒有時聽在 `127.0.0.1:8080`）。
+（讀得懂的 `.env` 會盡量保留 `HTTP_ADDR` 與 `MOCK_CHANNEL_TOKEN` 兩項，因為 `make demo`、`make chat-*` 也是從同一個檔案讀這兩項；沒有設定或這兩項本身無效時聽在 `127.0.0.1:8080`）。
 
 > 離線模式的「LLM」是一個規則式的假模型（`internal/adapters/llm/mockllm`），只看得懂 Demo 劇本這類句型，
 > 用途是讓流程在沒有金鑰時也能完整展示。正式 Demo 請接上真實模型（見下文）。
@@ -304,7 +304,7 @@ make demo                        # 透過 mock channel 跑完整劇本（情境 
 ```
 
 > 8080 被占用時在 `.env` 設定 `APP_PORT`（例如 `APP_PORT=18080`）：上面的 `curl` 改用那個埠，
-> `make demo`、`make chat-*` 要加上 `BASE_URL=http://localhost:18080`（`make up` 結束時會印出 compose 實際發佈的網址；app 容器沒有在執行時則提示去看日誌），ngrok / cloudflared 也要指向它。
+> `make demo`、`make chat-*` 要加上 `BASE_URL=http://localhost:18080`（`make up` 會等 app 通過健康檢查，再印出 compose 實際發佈的網址；啟動失敗時會提示去看日誌並以錯誤結束），ngrok / cloudflared 也要指向它。
 
 > `.env` 填了 LINE 金鑰之後（情境 B），`channels` 會變成 `["line"]`，mock channel 自動關閉，`make demo` 會得到 404——
 > 這是刻意的安全預設，說明與同時啟用的方法見[免 LINE 本機測試](#免-line-本機測試cli-與-curl)。
@@ -581,7 +581,8 @@ Docker Compose 會讀成「和看起來不一樣」的寫法，載入器一律�
   （少數寫法它自己也會報錯，例如等號前面的全形空白，而且它的錯誤訊息會印出那一行的內容）。
   所以即使只用 docker compose，填好 `.env` 之後也請在本機執行一次 `make preflight`（只有它看得到這個檔案）。
 - `make run-offline` 是例外（`ORG_AGENT_DOTENV=optional`）：它是現場的備案，遇到讀不懂的 `.env` 只會印出警告並略過整個檔案；
-  `.env` 讀得懂但裡面的設定值無效時（例如 `LLM_TIMEOUT=60` 少了單位），同樣印出警告並改用預設值，只保留 `HTTP_ADDR` 與 `MOCK_CHANNEL_TOKEN`。命令列或環境變數本身給錯的值仍然會讓它停下來。
+  `.env` 讀得懂但裡面的設定值無效時（例如 `LLM_TIMEOUT=60` 少了單位），同樣印出警告並改用預設值，只保留 `HTTP_ADDR` 與 `MOCK_CHANNEL_TOKEN`（這兩項本身也無效時一併略過）。
+  只有命令列或環境變數本身給錯的值會讓它停下來，錯誤訊息會指出是哪個變數。
 
 | 變數 | 預設 | 說明 |
 | --- | --- | --- |

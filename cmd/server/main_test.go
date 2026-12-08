@@ -54,6 +54,17 @@ const (
 )
 
 func TestUnusableEnvFileStopsTheServer(t *testing.T) {
+	// Only the exact value "optional" selects the other mode.
+	for _, mode := range []string{"true", "1", "OPTIONAL", " optional", "optional "} {
+		offlineEnv(t)
+		t.Setenv(dotEnvModeVar, mode)
+		for _, content := range []string{unreadableEnvFile, invalidEnvFile} {
+			if _, ok := loadConfig(writeEnvFile(t, content), &bytes.Buffer{}); ok {
+				t.Errorf("%s=%q let the server go on with a .env it cannot use", dotEnvModeVar, mode)
+			}
+		}
+	}
+
 	offlineEnv(t)
 	var stderr bytes.Buffer
 	if _, ok := loadConfig(writeEnvFile(t, unreadableEnvFile), &stderr); ok {
@@ -141,23 +152,48 @@ func TestOptionalEnvFileWithInvalidSettingsIsDropped(t *testing.T) {
 	}
 
 	// What the command line itself gets wrong stays fatal, with or without
-	// a usable .env.
+	// a usable .env, and the .env is not blamed for it.
 	for _, content := range []string{invalidEnvFile, unreadableEnvFile, "ORGTEST_SRV_FIRST=1\n"} {
 		offlineEnv(t)
 		t.Setenv(dotEnvModeVar, "optional")
 		t.Setenv("LOG_LEVEL", "verbose")
 		stderr.Reset()
-		if _, ok := loadConfig(writeEnvFile(t, content), &stderr); ok || !strings.Contains(stderr.String(), "LOG_LEVEL") {
-			t.Errorf("ok=%v stderr=%q, want the invalid LOG_LEVEL of the environment to stop the server", ok, stderr.String())
+		_, ok := loadConfig(writeEnvFile(t, content), &stderr)
+		out := stderr.String()
+		if ok || !strings.Contains(out, "LOG_LEVEL") || strings.Contains(out, "are dropped") || strings.Count(out, "invalid configuration") != 1 {
+			t.Errorf("ok=%v stderr=%q, want the invalid LOG_LEVEL of the environment to stop the server, reported once and without blaming the .env", ok, out)
 		}
 	}
+}
 
-	// So does a kept setting that is itself not valid.
-	offlineEnv(t)
-	t.Setenv(dotEnvModeVar, "optional")
-	stderr.Reset()
-	if _, ok := loadConfig(writeEnvFile(t, "ORGTEST_SRV_FIRST=1\nMOCK_CHANNEL_TOKEN='#x'\n"), &stderr); ok || !strings.Contains(stderr.String(), "MOCK_CHANNEL_TOKEN") {
-		t.Errorf("ok=%v stderr=%q, want the invalid MOCK_CHANNEL_TOKEN to stop the server", ok, stderr.String())
+// When the kept settings are themselves not valid they are dropped too: the
+// server then listens on the default address without a token, which is where
+// mockcli looks for it when it cannot use the HTTP_ADDR of the file.
+func TestOptionalEnvFileWithInvalidKeptSettingsIsDroppedWhole(t *testing.T) {
+	for _, content := range []string{
+		"ORGTEST_SRV_FIRST=1\nHTTP_ADDR=:9090\nMOCK_CHANNEL_TOKEN='#x-s3cret'\n",
+		"ORGTEST_SRV_FIRST=1\nHTTP_ADDR=18080\nMOCK_CHANNEL_TOKEN=tok-s3cret-0123456789\n",
+		"ORGTEST_SRV_FIRST=1\nLLM_TIMEOUT=60\nHTTP_ADDR=localhost\n",
+	} {
+		offlineEnv(t)
+		t.Setenv(dotEnvModeVar, "optional")
+		var stderr bytes.Buffer
+		cfg, ok := loadConfig(writeEnvFile(t, content), &stderr)
+		if !ok {
+			t.Fatalf("%q stopped the fallback: %s", content, stderr.String())
+		}
+		out := stderr.String()
+		if !strings.Contains(out, "warning:") || !strings.Contains(out, "included") || strings.Contains(out, "s3cret") {
+			t.Errorf("%q: stderr = %q, want a warning that the whole file was dropped and no secret", content, out)
+		}
+		if cfg.HTTPAddr != offlineAddr || cfg.Mock.Token != "" {
+			t.Errorf("%q: HTTPAddr=%q token set=%v, want %q and no token", content, cfg.HTTPAddr, cfg.Mock.Token != "", offlineAddr)
+		}
+		for _, k := range []string{"ORGTEST_SRV_FIRST", "HTTP_ADDR", "MOCK_CHANNEL_TOKEN", "LLM_TIMEOUT"} {
+			if v, set := os.LookupEnv(k); set {
+				t.Errorf("%q: %s = %q is still set after the .env was dropped", content, k, v)
+			}
+		}
 	}
 }
 
@@ -166,6 +202,8 @@ func TestOptionalEnvFileWithInvalidSettingsIsDropped(t *testing.T) {
 func TestOptionalModeDefaultsToLoopback(t *testing.T) {
 	for content, want := range map[string]string{
 		"ORGTEST_SRV_FIRST=1\n":                            offlineAddr,
+		"ORGTEST_SRV_FIRST=1\nHTTP_ADDR=' '\n":             offlineAddr,
+		"ORGTEST_SRV_FIRST=1\nHTTP_ADDR=\"\u3000\"\n":      offlineAddr,
 		"ORGTEST_SRV_FIRST=1\nHTTP_ADDR=\n":                offlineAddr,
 		"ORGTEST_SRV_FIRST=1\nHTTP_ADDR = :9090\n":         ":9090",
 		"ORGTEST_SRV_FIRST=1\nHTTP_ADDR: 127.0.0.1:9091\n": "127.0.0.1:9091",
@@ -181,12 +219,18 @@ func TestOptionalModeDefaultsToLoopback(t *testing.T) {
 			t.Errorf("%q: HTTPAddr=%q applied=%q, want %q and the .env applied", content, cfg.HTTPAddr, os.Getenv("ORGTEST_SRV_FIRST"), want)
 		}
 	}
-	// A missing .env is fine as well.
-	offlineEnv(t)
-	t.Setenv(dotEnvModeVar, "optional")
-	var stderr bytes.Buffer
-	if cfg, ok := loadConfig(filepath.Join(t.TempDir(), ".env"), &stderr); !ok || stderr.Len() != 0 || cfg.HTTPAddr != offlineAddr {
-		t.Errorf("missing .env: ok=%v stderr=%q HTTPAddr=%q", ok, stderr.String(), cfg.HTTPAddr)
+	// A missing .env is fine as well, and so is a blank address in the
+	// environment itself.
+	for _, addr := range []string{"", " "} {
+		offlineEnv(t)
+		t.Setenv(dotEnvModeVar, "optional")
+		if addr != "" {
+			t.Setenv("HTTP_ADDR", addr)
+		}
+		var stderr bytes.Buffer
+		if cfg, ok := loadConfig(filepath.Join(t.TempDir(), ".env"), &stderr); !ok || stderr.Len() != 0 || cfg.HTTPAddr != offlineAddr {
+			t.Errorf("missing .env, HTTP_ADDR=%q: ok=%v stderr=%q HTTPAddr=%q", addr, ok, stderr.String(), cfg.HTTPAddr)
+		}
 	}
 }
 

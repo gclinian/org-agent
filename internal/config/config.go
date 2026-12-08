@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/url"
 	"os"
 	"regexp"
@@ -118,6 +119,17 @@ const (
 	STTModeChat           = "chat"
 	STTModeOff            = "off"
 )
+
+// validListenAddr reports whether addr is a listen address of the form
+// host:port or :port with a numeric port.
+func validListenAddr(addr string) bool {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 0 && n <= 65535
+}
 
 // reasoningEfforts are the values LLM_REASONING_EFFORT accepts (the union of
 // what the OpenAI-compatible providers document).
@@ -303,6 +315,9 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 
 	if cfg.LogFormat != "json" && cfg.LogFormat != "text" {
 		r.fail("LOG_FORMAT", `must be "json" or "text"`)
+	}
+	if !validListenAddr(cfg.HTTPAddr) {
+		r.fail("HTTP_ADDR", `must be host:port or :port with a port number, such as "127.0.0.1:8080" or ":8080"`)
 	}
 
 	switch cfg.Storage.Driver {

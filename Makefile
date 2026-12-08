@@ -79,18 +79,15 @@ docker-build: ## 建置映像檔
 	docker build --build-arg VERSION=$(VERSION) -t $(IMAGE) .
 
 .PHONY: up
-up: ## docker compose up --build（背景執行）
-	docker compose up --build -d
+up: ## docker compose up --build（背景執行，等到 app 通過健康檢查）
+	@# --wait：等 app 的健康檢查通過才算成功；設定有誤而不斷重啟時會在這裡失敗，不會印出連不上的網址。
+	@docker compose up --build -d --wait --wait-timeout 180 || { \
+		echo "⚠ app 沒有通過健康檢查（可能是設定有誤而啟動失敗）：請執行 docker compose ps 與 make logs 查看原因"; exit 1; }
 	@# 對外的埠由 APP_PORT 決定（環境變數優先，其次是 .env，預設 8080）；直接問 compose 實際發佈在哪個埠。
-	@# app 容器沒有在執行時（例如設定有誤而不斷重啟）問不到埠，這時不猜網址，改提示去看日誌。
 	@addr="$$(docker compose port app 8080 2>/dev/null | tail -1)"; \
-	port="$${addr##*:}"; \
-	if [ -z "$$port" ]; then \
-		echo "⚠ app 容器沒有在執行（可能是設定有誤而啟動失敗）：請執行 docker compose ps 與 make logs 查看原因"; \
-	else \
-		echo "→ http://localhost:$$port/readyz"; \
-		if [ "$$port" != "8080" ]; then echo "  APP_PORT=$$port：make demo / make chat-* 請加上 BASE_URL=http://localhost:$$port"; fi; \
-	fi
+	port="$${addr##*:}"; port="$${port:-8080}"; \
+	echo "→ http://localhost:$$port/readyz"; \
+	if [ "$$port" != "8080" ]; then echo "  APP_PORT=$$port：make demo / make chat-* 請加上 BASE_URL=http://localhost:$$port"; fi
 
 .PHONY: down
 down: ## 停止並移除容器（保留資料）

@@ -381,6 +381,9 @@ var composeVerifiedLines = map[string]string{
 	"K=v\u2003":        "v",
 	"\u3000K=lead":     "lead",
 	"K='q'\u3000":      "q",
+	"K=\u3000":         "",
+	"K=v\u3000\u2003":  "v",
+	"K=\"q\"\u3000":    "q",
 }
 
 // TestDotEnvAgainstDockerCompose asks the installed Docker Compose how it
@@ -461,12 +464,16 @@ func TestDotEnvLinesThatWouldDifferAreRefused(t *testing.T) {
 		"K='a" + secret + `\' #x'`: "escaped quote",
 		// Docker Compose keeps a full-width space as part of the value, and
 		// refuses one next to the key.
-		"K=\u3000" + secret:              "Unicode space",
-		"K=\u3000'" + secret + "'":       "Unicode space",
-		"K=\u2003" + secret:              "Unicode space",
-		"K=\u3000#" + secret:             "Unicode space",
-		"K\u3000=" + secret:              "cannot contain a space",
-		"export\u3000K=" + secret:        "cannot contain a space",
+		"K=\u3000" + secret:        "Unicode space",
+		"K=\u3000'" + secret + "'": "Unicode space",
+		"K=\u2003" + secret:        "Unicode space",
+		"K=\u3000#" + secret:       "Unicode space",
+		"K\u3000=" + secret:        "cannot contain a space",
+		"export\u3000K=" + secret:  "cannot contain a space",
+		// A bare name followed by a full-width space: Compose fails on it.
+		"K\u3000":                        "no = on this line",
+		"export K\u3000":                 "no = on this line",
+		"K\u2028":                        "no = on this line",
 		"K='" + secret + "'\u3000# note": "closing quote",
 		"export":                         "after export",
 		"export  ":                       "after export",
@@ -730,6 +737,29 @@ func TestEnvExamplePresetsAreValid(t *testing.T) {
 		}
 		if cfg.LLM.Model == "" || cfg.LLM.STTModel == "" {
 			t.Errorf("preset %q: chat model %q, speech model %q; both must be set", name, cfg.LLM.Model, cfg.LLM.STTModel)
+		}
+	}
+}
+
+// HTTP_ADDR is checked at start, not when the listener fails.
+func TestListenAddressIsValidated(t *testing.T) {
+	base := map[string]string{"STORAGE_DRIVER": "memory", "LLM_PROVIDER": "mock"}
+	for _, addr := range []string{":8080", "127.0.0.1:8080", "0.0.0.0:9000", "[::1]:8080", "localhost:8080", ":0"} {
+		vars := map[string]string{"HTTP_ADDR": addr}
+		for k, v := range base {
+			vars[k] = v
+		}
+		if cfg, err := LoadFrom(env(vars)); err != nil || cfg.HTTPAddr != addr {
+			t.Errorf("HTTP_ADDR=%q: HTTPAddr=%q err=%v, want it accepted", addr, cfg.HTTPAddr, err)
+		}
+	}
+	for _, addr := range []string{"8080", "localhost", ":http", ":99999", "127.0.0.1", "a:b:c", ":"} {
+		vars := map[string]string{"HTTP_ADDR": addr}
+		for k, v := range base {
+			vars[k] = v
+		}
+		if _, err := LoadFrom(env(vars)); err == nil || !strings.Contains(err.Error(), "HTTP_ADDR must be host:port") {
+			t.Errorf("HTTP_ADDR=%q: err=%v, want it refused", addr, err)
 		}
 	}
 }
