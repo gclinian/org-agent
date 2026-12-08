@@ -194,6 +194,61 @@ func TestOrderVoiceThenTextReachesCoreInOrder(t *testing.T) {
 	waitGateDrained(t, rig.a)
 }
 
+// Texts typed while a voice message is being transcribed reach the core
+// after it and in the order they were sent, not all at once when the voice
+// message is handed over.
+func TestOrderVoiceThenTextsKeepTheirOrder(t *testing.T) {
+	rig := newOrderRig(t, map[string]time.Duration{"m-voice": 1200 * time.Millisecond}, nil)
+	var wg sync.WaitGroup
+	rig.postAfter(&wg, 0, nil, callback(userAudio("01VOICE", testUserID, "m-voice")))
+	rig.postAfter(&wg, 300*time.Millisecond, nil, callback(userText("02FIRST", testUserID, "順便約下週三下午")))
+	rig.postAfter(&wg, 600*time.Millisecond, nil, callback(userText("03SECOND", testUserID, "改成下週四早上")))
+	rig.postAfter(&wg, 900*time.Millisecond, nil, callback(userText("04THIRD", testUserID, "謝謝")))
+	wg.Wait()
+	if got := rig.sink.ids(); !equalIDs(got, "01VOICE", "02FIRST", "03SECOND", "04THIRD") {
+		t.Fatalf("core received %v, want the voice message, then the texts in the order sent", got)
+	}
+	waitGateDrained(t, rig.a)
+}
+
+// A text-only request queued behind a voice ticket takes a ticket of its
+// own, so the next text waits for it; once every ticket is released the
+// gate is empty again.
+func TestOrderJoinQueuesTextsBehindVoice(t *testing.T) {
+	g := newOrderGate(discardLogger())
+	earlier, voice := g.join([]string{testUserID}, []string{testUserID})
+	if len(earlier) != 0 || voice == nil {
+		t.Fatalf("voice join: earlier=%v mine=%v, want no earlier ticket and a ticket", earlier, voice)
+	}
+	earlier, first := g.join([]string{testUserID}, nil)
+	if first == nil {
+		t.Fatal("a text queued behind a voice ticket got no ticket of its own")
+	}
+	if len(earlier) != 1 || earlier[0] != voice {
+		t.Fatalf("first text waits for %v, want only the voice ticket", earlier)
+	}
+	earlier, second := g.join([]string{testUserID}, nil)
+	if second == nil {
+		t.Fatal("the second queued text got no ticket of its own")
+	}
+	if len(earlier) != 2 || earlier[0] != voice || earlier[1] != first {
+		t.Fatalf("second text waits for %v, want the voice ticket and the first text's ticket", earlier)
+	}
+	// Another user with nothing in flight is not affected.
+	if earlier, mine := g.join([]string{otherUserID}, nil); len(earlier) != 0 || mine != nil {
+		t.Fatalf("other user's text: earlier=%v mine=%v, want neither", earlier, mine)
+	}
+	for _, tk := range []*orderTicket{voice, first, second} {
+		g.release(tk)
+	}
+	if n := g.queuedUsers(); n != 0 {
+		t.Fatalf("gate still holds %d user queues after every ticket was released", n)
+	}
+	if earlier, mine := g.join([]string{testUserID}, nil); len(earlier) != 0 || mine != nil {
+		t.Fatalf("text after the gate drained: earlier=%v mine=%v, want neither", earlier, mine)
+	}
+}
+
 // A later voice message is transcribed at once (not serialised) but is
 // handed over only after the earlier, slower one.
 func TestOrderVoiceThenVoiceKeepsOrder(t *testing.T) {

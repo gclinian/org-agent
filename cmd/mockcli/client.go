@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -109,6 +111,9 @@ type client struct {
 	base  string
 	token string
 	http  *http.Client
+	// refusedHint is added to the error when the server refuses the
+	// connection (see appPortHint).
+	refusedHint string
 }
 
 func newClient(base, token string) *client {
@@ -141,6 +146,9 @@ func (c *client) do(ctx context.Context, method, path string, body any) ([]byte,
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
+		if c.refusedHint != "" && errors.Is(err, syscall.ECONNREFUSED) {
+			return nil, fmt.Errorf("無法連線到 %s（服務啟動了嗎？）：%w\n%s", c.base, err, c.refusedHint)
+		}
 		return nil, fmt.Errorf("無法連線到 %s（服務啟動了嗎？）：%w", c.base, err)
 	}
 	defer resp.Body.Close()

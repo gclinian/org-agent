@@ -1,8 +1,11 @@
 package config
 
 import (
+	"encoding/json"
+	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -320,30 +323,212 @@ func TestReasoningEffort(t *testing.T) {
 	}
 }
 
-func TestDotEnvLineComments(t *testing.T) {
-	for line, want := range map[string]string{
-		"K=            # note after an empty value": "",
-		"K=#note":                  "",
-		"K=v # note":               "v",
-		"K=v\t# note":              "v",
-		"K=a#b":                    "a#b",
-		`K="a # b"`:                "a # b",
-		"K='# not a comment'":      "# not a comment",
-		"K=https://x.test/p?q=1#f": "https://x.test/p?q=1#f",
-		// A quoted value may be followed by a comment (as in Docker Compose);
-		// the quotes are never part of the value.
-		`K="s3cret"   # note`: "s3cret",
-		"K='s3cret'\t#note":   "s3cret",
-		`K="a # b" # c`:       "a # b",
-		`K="say "hi""`:        `say "hi"`,
-		`K=""`:                "",
-		`K="" # empty`:        "",
-		`K="unterminated`:     `"unterminated`,
-	} {
+// Every expected value below is what `docker compose config` (v5.8.0) reports
+// for the same line in an env_file: the loader and Compose must agree.
+func TestDotEnvLinesReadAsDockerComposeReadsThem(t *testing.T) {
+	for line, want := range composeVerifiedLines {
 		key, got, ok, err := parseDotEnvLine(line)
 		if err != nil || !ok || key != "K" || got != want {
 			t.Errorf("%q -> key=%q value=%q ok=%v err=%v, want value %q", line, key, got, ok, err, want)
 		}
+	}
+	// Lines that set nothing.
+	for _, line := range []string{"", "   ", "# comment", "  # indented comment", "BARE_NAME", "export BARE_NAME"} {
+		if _, _, ok, err := parseDotEnvLine(line); ok || err != nil {
+			t.Errorf("%q -> ok=%v err=%v, want a skipped line", line, ok, err)
+		}
+	}
+}
+
+// composeVerifiedLines maps .env lines (all setting K) to the value Docker
+// Compose gives K. TestDotEnvAgainstDockerCompose re-checks the table against
+// the installed Compose when asked to.
+var composeVerifiedLines = map[string]string{
+	"K=plain":                           "plain",
+	"K=  spaced  ":                      "spaced",
+	"K=v # note":                        "v",
+	"K=v   # note":                      "v",
+	"K=a #b #c":                         "a",
+	"K=a#b":                             "a#b",
+	"K=":                                "",
+	"K=v\t# note":                       "v\t# note", // only " #" starts a comment
+	"K=   # a note":                     "# a note",  // a note after an empty value IS the value
+	"K=#note":                           "#note",
+	`K="a # b"`:                         "a # b",
+	"K='# literal'":                     "# literal",
+	"K=https://x.test/p?q=1#f":          "https://x.test/p?q=1#f",
+	`K="s3cret"   # note`:               "s3cret",
+	"K='s3cret'\t#note":                 "s3cret",
+	`K="a # b" # c`:                     "a # b",
+	`K=""`:                              "",
+	`K="" # empty`:                      "",
+	`K='a$b\n'`:                         `a$b\n`,
+	`K=a\nb`:                            `a\nb`,
+	`K=ok"mid"dle`:                      `ok"mid"dle`,
+	"K=a=b=c":                           "a=b=c",
+	"K = spaced equals":                 "spaced equals",
+	"K: yaml style":                     "yaml style",
+	"export K=exported":                 "exported",
+	"export\tK=tab exported":            "tab exported",
+	"  K=indented":                      "indented",
+	"K=postgres://u:p@h:5432/db?x=y":    "postgres://u:p@h:5432/db?x=y",
+	"K=value\r":                         "value",
+	"K=修改意見 # 說明":                       "修改意見",
+	"K=  'quoted after spaces'  # note": "quoted after spaces",
+}
+
+// TestDotEnvAgainstDockerCompose asks the installed Docker Compose how it
+// reads every line of composeVerifiedLines and compares. It needs docker, so
+// it only runs with ORG_AGENT_COMPOSE_PARITY=1 (make test-dotenv-parity).
+func TestDotEnvAgainstDockerCompose(t *testing.T) {
+	if os.Getenv("ORG_AGENT_COMPOSE_PARITY") == "" {
+		t.Skip("set ORG_AGENT_COMPOSE_PARITY=1 to compare the .env loader with the installed docker compose")
+	}
+	dir := t.TempDir()
+	var file strings.Builder
+	want := map[string]string{}
+	i := 0
+	for line, value := range composeVerifiedLines {
+		i++
+		key := fmt.Sprintf("K%d", i)
+		file.WriteString(strings.Replace(line, "K", key, 1) + "\n")
+		want[key] = value
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(file.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	compose := "services:\n  app:\n    image: busybox\n    env_file:\n      - path: .env\n"
+	if err := os.WriteFile(filepath.Join(dir, "compose.yml"), []byte(compose), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("docker", "compose", "-f", "compose.yml", "config", "--format", "json")
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("docker compose config: %v\n%s", err, out)
+	}
+	var parsed struct {
+		Services map[string]struct {
+			Environment map[string]*string `json:"environment"`
+		} `json:"services"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("decode docker compose config: %v\n%s", err, out)
+	}
+	got := parsed.Services["app"].Environment
+	for key, value := range want {
+		v, ok := got[key]
+		switch {
+		case !ok || v == nil:
+			t.Errorf("%s: docker compose did not set it, the loader reads %q", key, value)
+		// `config` prints a literal $ as $$.
+		case strings.ReplaceAll(*v, "$$", "$") != value:
+			t.Errorf("%s: docker compose reads %q, the loader reads %q", key, *v, value)
+		}
+	}
+}
+
+// What Docker Compose would read differently (or refuses itself) is an
+// error, and the error never repeats the value, which may be a secret.
+func TestDotEnvLinesThatWouldDifferAreRefused(t *testing.T) {
+	const secret = "sk-proj-s3cret12345"
+	for line, want := range map[string]string{
+		"K=ab$cd" + secret:              "$",
+		`K="x${HOME}` + secret + `"`:    "$",
+		`K="esc\"aped` + secret + `"`:   "closing quote",
+		`K="line\nbreak` + secret + `"`: `\`,
+		`K="say "hi` + secret + `""`:    "closing quote",
+		`K="unterminated` + secret:      "does not end",
+		"K='it''s" + secret + "'":       "closing quote",
+		`K="abc"def` + secret:           "closing quote",
+		"K " + secret:                   `"K" is not followed by =`,
+		"LLM_API_KEY " + secret:         `"LLM_API_KEY" is not followed by =`,
+		"K K2=" + secret:                "cannot contain a space",
+		"=" + secret:                    "key is empty",
+		"K@Y=" + secret:                 "may only contain",
+		"1K=" + secret:                  "may only contain",
+	} {
+		_, _, ok, err := parseDotEnvLine(line)
+		if err == nil || ok {
+			t.Errorf("%q was accepted (ok=%v), want an error", line, ok)
+			continue
+		}
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("%q -> error %q, want it to mention %q", line, err, want)
+		}
+		if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("%q -> error repeats the value: %v", line, err)
+		}
+	}
+}
+
+// A file with a wrong line is refused as a whole (as Docker Compose does):
+// nothing is applied, the error names the line, and a byte order mark or
+// CRLF line ends are fine.
+func TestLoadDotEnvIsAllOrNothing(t *testing.T) {
+	keys := []string{"ORGTEST_FIRST", "ORGTEST_LAST", "ORGTEST_BOM", "ORGTEST_CRLF"}
+	for _, k := range keys {
+		old, had := os.LookupEnv(k)
+		os.Unsetenv(k)
+		t.Cleanup(func() {
+			if had {
+				os.Setenv(k, old)
+			} else {
+				os.Unsetenv(k)
+			}
+		})
+	}
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "bad.env")
+	if err := os.WriteFile(bad, []byte("ORGTEST_FIRST=1\nORGTEST_KEY sk-s3cret\nORGTEST_LAST=2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	n, err := LoadDotEnv(bad)
+	if err == nil || n != 0 || !strings.Contains(err.Error(), "bad.env:2") || strings.Contains(err.Error(), "s3cret") {
+		t.Errorf("bad file: n=%d err=%v, want an error for line 2 that does not repeat the line", n, err)
+	}
+	for _, k := range []string{"ORGTEST_FIRST", "ORGTEST_LAST"} {
+		if v, set := os.LookupEnv(k); set {
+			t.Errorf("%s = %q was applied from a refused file", k, v)
+		}
+	}
+
+	good := filepath.Join(dir, "good.env")
+	if err := os.WriteFile(good, []byte("\uFEFFORGTEST_BOM=bom\r\nORGTEST_CRLF=crlf\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := LoadDotEnv(good); err != nil || n != 2 {
+		t.Fatalf("good file: n=%d err=%v", n, err)
+	}
+	for k, want := range map[string]string{"ORGTEST_BOM": "bom", "ORGTEST_CRLF": "crlf"} {
+		if got := os.Getenv(k); got != want {
+			t.Errorf("%s = %q, want %q", k, got, want)
+		}
+	}
+}
+
+// A value that starts with "#" is a note that became the value: the
+// configuration is refused without repeating it.
+func TestCommentLikeValuesAreRefused(t *testing.T) {
+	vars := map[string]string{
+		"STORAGE_DRIVER": "memory", "LLM_PROVIDER": "mock",
+		"LLM_REASONING_EFFORT": "# 留空（不送出這個欄位）",
+		"MOCK_CHANNEL_TOKEN":   "# s3cret-note",
+	}
+	_, err := LoadFrom(env(vars))
+	if err == nil {
+		t.Fatal("comment-like values were accepted")
+	}
+	for _, want := range []string{"LLM_REASONING_EFFORT starts with", "MOCK_CHANNEL_TOKEN starts with", "put the note on its own line"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %q: %v", want, err)
+		}
+	}
+	if strings.Contains(err.Error(), "s3cret") || strings.Contains(err.Error(), "留空") {
+		t.Errorf("error repeats the value: %v", err)
+	}
+	if n := strings.Count(err.Error(), "LLM_REASONING_EFFORT"); n != 1 {
+		t.Errorf("LLM_REASONING_EFFORT reported %d times, want once: %v", n, err)
 	}
 }
 
@@ -477,6 +662,9 @@ func TestEnvExamplePresetsAreValid(t *testing.T) {
 			k, v, ok, err := parseDotEnvLine(text)
 			if err != nil || !ok {
 				t.Fatalf(".env.example:%d: preset line %q does not parse: %v", i+1, text, err)
+			}
+			if strings.Contains(v, "#") {
+				t.Errorf(".env.example:%d: preset line %q: the value swallowed its note (docker compose reads it the same way); put the note on its own line", i+1, text)
 			}
 			if presets[current] == nil {
 				presets[current] = map[string]string{}

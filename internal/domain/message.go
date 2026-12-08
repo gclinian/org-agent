@@ -189,10 +189,36 @@ type TaskReport struct {
 	Outcomes []string `json:"outcomes,omitempty"`
 	// Notes are the agent's caveats, carried over from the approved draft.
 	Notes string `json:"notes,omitempty"`
+	// Changes says why each redone draft was redone, oldest first, so the
+	// assigner can see why the outcome differs from what they asked for
+	// (the assignee moved the meeting, or the approved slot was taken).
+	Changes []ReportChange `json:"changes,omitempty"`
 	// FailureReason is set when Status is FAILED.
 	FailureReason string    `json:"failure_reason,omitempty"`
 	Revisions     int       `json:"revisions"`
 	ClosedAt      time.Time `json:"closed_at"`
+}
+
+// ReportChange is one round of redrafting a closing report tells the
+// assigner about: why the draft of Revision was redone.
+type ReportChange struct {
+	// Revision is the draft revision that was sent back.
+	Revision int `json:"revision"`
+	// Note is the assignee's feedback, or the service's own notice when
+	// FromSystem is set (see FeedbackFromSystem).
+	Note       string `json:"note"`
+	FromSystem bool   `json:"from_system,omitempty"`
+}
+
+// ReportChangesHeading is the heading of a report's change log.
+const ReportChangesHeading = "修改紀錄"
+
+// Line renders the change as one line of the change log.
+func (c ReportChange) Line() string {
+	if c.FromSystem {
+		return fmt.Sprintf("第 %d 版（系統通知）：%s", c.Revision, c.Note)
+	}
+	return fmt.Sprintf("第 %d 版經承辦人退回：%s", c.Revision, c.Note)
 }
 
 // PlainText renders the report as text.
@@ -219,6 +245,12 @@ func (r TaskReport) PlainText() string {
 		b.WriteString("執行結果：\n")
 		for _, o := range r.Outcomes {
 			fmt.Fprintf(&b, "・%s\n", o)
+		}
+	}
+	if len(r.Changes) > 0 {
+		b.WriteString(ReportChangesHeading + "：\n")
+		for _, c := range r.Changes {
+			fmt.Fprintf(&b, "・%s\n", c.Line())
 		}
 	}
 	if r.Notes != "" {

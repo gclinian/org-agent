@@ -352,3 +352,194 @@ func TestSecondPendingFeedbackIsAnnounced(t *testing.T) {
 		t.Fatalf("task A feedback = %+v", fb)
 	}
 }
+
+// ---- thanks and acknowledgements are no feedback -------------------------------------
+
+// An assignee who answers the reject prompt with 「好的」 is asked for the
+// change again: nothing is redrafted, and the change they type next is the
+// feedback of the rejected revision.
+func TestCourtesyAfterRejectIsNotFeedback(t *testing.T) {
+	h := newHarness(t)
+	id := h.toApproval()
+	h.click(xiaoming, action(t, h.lastCard(xiaoming), domain.ActionReject))
+	advances := len(h.bus.history(ports.TopicTaskAdvance))
+
+	h.say(xiaoming, "好的")
+	got := h.task(id)
+	if got.Status != domain.StatusRevisionRequested || len(got.Feedback) != 0 {
+		t.Fatalf("task after 好的 = %s %+v", got.Status, got.Feedback)
+	}
+	if n := len(h.bus.history(ports.TopicTaskAdvance)); n != advances {
+		t.Fatalf("advances published = %d, want none", n-advances)
+	}
+	want := "好的。" + taskRef(*got) + "還在等您的修改意見，請直接輸入需要修改的地方，例如：「改成下週四早上」。"
+	if reply := h.lastText(xiaoming); reply != want {
+		t.Fatalf("reply = %q, want %q", reply, want)
+	}
+
+	h.say(xiaoming, demoFeedback)
+	got = h.task(id)
+	if got.Status != domain.StatusRevising || len(got.Feedback) != 1 || got.Feedback[0].Text != demoFeedback ||
+		got.Feedback[0].Revision != 1 {
+		t.Fatalf("task after the feedback = %s %+v", got.Status, got.Feedback)
+	}
+	mustContain(t, h.lastText(xiaoming), "收到您的修改意見")
+}
+
+func TestCourtesyOrFeedbackAfterReject(t *testing.T) {
+	for _, tc := range []struct {
+		text     string
+		explicit bool
+		feedback bool
+	}{
+		{text: "收到"},
+		{text: "OK"},
+		{text: "好，謝謝"},
+		{text: "了解👍"},
+		{text: "好的", explicit: true},
+		{text: "改成週四", feedback: true},
+		{text: "好，改成週四早上", feedback: true},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			h := newHarness(t)
+			id := h.toApproval()
+			h.click(xiaoming, action(t, h.lastCard(xiaoming), domain.ActionReject))
+			if tc.explicit {
+				h.sayAsFeedback(xiaoming, tc.text)
+			} else {
+				h.say(xiaoming, tc.text)
+			}
+			got := h.task(id)
+			if tc.feedback {
+				if got.Status != domain.StatusRevising || len(got.Feedback) != 1 || got.Feedback[0].Text != tc.text {
+					t.Fatalf("not taken as feedback: %s %+v", got.Status, got.Feedback)
+				}
+				return
+			}
+			if got.Status != domain.StatusRevisionRequested || len(got.Feedback) != 0 {
+				t.Fatalf("taken as feedback: %s %+v", got.Status, got.Feedback)
+			}
+			if reply := h.lastText(xiaoming); reply != msgFeedbackStillWanted(*got) {
+				t.Fatalf("reply = %q", reply)
+			}
+		})
+	}
+}
+
+// Within her feedback window a manager's 「謝謝」 is not her feedback
+// either, and it is not planned as an instruction.
+func TestManagerCourtesyInsideTheWindowIsNotFeedback(t *testing.T) {
+	h := newHarness(t)
+	card := meilingRejected(h)
+	h.clock.Advance(time.Minute)
+	h.say(demodata.MockMeiling, "謝謝")
+	got := h.task(card.TaskID)
+	if got.Status != domain.StatusRevisionRequested || len(got.Feedback) != 0 {
+		t.Fatalf("task = %s %+v", got.Status, got.Feedback)
+	}
+	if n := len(h.sup.planCalls()); n != 1 {
+		t.Fatalf("plan calls = %d, want only the boss's", n)
+	}
+	if reply := h.lastText(demodata.MockMeiling); reply != msgFeedbackStillWanted(*got) {
+		t.Fatalf("reply = %q", reply)
+	}
+}
+
+// ---- a reject with a comment after a plain reject -------------------------------------
+
+// A plain reject first, then a reject click on the same card that carries
+// the comment: the comment is the feedback of that revision.
+func TestRejectWithCommentAfterPlainReject(t *testing.T) {
+	h := newHarness(t)
+	id := h.toApproval()
+	card := h.lastCard(xiaoming)
+	h.click(xiaoming, action(t, card, domain.ActionReject))
+	if s := h.task(id).Status; s != domain.StatusRevisionRequested {
+		t.Fatalf("setup: %s", s)
+	}
+
+	courtesy := action(t, card, domain.ActionReject)
+	courtesy.Comment = "好的"
+	h.click(xiaoming, courtesy)
+	if got := h.task(id); got.Status != domain.StatusRevisionRequested || len(got.Feedback) != 0 {
+		t.Fatalf("a courtesy comment was taken: %s %+v", got.Status, got.Feedback)
+	}
+	mustContain(t, h.lastText(xiaoming), "已退回", "請直接輸入需要修改的地方")
+
+	withComment := action(t, card, domain.ActionReject)
+	withComment.Comment = demoFeedback
+	h.click(xiaoming, withComment)
+	got := h.task(id)
+	if got.Status != domain.StatusRevising || len(got.Feedback) != 1 || got.Feedback[0].Text != demoFeedback ||
+		got.Feedback[0].Revision != 1 {
+		t.Fatalf("task = %s %+v", got.Status, got.Feedback)
+	}
+	if reply := h.lastText(xiaoming); reply != msgRedrafting(*got) {
+		t.Fatalf("reply = %q", reply)
+	}
+	h.drain()
+	if got := h.task(id); got.Status != domain.StatusWaitingApproval || got.Revision != 2 {
+		t.Fatalf("after the redraft: %s r%d", got.Status, got.Revision)
+	}
+}
+
+// A courtesy comment on a card still waiting for approval counts as a
+// plain reject: the change is asked for, nothing is redrafted.
+func TestCourtesyCommentIsAPlainReject(t *testing.T) {
+	h := newHarness(t)
+	id := h.toApproval()
+	a := action(t, h.lastCard(xiaoming), domain.ActionReject)
+	a.Comment = "收到，謝謝"
+	h.click(xiaoming, a)
+	got := h.task(id)
+	if got.Status != domain.StatusRevisionRequested || len(got.Feedback) != 0 {
+		t.Fatalf("task = %s %+v", got.Status, got.Feedback)
+	}
+	if reply := h.lastText(xiaoming); reply != msgAskForFeedback(*got) {
+		t.Fatalf("reply = %q", reply)
+	}
+}
+
+// ---- the promise about the other waiting task ------------------------------------------
+
+// A manager who rejects a second card after the first one's feedback window
+// has passed is not told that her next message goes to the first: it would
+// be taken as a new instruction. She is told how to give that feedback.
+func TestManagerIsNotPromisedAnExpiredWindow(t *testing.T) {
+	h := newHarness(t)
+	h.sup.setPlan(dispatchTo(demodata.EmpMeiling))
+	h.dispatch()
+	h.drain()
+	cardA := h.lastCard(demodata.MockMeiling)
+	h.dispatch()
+	h.drain()
+	cardB := h.lastCard(demodata.MockMeiling)
+	if cardA.TaskID == cardB.TaskID {
+		t.Fatal("setup: one task")
+	}
+	h.click(demodata.MockMeiling, action(t, cardA, domain.ActionReject))
+	h.clock.Advance(DefaultFeedbackWindow + 10*time.Minute)
+	h.click(demodata.MockMeiling, action(t, cardB, domain.ActionReject))
+	taskA := *h.task(cardA.TaskID)
+	ask := h.lastText(demodata.MockMeiling)
+	if want := msgAskForFeedback(*h.task(cardB.TaskID)) + "\n\n" + msgFeedbackStillPending(taskA); ask != want {
+		t.Fatalf("reject B = %q, want %q", ask, want)
+	}
+
+	h.clock.Advance(time.Second)
+	h.say(demodata.MockMeiling, demoFeedback)
+	ack := h.lastText(demodata.MockMeiling)
+	if want := msgRedrafting(*h.task(cardB.TaskID)) + "\n\n" + msgFeedbackStillPending(taskA); ack != want {
+		t.Fatalf("ack = %q, want %q", ack, want)
+	}
+	if strings.Contains(ask+ack, "下一則訊息會當成它的修改意見") {
+		t.Fatal("promised the next message to the expired task")
+	}
+
+	// Inside the window the promise still holds.
+	h.click(demodata.MockMeiling, action(t, cardA, domain.ActionReject)) // restarts A's window
+	h.drain()
+	cardB2 := h.lastCard(demodata.MockMeiling)
+	h.click(demodata.MockMeiling, action(t, cardB2, domain.ActionReject))
+	mustContain(t, h.lastText(demodata.MockMeiling), "您的下一則訊息會當成它的修改意見", "收到這張的意見後會再請您提供")
+}

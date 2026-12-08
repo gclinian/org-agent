@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gclinian/org-agent/internal/domain"
 	"github.com/gclinian/org-agent/internal/ports"
@@ -470,6 +472,97 @@ func TestBuildReportWithoutDraft(t *testing.T) {
 	}
 	if rep.Summary != "" || rep.Sections != nil || rep.Meeting != nil {
 		t.Errorf("report = %+v", rep)
+	}
+}
+
+func TestBuildReportChangeLog(t *testing.T) {
+	long := strings.Repeat("請改", 70) // 140 runes
+	tests := []struct {
+		name     string
+		status   domain.TaskStatus
+		feedback []domain.Feedback
+		want     []domain.ReportChange
+	}{
+		{
+			name:     "assignee feedback",
+			status:   domain.StatusCompleted,
+			feedback: []domain.Feedback{{Revision: 1, Text: "  改成下週四早上 \n"}},
+			want:     []domain.ReportChange{{Revision: 1, Note: "改成下週四早上"}},
+		},
+		{
+			name:   "system notice",
+			status: domain.StatusCompleted,
+			feedback: []domain.Feedback{
+				{Revision: 1, Text: "改成下週四早上"},
+				{Revision: 2, Text: "原定時段已被占用", Source: domain.FeedbackFromSystem},
+			},
+			want: []domain.ReportChange{
+				{Revision: 1, Note: "改成下週四早上"},
+				{Revision: 2, Note: "原定時段已被占用", FromSystem: true},
+			},
+		},
+		{
+			name:     "empty text skipped",
+			status:   domain.StatusCompleted,
+			feedback: []domain.Feedback{{Revision: 1, Text: " \n\t "}, {Revision: 2, Text: "改到下午"}},
+			want:     []domain.ReportChange{{Revision: 2, Note: "改到下午"}},
+		},
+		{
+			name:   "keeps the last five",
+			status: domain.StatusFailed,
+			feedback: []domain.Feedback{
+				{Revision: 1, Text: "a"}, {Revision: 2, Text: "b"}, {Revision: 3, Text: "c"}, {Revision: 4, Text: "d"},
+				{Revision: 5, Text: "e"}, {Revision: 6, Text: "f"}, {Revision: 7, Text: "g"},
+			},
+			want: []domain.ReportChange{
+				{Revision: 3, Note: "c"}, {Revision: 4, Note: "d"}, {Revision: 5, Note: "e"},
+				{Revision: 6, Note: "f"}, {Revision: 7, Note: "g"},
+			},
+		},
+		{
+			name:     "multi-line text becomes one line",
+			status:   domain.StatusCompleted,
+			feedback: []domain.Feedback{{Revision: 1, Text: "改成週四\n\n  上午十點\t以後"}},
+			want:     []domain.ReportChange{{Revision: 1, Note: "改成週四 上午十點 以後"}},
+		},
+		{
+			name:     "long text clipped",
+			status:   domain.StatusCompleted,
+			feedback: []domain.Feedback{{Revision: 1, Text: long}},
+			want:     []domain.ReportChange{{Revision: 1, Note: string([]rune(long)[:119]) + "…"}},
+		},
+		{
+			name:     "text of exactly the limit kept whole",
+			status:   domain.StatusCompleted,
+			feedback: []domain.Feedback{{Revision: 1, Text: long[:len("請改")*60]}},
+			want:     []domain.ReportChange{{Revision: 1, Note: strings.Repeat("請改", 60)}},
+		},
+		{
+			name:   "no feedback",
+			status: domain.StatusCompleted,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			task := domain.Task{ID: "t1", Title: "x", Status: tt.status, Revision: len(tt.feedback), Feedback: tt.feedback}
+			rep, err := newTestSupervisor(t, newFakeLLM()).BuildReport(context.Background(),
+				ports.ReportInput{Task: task, Assigner: boss(), Assignee: team()[0], Now: testNow})
+			if err != nil {
+				t.Fatalf("BuildReport: %v", err)
+			}
+			if !slices.Equal(rep.Changes, tt.want) {
+				t.Errorf("changes = %+v, want %+v", rep.Changes, tt.want)
+			}
+			for _, c := range rep.Changes {
+				if n := utf8.RuneCountInString(c.Note); n > 120 {
+					t.Errorf("note has %d runes", n)
+				}
+			}
+			text := domain.ReportMessage(rep).PlainText()
+			if got := strings.Contains(text, domain.ReportChangesHeading); got != (len(tt.want) > 0) {
+				t.Errorf("rendered report (change log shown = %v):\n%s", got, text)
+			}
+		})
 	}
 }
 

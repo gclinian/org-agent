@@ -194,6 +194,10 @@ func (o *Orchestrator) answerEmptyText(ctx context.Context, r *replier, sender d
 // When text is taken as a new instruction the task keeps waiting and is
 // returned as pending, so the answer can remind the sender of it.
 //
+// Text that would be feedback but is only thanks or an acknowledgement
+// (domain.IsCourtesy: 「好的」 typed after the reject prompt) is not taken:
+// the task keeps waiting and the sender is asked for the change again.
+//
 // Text marked as explicit feedback while none of the sender's tasks waits
 // for feedback (typed in the box an outdated card's reject button opened)
 // is never taken as an instruction: the sender is told that nothing waits
@@ -229,6 +233,11 @@ func (o *Orchestrator) takeFeedback(ctx context.Context, r *replier, sender doma
 			return false, task, nil
 		}
 	}
+	if domain.IsCourtesy(text) {
+		r.log.Info("courtesy while feedback is awaited; asking for the change again", slog.String("task_id", task.ID))
+		r.text(ctx, msgFeedbackStillWanted(*task))
+		return true, nil, nil
+	}
 	updated, err := o.transition(ctx, ports.TaskTransition{
 		TaskID: task.ID,
 		From:   []domain.TaskStatus{domain.StatusRevisionRequested},
@@ -260,17 +269,28 @@ func (o *Orchestrator) takeFeedback(ctx context.Context, r *replier, sender doma
 
 // redraftingReply acknowledges feedback taken for task. When another of
 // the sender's tasks still waits for feedback, it adds that their next
-// message goes to that task. A failing lookup only costs the addition.
+// message goes to that task, or, when it would not (nextTextIsFeedback),
+// how to give that feedback. A failing lookup only costs the addition.
 func (o *Orchestrator) redraftingReply(ctx context.Context, log *slog.Logger, sender domain.Employee, task domain.Task) string {
 	next, err := o.tasks.LatestAwaitingFeedback(ctx, sender.ID)
 	switch {
 	case errors.Is(err, ports.ErrNotFound):
 	case err != nil:
 		log.Warn("cannot look up other tasks awaiting feedback", slog.Any("error", err))
+	case next.ID != task.ID && !o.nextTextIsFeedback(sender, *next):
+		return msgRedrafting(task) + "\n\n" + msgFeedbackStillPending(*next)
 	case next.ID != task.ID:
 		return msgRedraftingWithNext(task, *next)
 	}
 	return msgRedrafting(task)
+}
+
+// nextTextIsFeedback reports whether takeFeedback would take the sender's
+// next text (not marked as explicit feedback) as the feedback of waiting, a
+// task in REVISION_REQUESTED: always for a sender who cannot dispatch, and
+// for a dispatcher only within Config.FeedbackWindow of its rejection.
+func (o *Orchestrator) nextTextIsFeedback(sender domain.Employee, waiting domain.Task) bool {
+	return !sender.CanDispatch() || o.clock.Now().Sub(waiting.UpdatedAt) <= o.cfg.FeedbackWindow
 }
 
 // answerNoFeedbackAwaited answers feedback (explicit, or the empty fill-in)

@@ -415,9 +415,18 @@ type redactor struct {
 // (prefix…suffix); shorter ones are hidden completely.
 const minSecretLength = 12
 
+// minMaskedDatabasePassword is the length from which the DATABASE_URL
+// password is masked in preflight's messages.
+const minMaskedDatabasePassword = 8
+
 // newRedactor collects the secrets of cfg: the API keys, the LINE
 // credentials, the mock channel token and the passwords inside the
-// configured URLs.
+// configured URLs. The DATABASE_URL password is left out when it is short
+// or equals the URL's user or database name (the shipped
+// postgres://orgagent:orgagent@…/orgagent): masking such a common word would
+// also hide the user and database names the operator needs, and the
+// password itself is never printed (config.RedactURL; pgconn leaves it out
+// of its own errors).
 func newRedactor(cfg config.Config) redactor {
 	var r redactor
 	add := func(s string) {
@@ -430,11 +439,17 @@ func newRedactor(cfg config.Config) redactor {
 	add(cfg.LINE.ChannelAccessToken)
 	add(cfg.LINE.ChannelSecret)
 	add(cfg.Mock.Token)
-	for _, raw := range []string{cfg.LLM.BaseURL, cfg.LLM.STTBaseURL, cfg.Storage.DatabaseURL} {
+	for _, raw := range []string{cfg.LLM.BaseURL, cfg.LLM.STTBaseURL} {
 		if u, err := url.Parse(raw); err == nil && u.User != nil {
 			if pw, ok := u.User.Password(); ok {
 				add(pw)
 			}
+		}
+	}
+	if u, err := url.Parse(cfg.Storage.DatabaseURL); err == nil && u.User != nil {
+		if pw, ok := u.User.Password(); ok && utf8.RuneCountInString(pw) >= minMaskedDatabasePassword &&
+			pw != u.User.Username() && pw != strings.TrimPrefix(u.Path, "/") {
+			add(pw)
 		}
 	}
 	// Longer secrets first, so one that contains another is masked whole.

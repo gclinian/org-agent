@@ -107,6 +107,13 @@ func msgFeedbackEmpty(t domain.Task) string {
 	return fmt.Sprintf("沒有收到修改內容。%s正在等您的修改意見，請直接輸入需要修改的地方，例如：「改成下週四早上」。", taskRef(t))
 }
 
+// msgFeedbackStillWanted answers thanks or an acknowledgement (「好的」) sent
+// while t waits for the sender's feedback: it is not taken as feedback, and
+// the change is asked for again.
+func msgFeedbackStillWanted(t domain.Task) string {
+	return fmt.Sprintf("好的。%s還在等您的修改意見，請直接輸入需要修改的地方，例如：「改成下週四早上」。", taskRef(t))
+}
+
 // msgFeedbackStillPending reminds a supervisor, whose text was taken as a
 // new instruction, that one of their own tasks still waits for feedback.
 func msgFeedbackStillPending(t domain.Task) string {
@@ -249,16 +256,34 @@ func msgActionRejected(t domain.Task, problem string) string {
 // statedProblem is a tool's explanation of why an action cannot run, as a
 // statement of fact ending in 「。」: a closing request addressed to whoever
 // called the tool (「…，請改選其他時段。」) is dropped, because neither the
-// assignee nor the card is the one to act on it.
+// assignee nor the card is the one to act on it. Only a request outside
+// 「…」 quotes counts: a quoted meeting title such as 「部門週會，請準時出席」
+// is kept whole, with the rest of the sentence.
 func statedProblem(problem string) string {
 	problem = strings.TrimSpace(problem)
-	for _, sep := range []string{"，請", "。請", "；請"} {
-		if i := strings.LastIndex(problem, sep); i > 0 {
-			problem = problem[:i]
-			break
-		}
+	if i := requestClause(problem); i > 0 {
+		problem = problem[:i]
 	}
 	return sentence(problem)
+}
+
+// requestClause returns the byte offset of the last 「，請」, 「。請」 or
+// 「；請」 in s that is not inside 「…」 quotes, or -1.
+func requestClause(s string) int {
+	cut, depth := -1, 0
+	for i, r := range s {
+		switch r {
+		case '「':
+			depth++
+		case '」':
+			depth = max(depth-1, 0)
+		case '，', '。', '；':
+			if depth == 0 && strings.HasPrefix(s[i+utf8.RuneLen(r):], "請") {
+				cut = i
+			}
+		}
+	}
+	return cut
 }
 
 // msgReasonActionRejected is the failure reason when an approved action was

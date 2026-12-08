@@ -78,10 +78,19 @@ func (o *Orchestrator) approve(ctx context.Context, r *replier, sender domain.Em
 	return nil
 }
 
+// rejectWithFeedback handles a reject click that carries the feedback as a
+// comment. It is taken while the clicked revision waits for approval, and
+// also when the same revision already waits for feedback (a plain reject
+// came first). A comment that is only thanks or an acknowledgement
+// (domain.IsCourtesy) is no feedback: the click counts as a plain reject,
+// which asks for the change.
 func (o *Orchestrator) rejectWithFeedback(ctx context.Context, r *replier, sender domain.Employee, a domain.CardAction, comment string) error {
+	if domain.IsCourtesy(comment) {
+		return o.requestRevision(ctx, r, sender, a)
+	}
 	task, err := o.transition(ctx, ports.TaskTransition{
 		TaskID:         a.TaskID,
-		From:           []domain.TaskStatus{domain.StatusWaitingApproval},
+		From:           []domain.TaskStatus{domain.StatusWaitingApproval, domain.StatusRevisionRequested},
 		To:             domain.StatusRevising,
 		ExpectRevision: intPtr(a.Revision),
 		Patch: ports.TaskPatch{
@@ -115,21 +124,23 @@ func (o *Orchestrator) requestRevision(ctx context.Context, r *replier, sender d
 		Event:          statusEvent(sender.ID, map[string]any{"action": a.Type, "revision": a.Revision}),
 	})
 	if errors.Is(err, ports.ErrConflict) {
-		return o.reopenFeedback(ctx, r, a)
+		return o.reopenFeedback(ctx, r, sender, a)
 	}
 	if err != nil {
 		return err
 	}
 	r.log.Info("draft rejected; waiting for feedback", slog.Int("revision", a.Revision))
-	r.text(ctx, o.askForFeedback(ctx, r.log, *task))
+	r.text(ctx, o.askForFeedback(ctx, r.log, sender, *task))
 	return nil
 }
 
-// askForFeedback asks for the feedback of task, just rejected. When another
-// of the assignee's tasks also waits for feedback, it says that the next
-// message goes to this card and that the other one is asked for afterwards.
-// A failing lookup only costs that addition.
-func (o *Orchestrator) askForFeedback(ctx context.Context, log *slog.Logger, task domain.Task) string {
+// askForFeedback asks sender, the assignee, for the feedback of task, just
+// rejected. When another of their tasks also waits for feedback, it says
+// that the next message goes to this card and that the other one is asked
+// for afterwards, or, when their text would no longer be taken as the other
+// task's feedback (nextTextIsFeedback), how to give it. A failing lookup
+// only costs that addition.
+func (o *Orchestrator) askForFeedback(ctx context.Context, log *slog.Logger, sender domain.Employee, task domain.Task) string {
 	waiting, err := o.tasks.List(ctx, ports.TaskFilter{
 		AssigneeID: task.AssigneeID,
 		Statuses:   []domain.TaskStatus{domain.StatusRevisionRequested},
@@ -140,9 +151,13 @@ func (o *Orchestrator) askForFeedback(ctx context.Context, log *slog.Logger, tas
 		return msgAskForFeedback(task)
 	}
 	for _, other := range waiting {
-		if other.ID != task.ID {
-			return msgAskForFeedbackBefore(task, other)
+		if other.ID == task.ID {
+			continue
 		}
+		if !o.nextTextIsFeedback(sender, other) {
+			return msgAskForFeedback(task) + "\n\n" + msgFeedbackStillPending(other)
+		}
+		return msgAskForFeedbackBefore(task, other)
 	}
 	return msgAskForFeedback(task)
 }
@@ -152,7 +167,7 @@ func (o *Orchestrator) askForFeedback(ctx context.Context, log *slog.Logger, tas
 // applies to senders who can also dispatch) and asks for the feedback
 // again. This is how a supervisor whose window has passed can still give
 // feedback. Any other conflict is answered as a stale action.
-func (o *Orchestrator) reopenFeedback(ctx context.Context, r *replier, a domain.CardAction) error {
+func (o *Orchestrator) reopenFeedback(ctx context.Context, r *replier, sender domain.Employee, a domain.CardAction) error {
 	task, err := o.transition(ctx, ports.TaskTransition{
 		TaskID:         a.TaskID,
 		From:           []domain.TaskStatus{domain.StatusRevisionRequested},
@@ -166,7 +181,7 @@ func (o *Orchestrator) reopenFeedback(ctx context.Context, r *replier, a domain.
 		return err
 	}
 	r.log.Info("repeated reject; waiting for feedback again", slog.Int("revision", a.Revision))
-	r.text(ctx, o.askForFeedback(ctx, r.log, *task))
+	r.text(ctx, o.askForFeedback(ctx, r.log, sender, *task))
 	return nil
 }
 

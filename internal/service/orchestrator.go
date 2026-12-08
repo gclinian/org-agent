@@ -82,13 +82,17 @@ type Config struct {
 	// DeliveryTimeout bounds how long an approval card or a closing message
 	// is retried, measured from the first failure of the current run
 	// (Task.DeliveryFailedSince). Once it has passed AND the run counts at
-	// least MinDeliveryAttempts failures, an undeliverable card FAILS the
-	// task and undeliverable closing messages are abandoned.
+	// least MinDeliveryAttempts failed rounds, an undeliverable card FAILS
+	// the task and undeliverable closing messages are abandoned.
 	DeliveryTimeout time.Duration
-	// MinDeliveryAttempts is how many deliveries of the current run must
-	// have failed (Task.DeliveryFailures) before it is given up. Time alone
-	// is not enough: two isolated failures on either side of a downtime are
-	// not an outage of the recipient's channel.
+	// MinDeliveryAttempts is how many failed rounds the current run must
+	// count (Task.DeliveryFailures) before it is given up. A round is one
+	// task.advance message: its first delivery records a failure, the bus's
+	// quick redeliveries of the same message record none. A new round comes
+	// from the reconciler, which publishes again a task whose last recorded
+	// failure is at least ReconcileGrace old, so rounds are at least a grace
+	// apart. Time alone is not enough: two isolated rounds on either side of
+	// a downtime are not an outage of the recipient's channel.
 	MinDeliveryAttempts int
 	// FeedbackWindow is how long after a rejection the text of a sender who
 	// can also dispatch work is taken as revision feedback (unless it names
@@ -368,8 +372,13 @@ func (o *Orchestrator) publishIncoming(ctx context.Context, ev domain.IncomingEv
 	if err != nil {
 		return fmt.Errorf("encode event: %w", err)
 	}
-	key := ev.Channel.String() + ":" + ev.ExternalUserID
-	return o.bus.Publish(ctx, ports.TopicIncomingEvent, key, payload)
+	return o.bus.Publish(ctx, ports.TopicIncomingEvent, incomingKey(ev), payload)
+}
+
+// incomingKey is the ordering key of ev on TopicIncomingEvent: one lane per
+// sender, so one user's events stay in order.
+func incomingKey(ev domain.IncomingEvent) string {
+	return ev.Channel.String() + ":" + ev.ExternalUserID
 }
 
 // publishAdvance asks some worker to look at the task.
@@ -507,6 +516,10 @@ func (o *Orchestrator) markProcessed(ctx context.Context, ev domain.IncomingEven
 	}
 }
 
+// onAdvance handles one delivery of a TopicTaskAdvance message. A
+// redelivery (msg.Attempt > 1) is marked on the context, so a delivery that
+// fails again is not recorded as another failure: the bus's quick retries
+// of one message count as one failed round (see noteDeliveryFailure).
 func (o *Orchestrator) onAdvance(ctx context.Context, msg ports.BusMessage) error {
 	var p ports.TaskAdvancePayload
 	if err := json.Unmarshal(msg.Payload, &p); err != nil || p.TaskID == "" {
@@ -514,7 +527,19 @@ func (o *Orchestrator) onAdvance(ctx context.Context, msg ports.BusMessage) erro
 			slog.String("message_id", msg.ID), slog.Any("error", err))
 		return nil
 	}
+	if msg.Attempt > 1 {
+		ctx = context.WithValue(ctx, redeliveryKey{}, true)
+	}
 	return o.AdvanceTask(ctx, p.TaskID)
+}
+
+// redeliveryKey marks the context of a bus redelivery (onAdvance).
+type redeliveryKey struct{}
+
+// isRedelivery reports whether ctx belongs to a bus redelivery.
+func isRedelivery(ctx context.Context) bool {
+	marked, _ := ctx.Value(redeliveryKey{}).(bool)
+	return marked
 }
 
 // Reconcile recovers work whose bus message was lost. It publishes
@@ -522,10 +547,12 @@ func (o *Orchestrator) onAdvance(ctx context.Context, msg ports.BusMessage) erro
 // inbound events that were accepted but not processed within
 // Config.IncomingGrace of their last hand-out (abandoning those handed out
 // more than Config.MaxIncomingDeliveries times). It returns how many
-// messages were published and stops at the first publish failure. Inbound
-// events are not claimed in a pass whose task publishing failed, and claimed
-// events that could not be published are released, so a full bus does not
-// use up their deliveries.
+// messages were published, joined with what failed. Task publishing stops
+// at the first failure, and inbound events are not claimed in such a pass.
+// An inbound event whose sender's lane is full holds back only that
+// sender's later events, not the other senders'; any other publish failure
+// stops the pass (see reconcileEvents). Claimed events that could not be
+// published are released, so a full bus does not use up their deliveries.
 //
 // Every copy carries the number of its hand-out (InboxEntry.Deliveries). A
 // copy handed out again never makes an event handled twice: a worker drops a
@@ -549,9 +576,16 @@ func (o *Orchestrator) Reconcile(ctx context.Context) (int, error) {
 }
 
 // reconcileEvents re-publishes stale inbound events and returns how many it
-// published. When a publish fails, that event and every later one of the
-// claimed batch are released (none of them reached the bus, so they keep
-// their deliveries and are due again at once) and the pass stops.
+// published. Claimed events that do not reach the bus are released (they
+// keep their deliveries and are due again at once):
+//
+//   - when the sender's lane is full (ports.ErrBusFull), that event and every
+//     later one of the batch from the same sender (same ordering key: they
+//     must not overtake it) are released, and the pass goes on with the
+//     other senders' events, whose lanes may have room;
+//   - on any other publish failure (a closed bus, a cancelled context) that
+//     event and every later one of the batch are released and the pass
+//     stops.
 func (o *Orchestrator) reconcileEvents(ctx context.Context) (int, error) {
 	entries, err := o.inbox.ClaimStale(ctx, o.clock.Now(), o.cfg.IncomingGrace, o.cfg.ReconcileBatch)
 	if err != nil {
@@ -559,7 +593,11 @@ func (o *Orchestrator) reconcileEvents(ctx context.Context) (int, error) {
 	}
 	published := 0
 	var errs []error
+	full := map[string]bool{} // ordering keys whose lane was full in this pass
 	for i, e := range entries {
+		if full[incomingKey(e.Event)] {
+			continue // released with the event its lane refused
+		}
 		if e.Deliveries > o.cfg.MaxIncomingDeliveries {
 			if err := o.abandonEvent(ctx, e); err != nil {
 				errs = append(errs, err)
@@ -568,8 +606,25 @@ func (o *Orchestrator) reconcileEvents(ctx context.Context) (int, error) {
 		}
 		if err := o.publishIncoming(ctx, e.Event, e.Deliveries); err != nil {
 			errs = append(errs, fmt.Errorf("re-publish event %s: %w", e.Event.ID, err))
-			if err := o.releaseEvents(ctx, entries[i:]); err != nil {
+			laneFull := errors.Is(err, ports.ErrBusFull)
+			if laneFull {
+				full[incomingKey(e.Event)] = true
+			}
+			var unsent []ports.InboxEntry
+			for _, later := range entries[i:] {
+				if laneFull && incomingKey(later.Event) != incomingKey(e.Event) {
+					continue
+				}
+				if !laneFull && full[incomingKey(later.Event)] {
+					continue // already released
+				}
+				unsent = append(unsent, later)
+			}
+			if err := o.releaseEvents(ctx, unsent); err != nil {
 				errs = append(errs, err)
+			}
+			if laneFull {
+				continue
 			}
 			break
 		}

@@ -96,7 +96,7 @@ func TestDeriveTitleTrimsSeparatorAfterName(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("dispatches = %+v", got)
 	}
-	if got[1].AssigneeID != "emp-mh" || got[1].Title != "約宏遠電子下週二下午開會" {
+	if got[1].AssigneeID != "emp-mh" || got[1].Title != "宏遠電子會議安排" {
 		t.Errorf("美華's dispatch = %+v", got[1])
 	}
 	for _, in := range []string{"美華，整理年終客戶名單", "美華：整理年終客戶名單", "美華 、整理年終客戶名單", "請美華, 整理年終客戶名單"} {

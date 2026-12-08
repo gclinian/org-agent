@@ -221,9 +221,12 @@ var contactTitles = []string{
 
 // extractMeetingParty finds the other party of a meeting request that names
 // no quotation: the customer after 跟/與/和 and before the meeting words
-// (「約下週三下午跟宏遠電子開會」 gives 宏遠電子) and, when the brief names one,
-// the contact person after 的 (「跟宏遠電子的陳經理開會」 gives 陳經理).
-func extractMeetingParty(text string) (customer, contact string) {
+// (「約下週三下午跟宏遠電子開會」 gives 宏遠電子) or, failing that, directly
+// after 約 (「請小明約宏遠電子下週三下午開會」 gives 宏遠電子) and, when the
+// brief names one, the contact person after 的 (「跟宏遠電子的陳經理開會」
+// gives 陳經理). Colleagues are not customers: a name after 約 that is one of
+// notParties (the roster names and aliases the caller knows) is ignored.
+func extractMeetingParty(text string, notParties ...string) (customer, contact string) {
 	for _, marker := range meetingPartyMarkers {
 		for start := 0; ; {
 			i := strings.Index(text[start:], marker)
@@ -232,25 +235,76 @@ func extractMeetingParty(text string) (customer, contact string) {
 			}
 			i += start
 			start = i + len(marker)
-			rest := firstClause(text[start:])
-			if !mentionsMeeting(rest) {
-				continue
-			}
-			cut := len(rest)
-			for _, e := range meetingPartyEnds {
-				if k := strings.Index(rest, e); k >= 0 && k < cut {
-					cut = k
-				}
-			}
-			party := strings.TrimSpace(rest[:cut])
-			who := ""
-			if company, person, ok := strings.Cut(party, "的"); ok && isContactName(person) {
-				party, who = company, person
-			}
-			if c := cleanCustomer(party); c != "" && !slices.Contains(pronouns, c) {
+			if c, who := meetingPartyIn(text[start:]); c != "" {
 				return c, who
 			}
 		}
+	}
+	for start := 0; ; {
+		i := strings.Index(text[start:], "約")
+		if i < 0 {
+			break
+		}
+		i += start
+		start = i + len("約")
+		if partOfNotAppointment(text, i) {
+			continue
+		}
+		c, who := meetingPartyIn(text[start:])
+		if c == "" || timeOnly(c) || slices.ContainsFunc(appointmentFillers, func(f string) bool { return strings.HasPrefix(c, f) }) ||
+			slices.ContainsFunc(notParties, func(n string) bool {
+				n = strings.TrimSpace(n)
+				return n != "" && strings.Contains(strings.ToLower(c), strings.ToLower(n))
+			}) {
+			continue
+		}
+		return c, who
+	}
+	return "", ""
+}
+
+// appointmentFillers follow 約 without naming anyone: 「約個時間開會」,
+// 「約一下下週開會」.
+var appointmentFillers = []string{"個", "一下", "時間", "好"}
+
+// timeOnly reports whether s is a date written in Chinese numerals
+// (「十二月三日」), which the time words that end a party do not catch.
+func timeOnly(s string) bool {
+	return strings.Trim(s, "一二三四五六七八九十〇零兩月日號点點半年初底中旬") == ""
+}
+
+// partOfNotAppointment reports whether the 約 at byte offset i of text is part
+// of a word that is not about meeting someone (合約, 約定).
+func partOfNotAppointment(text string, i int) bool {
+	for _, w := range notAppointment {
+		k := strings.Index(w, "約")
+		if k <= i && strings.HasPrefix(text[i-k:], w) {
+			return true
+		}
+	}
+	return false
+}
+
+// meetingPartyIn reads the party at the start of rest, the text after a party
+// marker: the words before the time and meeting words of the same clause.
+func meetingPartyIn(rest string) (customer, contact string) {
+	rest = firstClause(rest)
+	if !mentionsMeeting(rest) {
+		return "", ""
+	}
+	cut := len(rest)
+	for _, e := range meetingPartyEnds {
+		if k := strings.Index(rest, e); k >= 0 && k < cut {
+			cut = k
+		}
+	}
+	party := strings.TrimSpace(rest[:cut])
+	who := ""
+	if company, person, ok := strings.Cut(party, "的"); ok && isContactName(person) {
+		party, who = company, person
+	}
+	if c := cleanCustomer(party); c != "" && !slices.Contains(pronouns, c) {
+		return c, who
 	}
 	return "", ""
 }

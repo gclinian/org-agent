@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -143,5 +144,71 @@ func TestVoiceFlagSaysNoSpeechToText(t *testing.T) {
 	}
 	if strings.Contains(voiceFlagHelp, "會走語音轉文字路徑") {
 		t.Errorf("-voice help still claims the speech-to-text path: %q", voiceFlagHelp)
+	}
+}
+
+func TestAppPortHint(t *testing.T) {
+	const want = "如果服務是用 docker compose 啟動的，對外的埠是 APP_PORT=18445：請加上 -url http://localhost:18445（或 make demo BASE_URL=http://localhost:18445）。"
+	for _, tc := range []struct{ base, appPort, want string }{
+		{"http://localhost:8080", "18445", want},
+		{"http://localhost:8080", " 18445 ", want},
+		{"http://localhost:8080", "", ""},
+		{"http://localhost:8080", "8080", ""},
+		{"http://localhost:18445", "18445", ""},
+		{"http://localhost", "80", ""},
+		{"http://localhost:8080", "abc", ""},
+		{"http://localhost:8080", "70000", ""},
+	} {
+		if got := appPortHint(tc.base, tc.appPort); got != tc.want {
+			t.Errorf("appPortHint(%q, %q) = %q, want %q", tc.base, tc.appPort, got, tc.want)
+		}
+	}
+}
+
+// refusedPort returns a local port nothing listens on.
+func refusedPort(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, _ := net.SplitHostPort(l.Addr().String())
+	l.Close()
+	return port
+}
+
+// TestRefusedDefaultURLMentionsAppPort: under docker compose the host port is
+// APP_PORT, so a refused default URL says where the service probably is; an
+// explicit -url or ORG_AGENT_URL, or an APP_PORT equal to the default's port,
+// keeps the plain error.
+func TestRefusedDefaultURLMentionsAppPort(t *testing.T) {
+	t.Chdir(t.TempDir())
+	unsetEnv(t, "MOCK_CHANNEL_TOKEN")
+	port := refusedPort(t)
+	hint := "對外的埠是 APP_PORT=18445"
+	for _, tc := range []struct {
+		name              string
+		args              []string
+		appPort, agentURL string
+		wantHint          bool
+	}{
+		{"default url, APP_PORT differs", []string{"outbox"}, "18445", "", true},
+		{"APP_PORT unset", []string{"outbox"}, "", "", false},
+		{"APP_PORT equals the default port", []string{"outbox"}, port, "", false},
+		{"explicit -url", []string{"-url", "http://127.0.0.1:" + port, "outbox"}, "18445", "", false},
+		{"ORG_AGENT_URL", []string{"outbox"}, "18445", "http://127.0.0.1:" + port, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HTTP_ADDR", "127.0.0.1:"+port)
+			t.Setenv("APP_PORT", tc.appPort)
+			t.Setenv("ORG_AGENT_URL", tc.agentURL)
+			err := run(context.Background(), tc.args, strings.NewReader(""), io.Discard)
+			if err == nil || !strings.Contains(err.Error(), "無法連線到") {
+				t.Fatalf("err = %v, want a connection error", err)
+			}
+			if got := strings.Contains(err.Error(), hint); got != tc.wantHint {
+				t.Errorf("err = %q, hint shown = %v, want %v", err, got, tc.wantHint)
+			}
+		})
 	}
 }

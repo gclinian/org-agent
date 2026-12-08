@@ -580,3 +580,60 @@ func TestFlexTruncatesLongNotes(t *testing.T) {
 		t.Fatal("truncated notes are not a prefix of the original")
 	}
 }
+
+// The report's change log is shown after the outcomes and before the notes,
+// one line per change; a report without changes has no such block.
+func TestReportFlexShowsChanges(t *testing.T) {
+	report := completedReport()
+	report.Changes = []domain.ReportChange{
+		{Revision: 1, Note: "改成下週四早上"},
+		{Revision: 2, Note: "原時段已被占用，請改選其他時段。", FromSystem: true},
+	}
+	b := BuildReportFlex(report)
+	texts := flexTexts(t, b)
+	outcome := indexOf(texts, report.Outcomes[0])
+	heading := indexOf(texts, domain.ReportChangesHeading)
+	first := indexOf(texts, report.Changes[0].Line())
+	second := indexOf(texts, report.Changes[1].Line())
+	notes := indexOf(texts, "備註")
+	if outcome < 0 || heading < 0 || first < 0 || second < 0 || notes < 0 {
+		t.Fatalf("missing content in %q", texts)
+	}
+	if !(outcome < heading && heading < first && first < second && second < notes) {
+		t.Fatalf("unexpected order: outcome %d, heading %d, changes %d/%d, notes %d", outcome, heading, first, second, notes)
+	}
+	if got := reparse(t, b); got.Body == nil {
+		t.Fatal("re-parsed report lost its body")
+	}
+	if texts := flexTexts(t, BuildReportFlex(completedReport())); indexOf(texts, domain.ReportChangesHeading) >= 0 {
+		t.Fatalf("a report without changes shows a change log: %q", texts)
+	}
+}
+
+// A report with the most changes it may carry, each as long as allowed,
+// stays within the bubble budget next to otherwise huge content.
+func TestReportFlexChangesRespectLimits(t *testing.T) {
+	card := hugeCard()
+	report := completedReport()
+	report.Summary = card.Summary
+	report.Sections = card.Sections
+	report.Notes = card.Notes
+	for range 30 {
+		report.Outcomes = append(report.Outcomes, card.Summary)
+	}
+	for i := range 5 {
+		report.Changes = append(report.Changes, domain.ReportChange{Revision: i + 1, Note: strings.Repeat("改", 120), FromSystem: i%2 == 1})
+	}
+	b := BuildReportFlex(report)
+	data, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) > maxFlexBytes {
+		t.Fatalf("report JSON is %d bytes, budget %d", len(data), maxFlexBytes)
+	}
+	reparse(t, b)
+	if texts := flexTexts(t, b); indexOf(texts, domain.ReportChangesHeading) < 0 {
+		t.Fatalf("change log dropped: %q", texts)
+	}
+}

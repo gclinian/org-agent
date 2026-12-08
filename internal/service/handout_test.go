@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -646,5 +647,98 @@ func TestEventIDWithInvalidUTF8IsHandledOnce(t *testing.T) {
 	}
 	if key := h.bossTasks()[0].DedupKey; !strings.HasPrefix(key, "mock:evt--1:") {
 		t.Fatalf("dedup key = %q", key)
+	}
+}
+
+// ---- a full lane ----------------------------------------------------------------------
+
+// laneFullBus refuses incoming-event publishes for one ordering key while
+// full is set (that lane has no room) and accepts everything else.
+type laneFullBus struct {
+	*fakeBus
+	fullKey string
+	full    atomic.Bool
+}
+
+func (b *laneFullBus) Publish(ctx context.Context, topic, key string, payload []byte) error {
+	if topic == ports.TopicIncomingEvent && key == b.fullKey && b.full.Load() {
+		return ports.ErrBusFull
+	}
+	return b.fakeBus.Publish(ctx, topic, key, payload)
+}
+
+// One sender's lane is full. Another sender's stale event is still handed
+// out in the same pass, and the refused event keeps its delivery count.
+func TestFullLaneDoesNotHoldBackOtherSenders(t *testing.T) {
+	h := newHarness(t)
+	bus := &laneFullBus{fakeBus: newFakeBus(), fullKey: "mock:" + boss}
+	bus.full.Store(true)
+	o, err := New(Config{}, Deps{
+		Tasks: h.store.Tasks, Employees: h.store.Employees, Inbox: h.store.Inbox, Conversations: h.store.Conversations,
+		Channels: h.channels, Bus: bus, Supervisor: h.sup, Employee: h.agent, Tools: h.tools,
+		Clock: h.clock, Logger: slog.New(slog.DiscardHandler),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The boss's two events are accepted first; their copies cannot be queued.
+	for _, text := range []string{demoRequest, "請小明約宏遠電子下週三下午開會"} {
+		if err := o.Accept(h.ctx, h.textEvent(boss, text)); err != nil {
+			t.Fatal(err)
+		}
+		h.clock.Advance(time.Second)
+	}
+	// A staff member's event is queued, but the copy is lost.
+	if err := o.Accept(h.ctx, h.textEvent(xiaoming, "你好")); err != nil {
+		t.Fatal(err)
+	}
+	bus.clearQueue()
+	queued := len(bus.history(ports.TopicIncomingEvent)) // the lost copy
+
+	h.clock.Advance(DefaultIncomingGrace + time.Second)
+	n, err := o.Reconcile(h.ctx)
+	if n != 1 || !errors.Is(err, ports.ErrBusFull) {
+		t.Fatalf("pass with the boss's lane full: n=%d err=%v", n, err)
+	}
+	copies := bus.history(ports.TopicIncomingEvent)[queued:]
+	var p ports.IncomingEventPayload
+	if len(copies) != 1 || json.Unmarshal(copies[0].Payload, &p) != nil ||
+		p.Event.ExternalUserID != xiaoming || p.Delivery != 2 {
+		t.Fatalf("handed out = %d copies, first %+v", len(copies), p)
+	}
+
+	// The refused events kept their deliveries and their order.
+	bus.full.Store(false)
+	if n, err := o.Reconcile(h.ctx); n != 2 || err != nil {
+		t.Fatalf("pass with room: n=%d err=%v", n, err)
+	}
+	copies = bus.history(ports.TopicIncomingEvent)[queued+1:]
+	for i, want := range []string{demoRequest, "請小明約宏遠電子下週三下午開會"} {
+		var p ports.IncomingEventPayload
+		if err := json.Unmarshal(copies[i].Payload, &p); err != nil || p.Event.Text != want || p.Delivery != 2 {
+			t.Fatalf("copy %d = %+v (%v), want %q at delivery 2", i, p, err, want)
+		}
+	}
+}
+
+// Any other publish failure stops the pass and releases the rest.
+func TestClosedBusStopsTheEventPass(t *testing.T) {
+	h := newHarness(t)
+	h.accept(h.textEvent(boss, demoRequest))
+	h.accept(h.textEvent(xiaoming, "你好"))
+	h.bus.clearQueue()
+	h.clock.Advance(DefaultIncomingGrace + time.Second)
+	h.bus.failNext(1, ports.ErrBusClosed)
+	if n, err := h.o.Reconcile(h.ctx); n != 0 || !errors.Is(err, ports.ErrBusClosed) {
+		t.Fatalf("pass on a closed bus: n=%d err=%v", n, err)
+	}
+	if n, err := h.o.Reconcile(h.ctx); n != 2 || err != nil {
+		t.Fatalf("next pass: n=%d err=%v", n, err)
+	}
+	for _, m := range h.bus.history(ports.TopicIncomingEvent)[2:] {
+		var p ports.IncomingEventPayload
+		if err := json.Unmarshal(m.Payload, &p); err != nil || p.Delivery != 2 {
+			t.Fatalf("copy = %+v (%v), want delivery 2", p, err)
+		}
 	}
 }

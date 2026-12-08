@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gclinian/org-agent/internal/domain"
 	"github.com/gclinian/org-agent/internal/ports"
@@ -357,8 +358,41 @@ func (s *Supervisor) BuildReport(ctx context.Context, in ports.ReportInput) (dom
 	if completed {
 		report.Meeting = bookedMeeting(t, loc)
 	}
+	report.Changes = reportChanges(t.Feedback)
 	s.log.DebugContext(ctx, "task report built", "task_id", t.ID, "status", t.Status)
 	return report, nil
+}
+
+// maxReportChanges and maxReportChangeRunes bound a report's change log, so
+// a task sent back many times, or with a long reason, keeps the report short.
+const (
+	maxReportChanges     = 5
+	maxReportChangeRunes = 120
+)
+
+// reportChanges turns the task's feedback into the report's change log,
+// oldest first: each entry is one line, entries without text are skipped and
+// only the latest maxReportChanges are kept.
+func reportChanges(feedback []domain.Feedback) []domain.ReportChange {
+	var out []domain.ReportChange
+	for _, f := range feedback {
+		note := strings.Join(strings.Fields(f.Text), " ")
+		if note == "" {
+			continue
+		}
+		if utf8.RuneCountInString(note) > maxReportChangeRunes {
+			note = truncateRunes(note, maxReportChangeRunes-1)
+		}
+		out = append(out, domain.ReportChange{
+			Revision:   f.Revision,
+			Note:       note,
+			FromSystem: f.FromSystem(),
+		})
+	}
+	if len(out) > maxReportChanges {
+		out = out[len(out)-maxReportChanges:]
+	}
+	return out
 }
 
 // bookedMeeting returns the meeting the create-meeting action wrote, as the

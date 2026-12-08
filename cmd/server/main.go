@@ -52,8 +52,11 @@ func main() {
 
 func run() int {
 	// Convenience for `go run`: containers get their environment injected.
+	// A .env that cannot be read as a whole is fatal, as it is for docker
+	// compose: starting with half of the configuration only hides the cause.
 	if _, err := config.LoadDotEnv(".env"); err != nil {
-		fmt.Fprintln(os.Stderr, "warning:", err)
+		fmt.Fprintln(os.Stderr, "invalid .env file:", err)
+		return 2
 	}
 	cfg, err := config.Load()
 	if err != nil {

@@ -160,6 +160,7 @@ func reportBubble(report domain.TaskReport, l flexLimits) *mapi.FlexBubble {
 	main = append(main, sectionBlocks(report.Sections, l)...)
 	main = appendIf(main, meetingBlock("已排定會議", report.Meeting, l))
 	main = appendIf(main, listBlock("執行結果", report.Outcomes, "✓", colorReportGreen, l))
+	main = appendIf(main, changesBlock(report.Changes, l))
 	main = appendIf(main, notesBlock(report.Notes, l))
 
 	return &mapi.FlexBubble{
@@ -447,6 +448,17 @@ func slotsBlock(title string, slots []domain.TimeSlot, l flexLimits) *mapi.FlexB
 		items = append(items, domain.FormatTimeRange(s.Start, s.End))
 	}
 	return listBlock(title, items, "○", colorMeetingHeader, l)
+}
+
+// changesBlock lists why each redone draft was redone, one bullet row per
+// change in the colours of the revision-note callout, clipped like any other
+// list. It returns nil when there is no change.
+func changesBlock(changes []domain.ReportChange, l flexLimits) *mapi.FlexBox {
+	lines := make([]string, 0, len(changes))
+	for _, c := range changes {
+		lines = append(lines, c.Line())
+	}
+	return listBlock(domain.ReportChangesHeading, lines, "●", colorAmberTitle, l)
 }
 
 // notesBlock renders the agent's caveats as secondary text: a small muted

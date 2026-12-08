@@ -18,8 +18,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -97,6 +99,28 @@ func defaultURL() string {
 	return "http://localhost:8080"
 }
 
+// appPortHint is added to a refused connection to the default URL base: under
+// docker compose the host port is APP_PORT, which mockcli does not use on its
+// own (HTTP_ADDR is the port inside the container). It is empty when
+// APP_PORT is unset, not a port, or the port base already uses.
+func appPortHint(base, appPort string) string {
+	port, err := strconv.Atoi(strings.TrimSpace(appPort))
+	if err != nil || port < 1 || port > 65535 {
+		return ""
+	}
+	if u, err := url.Parse(base); err == nil {
+		basePort := u.Port()
+		if basePort == "" && u.Scheme == "http" {
+			basePort = "80"
+		}
+		if basePort == strconv.Itoa(port) {
+			return ""
+		}
+	}
+	target := fmt.Sprintf("http://localhost:%d", port)
+	return fmt.Sprintf("如果服務是用 docker compose 啟動的，對外的埠是 APP_PORT=%d：請加上 -url %s（或 make demo BASE_URL=%s）。", port, target, target)
+}
+
 func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) error {
 	loadDotEnv(".env", os.Stderr)
 	global := flag.NewFlagSet("mockcli", flag.ContinueOnError)
@@ -112,6 +136,11 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) 
 		return nil
 	}
 	c := newClient(*baseURL, *token)
+	urlGiven := envOr("ORG_AGENT_URL", "") != ""
+	global.Visit(func(f *flag.Flag) { urlGiven = urlGiven || f.Name == "url" })
+	if !urlGiven {
+		c.refusedHint = appPortHint(c.base, envOr("APP_PORT", ""))
+	}
 	cmd, rest := global.Arg(0), global.Args()[1:]
 
 	switch cmd {

@@ -62,6 +62,10 @@ test-integration: ## 以真實 PostgreSQL 16 重跑全部測試（自動啟動�
 	TEST_DATABASE_URL='$(TEST_DATABASE_URL)' go test -race -count=1 ./... ; status=$$? ; \
 	docker rm -f org-agent-test-pg >/dev/null ; exit $$status
 
+.PHONY: test-dotenv-parity
+test-dotenv-parity: ## 用本機的 docker compose 對照 .env 讀法（確認 make run 與 docker compose 讀到的值相同）
+	ORG_AGENT_COMPOSE_PARITY=1 go test -count=1 -run TestDotEnvAgainstDockerCompose -v ./internal/config/
+
 .PHONY: cover
 cover: ## 產生覆蓋率報告 coverage.html
 	go test -race -count=1 -coverprofile=coverage.out ./...
@@ -76,7 +80,11 @@ docker-build: ## 建置映像檔
 .PHONY: up
 up: ## docker compose up --build（背景執行）
 	docker compose up --build -d
-	@echo "→ $(or $(BASE_URL),http://localhost:8080)/readyz"
+	@# 對外的埠由 APP_PORT 決定（環境變數優先，其次是 .env，預設 8080）。
+	@port="$${APP_PORT:-$$(sed -n 's/^[[:space:]]*\(export[[:space:]]\+\)\?APP_PORT[[:space:]]*[=:][[:space:]]*\([0-9]\+\).*/\2/p' .env 2>/dev/null | tail -1)}"; \
+	port="$${port:-8080}"; \
+	echo "→ http://localhost:$$port/readyz"; \
+	if [ "$$port" != "8080" ]; then echo "  APP_PORT=$$port：make demo / make chat-* 請加上 BASE_URL=http://localhost:$$port"; fi
 
 .PHONY: down
 down: ## 停止並移除容器（保留資料）

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gclinian/org-agent/internal/domain"
 	"github.com/gclinian/org-agent/internal/ports"
 )
 
@@ -109,13 +110,25 @@ func TestBrainSupervisorAsksWhoOnlyForWork(t *testing.T) {
 	}
 }
 
+// The supervisor recognises courtesy by the domain's one word list: 「明白」
+// is an acknowledgement, punctuation alone is not.
+func TestBrainSupervisorUsesTheDomainCourtesyList(t *testing.T) {
+	for text, courtesy := range map[string]bool{"明白": true, "明白，謝謝": true, "，": false} {
+		resp, got := superviseTurns(t, officeRoster, text)
+		isReply := strings.HasPrefix(resp.Message.Content, "好的！") || strings.HasPrefix(resp.Message.Content, "不客氣！")
+		if len(got) != 0 || isReply != courtesy {
+			t.Errorf("%q: dispatches = %+v reply = %q, courtesy reply want %v", text, got, resp.Message.Content, courtesy)
+		}
+	}
+}
+
 func TestIsCourtesyAndLooksLikeWork(t *testing.T) {
 	for text, want := range map[string]bool{
 		"謝謝": true, "好，謝謝！": true, "OK": true, "收到～": true, "辛苦了": true, "": false,
-		"謝謝，請小明查報價": false, "好，改成下週四": false, "取消明天的會議": false,
+		"謝謝，請小明查報價": false, "好，改成下週四": false, "取消明天的會議": false, "，": false, "！？": false,
 	} {
-		if got := isCourtesy(text); got != want {
-			t.Errorf("isCourtesy(%q) = %v, want %v", text, got, want)
+		if got := domain.IsCourtesy(text); got != want {
+			t.Errorf("domain.IsCourtesy(%q) = %v, want %v", text, got, want)
 		}
 	}
 	for text, want := range map[string]bool{

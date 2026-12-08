@@ -467,7 +467,8 @@ func TestTokenlessMockChannelOffLoopbackIsWarned(t *testing.T) {
 		{"localhost:8080", "", "", false},
 		{":8080", "a-long-enough-mock-token", "", false},
 		// docker compose: the container listens on every interface, and the
-		// host publishes the port where APP_BIND says.
+		// host publishes the port where APP_BIND says (compose passes it in
+		// as ORG_AGENT_PUBLISHED_BIND).
 		{":8080", "", "127.0.0.1", false},
 		{":8080", "", "::1", false},
 		{":8080", "", "0.0.0.0", true},

@@ -249,3 +249,45 @@ func TestFeedbackSource(t *testing.T) {
 		t.Fatal("system feedback not recognised")
 	}
 }
+
+func TestIsCourtesy(t *testing.T) {
+	for _, text := range []string{
+		"好的", "好", "OK", "ok 收到", "收到！", "好，謝謝", "了解👍", "謝謝你，辛苦了～", "嗯嗯", "Thanks!", "您好", "好的好的。", "👍️",
+	} {
+		if !IsCourtesy(text) {
+			t.Errorf("IsCourtesy(%q) = false, want true", text)
+		}
+	}
+	for _, text := range []string{
+		"", "   ", "改成下週四早上", "好，改成週四早上", "OK，但請加上宏遠電子", "不好", "好像不太對", "謝謝，另外也查一下上季的報價",
+		"對方說要改期", "收到報價了嗎", "！！", "？",
+	} {
+		if IsCourtesy(text) {
+			t.Errorf("IsCourtesy(%q) = true, want false", text)
+		}
+	}
+}
+
+func TestReportShowsWhyDraftsWereRedone(t *testing.T) {
+	r := TaskReport{
+		TaskID: "task-1", Title: "大安科技報價檢討", Status: StatusCompleted, Assignee: "王小明",
+		Summary: "已查到報價並排定會議。",
+		Changes: []ReportChange{
+			{Revision: 1, Note: "改成下週四早上"},
+			{Revision: 2, Note: "核准後執行時發現原方案無法執行：時段已被佔用。", FromSystem: true},
+		},
+		Notes: "下週四上午已無空檔。",
+	}
+	text := r.PlainText()
+	for _, want := range []string{
+		"修改紀錄：\n・第 1 版經承辦人退回：改成下週四早上\n・第 2 版（系統通知）：核准後執行時發現原方案無法執行：時段已被佔用。\n備註：",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("report text lacks %q:\n%s", want, text)
+		}
+	}
+	r.Changes = nil
+	if strings.Contains(r.PlainText(), ReportChangesHeading) {
+		t.Errorf("report without changes shows the change log:\n%s", r.PlainText())
+	}
+}

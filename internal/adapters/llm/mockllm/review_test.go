@@ -52,7 +52,7 @@ func TestBrainSupervisorSplitsInstructionsPerAssignee(t *testing.T) {
 	if xm.AssigneeID != "emp-xm" || xm.Instructions != "叫小明查大安科技上季報價" || xm.Title != "大安科技報價查詢" {
 		t.Errorf("小明's dispatch = %+v", xm)
 	}
-	if mh.AssigneeID != "emp-mh" || mh.Instructions != "再叫美華約宏遠電子下週二下午開會。" || mh.Title != "約宏遠電子下週二下午開會" {
+	if mh.AssigneeID != "emp-mh" || mh.Instructions != "再叫美華約宏遠電子下週二下午開會。" || mh.Title != "宏遠電子會議安排" {
 		t.Errorf("美華's dispatch = %+v", mh)
 	}
 	if strings.Contains(mh.Instructions, "大安") || strings.Contains(xm.Instructions, "宏遠") {

@@ -446,7 +446,7 @@ func (b *Brain) compose(conv conversation, system string, now time.Time) ports.S
 	if slots != nil {
 		meetingCustomer, contact := customer, ""
 		if meetingCustomer == "" {
-			meetingCustomer, contact = extractMeetingParty(conv.brief)
+			meetingCustomer, contact = extractMeetingParty(conv.brief, append([]string{assignee.Name}, assignee.Aliases...)...)
 		}
 		title := meetingTitle(meetingCustomer, quotes != nil, conv.brief)
 		te := asked

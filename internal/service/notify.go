@@ -76,11 +76,12 @@ func reportKey(t *domain.Task) string { return t.ID + ":report" }
 func noticeKey(t *domain.Task) string { return t.ID + ":closing-notice" }
 
 // deliverCard sends the approval card of the task's current revision to the
-// assignee. A failure is recorded and returned, and the card stays marked
-// undelivered, so the redelivery (or the reconciler) sends it again; once
-// deliveries have failed for Config.DeliveryTimeout and at least
-// Config.MinDeliveryAttempts times, the task FAILS instead and the assigner
-// is told through the closing report. An assignee nobody
+// assignee. A failure is returned, and the card stays marked undelivered,
+// so the redelivery (or the reconciler) sends it again; it is recorded once
+// per bus message (see noteDeliveryFailure). Once deliveries have failed
+// for Config.DeliveryTimeout and in at least Config.MinDeliveryAttempts
+// rounds, the task FAILS instead and the assigner is told through the
+// closing report. An assignee nobody
 // can reach is treated the same way, not failed at once: their account may
 // be bound in the meantime.
 func (o *Orchestrator) deliverCard(ctx context.Context, task *domain.Task) error {
@@ -141,10 +142,21 @@ func (o *Orchestrator) cardUndelivered(ctx context.Context, task *domain.Task, a
 // noteDeliveryFailure records a failed delivery made for task (in its
 // status and revision) and reports whether the current run of failures is
 // to be given up: it has lasted at least Config.DeliveryTimeout AND counts
-// at least Config.MinDeliveryAttempts failures. A wrapped ports.ErrConflict
-// means the task has moved on since: nothing was recorded and the failed
-// delivery is moot.
+// at least Config.MinDeliveryAttempts failed rounds. A wrapped
+// ports.ErrConflict means the task has moved on since: nothing was recorded
+// and the failed delivery is moot.
+//
+// A failure is recorded at most once per bus message: on a redelivery
+// (isRedelivery) nothing is recorded and the run is reported as not given
+// up, so the caller returns the delivery error and the bus keeps retrying.
+// A redelivery never needs to give up: had the run been long enough, the
+// message's first delivery would have given it up.
 func (o *Orchestrator) noteDeliveryFailure(ctx context.Context, task *domain.Task) (*domain.Task, bool, error) {
+	if isRedelivery(ctx) {
+		o.log.Debug("delivery failed again on a bus redelivery; not counted",
+			slog.String("task_id", task.ID), slog.String("status", string(task.Status)))
+		return task, false, nil
+	}
 	now := o.clock.Now()
 	t, err := o.tasks.RecordDeliveryFailure(ctx, task.ID, task.Status, task.Revision, now)
 	if err != nil {
@@ -248,8 +260,9 @@ const closureHold = 2 * time.Minute
 // Each delivery is tracked on its own. The report is sent only while
 // ReportDeliveredAt is unset and is marked delivered right after it went
 // out, so retrying a failing notice never re-sends it. A failed delivery is
-// recorded and returned for a retry until the run of failures is given up
-// (see Config.DeliveryTimeout and Config.MinDeliveryAttempts); then the
+// returned for a retry, and recorded once per bus message (see
+// noteDeliveryFailure), until the run of failures is given up: it lasted
+// Config.DeliveryTimeout and counts Config.MinDeliveryAttempts rounds. Then the
 // outstanding messages are abandoned (an audit entry says what did not
 // reach whom). A notice to an assignee no channel reaches is abandoned at
 // once. In every case ClosureNotifiedAt is set at the end, so nothing more

@@ -265,7 +265,9 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if _, err := config.LoadDotEnv(".env"); err != nil {
-		fmt.Fprintln(stderr, "warning:", err)
+		printResult(stdout, fail("設定", ".env 的格式有誤，伺服器與 docker compose 都無法使用這個檔案：\n"+err.Error(),
+			"修正訊息指出的那一行（每行一個 KEY=VALUE；值裡有 $、\\ 或引號時請用單引號包起來）"))
+		return 1
 	}
 	cfg, err := config.Load()
 	if err != nil {

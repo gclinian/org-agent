@@ -39,7 +39,8 @@ services:
       HTTP_ADDR: ":8080"
       # Tells the app which host interface the port below is published on, so
       # it can warn when an unprotected mock channel is reachable from outside.
-      APP_BIND: ${APP_BIND:-127.0.0.1}
+      # Set here only (never in .env): it must describe the "ports" entry below.
+      ORG_AGENT_PUBLISHED_BIND: ${APP_BIND:-127.0.0.1}
     depends_on:
       postgres:
         condition: service_healthy

@@ -54,11 +54,11 @@ var errAudioTooLarge = errors.New("audio exceeds size limit")
 // Because of that delay, a text a user types right after a voice message
 // would otherwise overtake it (LINE sends the two as separate, concurrent
 // webhooks). A request therefore returns only after every earlier request of
-// the same user that carried a voice message has been handed to the core,
-// waiting at most the voice timeout plus a margin (see orderGate). The gate
-// is per process: with several replicas behind a load balancer the two
-// webhooks can reach different replicas and the order is then not
-// guaranteed.
+// the same user that carried a voice message, or was queued behind one, has
+// been handed to the core, waiting at most the voice timeout plus a margin
+// (see orderGate). The gate is per process: with several replicas behind a
+// load balancer the two webhooks can reach different replicas and the order
+// is then not guaranteed.
 func (a *Adapter) ParseWebhook(r *http.Request) ([]domain.IncomingEvent, error) {
 	signature := r.Header.Get(SignatureHeader)
 	if signature == "" {
@@ -85,8 +85,9 @@ func (a *Adapter) ParseWebhook(r *http.Request) ([]domain.IncomingEvent, error) 
 	}
 
 	// Keep this request behind the same users' earlier voice-carrying
-	// requests (see orderGate). If conversion panics the ticket is released
-	// at once, so later requests are not held for nothing.
+	// requests and the requests queued behind them (see orderGate). If
+	// conversion panics the ticket is released at once, so later requests
+	// are not held for nothing.
 	entered := time.Now()
 	users, voiceUsers := orderUsers(cb.Events)
 	earlier, ticket := a.order.join(users, voiceUsers)

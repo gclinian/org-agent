@@ -93,6 +93,10 @@ func TestBrainEmployeeMeetingOnlyRequestNamesTheCustomer(t *testing.T) {
 		{"請小明下週三下午跟宏遠電子的陳經理開會", "宏遠電子會議", []string{"王小明", "陳經理（宏遠電子）"}},
 		{"請小明下週三下午與聯合工業討論交期", "聯合工業討論會議", []string{"王小明"}},
 		{"請小明下週三下午跟他們開會", "會議", []string{"王小明"}},
+		{"請小明約宏遠電子下週三下午開會", "宏遠電子會議", []string{"王小明"}},
+		{"叫小華約宏遠電子下週三下午開會", "宏遠電子會議", []string{"王小明"}},
+		{"請小明約下週三下午開會", "會議", []string{"王小明"}},
+		{"請小明約小明下週三下午開會", "會議", []string{"王小明"}},
 	} {
 		t.Run(tc.brief, func(t *testing.T) {
 			b := quietBrain()
@@ -113,6 +117,34 @@ func TestBrainEmployeeMeetingOnlyRequestNamesTheCustomer(t *testing.T) {
 	}
 }
 
+// A colleague after 約 is not the customer.
+func TestExtractMeetingPartySkipsColleagues(t *testing.T) {
+	for _, in := range []string{"請小明約小華下週三下午開會", "請小明約王小華下週開會"} {
+		if c, p := extractMeetingParty(in, "陳小華", "小華"); c != "" || p != "" {
+			t.Errorf("extractMeetingParty(%q) = %q, %q; want no party", in, c, p)
+		}
+	}
+	if c, _ := extractMeetingParty("請小明約宏遠電子下週開會", "王小明", "小明"); c != "宏遠電子" {
+		t.Errorf("customer = %q, want 宏遠電子", c)
+	}
+}
+
+func TestDeriveTitleNamesTheCustomerAfterYue(t *testing.T) {
+	for in, want := range map[string]string{
+		"請小明約宏遠電子下週三下午開會": "宏遠電子會議安排",
+		"請小明約宏遠電子下週開會":    "宏遠電子會議安排",
+		"請小明約宏遠電子明天開會":    "宏遠電子會議安排",
+		"請小明約宏遠電子1/2開會":   "宏遠電子會議安排",
+		"約下週三下午跟聯合精密開會":   "聯合精密會議安排",
+		"請小明約美華下週三下午開會":   "約美華下週三下午開會",
+		"請小明約下週三下午開會":     "約下週三下午開會",
+	} {
+		if got := deriveTitle(in, findMentions(in, demoRoster)); got != want {
+			t.Errorf("deriveTitle(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestExtractMeetingParty(t *testing.T) {
 	for in, want := range map[string][2]string{
 		"約下週三下午跟宏遠電子開會":     {"宏遠電子", ""},
@@ -122,6 +154,18 @@ func TestExtractMeetingParty(t *testing.T) {
 		"順便約下週三下午跟他們開檢討會":   {"", ""},
 		"請美華和王小明一起整理年終客戶名單": {"", ""},
 		"跟大安科技開會，另外和美華整理名單": {"大安科技", ""},
+		"請小明約宏遠電子下週三下午開會":   {"宏遠電子", ""},
+		"請小明約宏遠電子下週開會":      {"宏遠電子", ""},
+		"請小明約宏遠電子明天開會":      {"宏遠電子", ""},
+		"請小明約宏遠電子1/2開會":     {"宏遠電子", ""},
+		"叫小華約宏遠電子下週三下午開會":   {"宏遠電子", ""},
+		"請小明約宏遠電子的陳經理下週開會":  {"宏遠電子", "陳經理"},
+		"請小明約下週三下午開會":       {"", ""},
+		"請小明約十二月三日開會":       {"", ""},
+		"請小明約個時間開會":         {"", ""},
+		"請小明約一下下週開會":        {"", ""},
+		"請小明約他們下週開會":        {"", ""},
+		"簽約後請小明安排開會":        {"", ""},
 	} {
 		if c, p := extractMeetingParty(in); c != want[0] || p != want[1] {
 			t.Errorf("extractMeetingParty(%q) = %q, %q; want %q, %q", in, c, p, want[0], want[1])

@@ -41,10 +41,13 @@ type Config struct {
 	Env      string
 	HTTPAddr string
 	// PublishedBind is the host interface a container runtime publishes the
-	// HTTP port on (APP_BIND; docker compose passes it into the container).
-	// Empty when the service does not run behind a published port or the
-	// interface is unknown. It only informs a startup warning: inside a
-	// container HTTP_ADDR is ":8080" whatever the host exposes.
+	// HTTP port on. docker-compose.yml passes it into the container as
+	// ORG_AGENT_PUBLISHED_BIND, taken from the APP_BIND it publishes the
+	// port on; it is not a setting for .env, where it would claim something
+	// about a port nobody publishes. Empty when the service does not run
+	// behind a published port or the interface is unknown. It only informs a
+	// startup warning: inside a container HTTP_ADDR is ":8080" whatever the
+	// host exposes.
 	PublishedBind   string
 	LogLevel        slog.Level
 	LogFormat       string // "json" or "text"
@@ -242,7 +245,7 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 	cfg := Config{
 		Env:             env,
 		HTTPAddr:        r.str("HTTP_ADDR", ":8080"),
-		PublishedBind:   r.str("APP_BIND", ""),
+		PublishedBind:   r.str("ORG_AGENT_PUBLISHED_BIND", ""),
 		LogLevel:        r.level("LOG_LEVEL", slog.LevelInfo),
 		LogFormat:       strings.ToLower(r.str("LOG_FORMAT", "json")),
 		Location:        r.location("APP_TIMEZONE", "Asia/Taipei"),
@@ -333,7 +336,7 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 			r.fail("STT_MODEL", "%s", problem)
 		}
 		if e := cfg.LLM.ReasoningEffort; e != "" && !slices.Contains(reasoningEfforts, e) {
-			r.fail("LLM_REASONING_EFFORT", "must be empty or one of %s", strings.Join(reasoningEfforts, ", "))
+			r.fail("LLM_REASONING_EFFORT", "must be empty or one of %s, got %q", strings.Join(reasoningEfforts, ", "), e)
 		}
 		if cfg.LLM.STTBaseURL != "" {
 			if u, err := url.Parse(cfg.LLM.STTBaseURL); err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
@@ -387,15 +390,33 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 type reader struct {
 	lookup func(string) (string, bool)
 	errs   []error
+	// commented are the keys already reported by raw as comment-like.
+	commented map[string]bool
 }
 
 func (r *reader) fail(key, format string, args ...any) {
 	r.errs = append(r.errs, fmt.Errorf("  %s %s", key, fmt.Sprintf(format, args...)))
 }
 
+// raw returns the trimmed value of key and whether it is set to something.
+//
+// A value that starts with "#" is refused: no setting takes such a value,
+// and it is what "KEY=   # note" in a .env becomes under Docker Compose (the
+// note is the value), where the line looks empty to whoever wrote it. The
+// value itself is not quoted in the error; it may be a secret.
 func (r *reader) raw(key string) (string, bool) {
 	v, ok := r.lookup(key)
 	v = strings.TrimSpace(v)
+	if ok && strings.HasPrefix(v, "#") {
+		if !r.commented[key] {
+			if r.commented == nil {
+				r.commented = map[string]bool{}
+			}
+			r.commented[key] = true
+			r.fail(key, `starts with "#": a note after an empty value became the value (docker compose reads "KEY=  # note" that way); leave the value empty and put the note on its own line`)
+		}
+		return "", false
+	}
 	return v, ok && v != ""
 }
 

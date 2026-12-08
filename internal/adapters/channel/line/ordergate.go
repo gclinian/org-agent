@@ -3,6 +3,7 @@ package line
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -10,7 +11,7 @@ import (
 )
 
 const (
-	// orderSettleDelay is how long a voice-carrying request keeps holding
+	// orderSettleDelay is how long a request with a ticket keeps holding
 	// its user's later requests after ParseWebhook returned when the request
 	// context gives no sign of the hand-off to the core: it was already done
 	// at the return (the platform hung up; transcription is detached from
@@ -18,15 +19,15 @@ const (
 	// returned events within this time.
 	orderSettleDelay = 250 * time.Millisecond
 	// orderWaitMargin is added to the voice timeout to bound how long a
-	// request waits for an earlier voice-carrying request of the same user,
-	// and bounds how long a voice-carrying request keeps holding after its
-	// return while its request context is still live.
+	// request waits for the earlier tickets of the same user, and bounds how
+	// long a request with a ticket keeps holding after its return while its
+	// request context is still live.
 	orderWaitMargin = 5 * time.Second
 )
 
-// orderTicket stands for one webhook request that carries a voice message.
-// done is closed once the request's events have been handed to the core (or
-// the request gave up).
+// orderTicket stands for one webhook request that carries a voice message or
+// is queued behind one (see orderGate.join). done is closed once the
+// request's events have been handed to the core (or the request gave up).
 type orderTicket struct {
 	users []string
 	done  chan struct{}
@@ -34,18 +35,26 @@ type orderTicket struct {
 }
 
 // orderGate keeps each LINE user's webhook requests in the order they
-// entered ParseWebhook, as far as voice messages are concerned.
+// entered ParseWebhook while a voice message of that user is in flight.
 //
 // LINE delivers a user's messages as separate, concurrent webhook requests.
 // A voice message is transcribed inside ParseWebhook, which takes seconds,
 // while a text message is parsed at once, so without the gate a text typed
 // right after a voice message would reach the core first. A request that
 // carries a voice message takes a ticket in the queue of every user whose
-// voice it carries; a later request of such a user returns from ParseWebhook
-// only once every earlier ticket of that user is released, i.e. once the
-// earlier request has been handed to the core. Transcription itself is not
-// serialised, requests without voice hold nobody, and a user with no voice
-// message in flight has an empty queue and waits for nothing.
+// voice it carries, and a request queued behind a ticket takes one too in
+// that user's queue; a later request of such a user returns from
+// ParseWebhook only once every earlier ticket of that user is released, i.e.
+// once the earlier requests have been handed to the core. Several texts typed
+// during one transcription are thus handed over one by one, in order, not all
+// at once. Transcription itself is not serialised, and a user with no voice
+// message in flight has an empty queue: a text-only request then takes no
+// ticket and waits for nothing.
+//
+// The gate works per request because ParseWebhook returns the events of one
+// request together: a webhook that carries events of several users waits for
+// the earlier tickets of all of them, so another user's text in the same
+// batch is held while the first user's earlier voice message is transcribed.
 //
 // The gate lives in this process only. With several replicas behind a load
 // balancer the two webhooks may reach different replicas, and the order is
@@ -69,9 +78,12 @@ func newOrderGate(log *slog.Logger) *orderGate {
 }
 
 // join enters a request into the queues of users (every one-to-one sender in
-// the request) and returns the earlier voice tickets it must wait for. When
-// voiceUsers is not empty the request takes a ticket of its own in those
-// users' queues; release or handOff must then be called with it.
+// the request) and returns the earlier tickets it must wait for. The request
+// takes a ticket of its own in the queue of every user whose voice it
+// carries (voiceUsers) and of every other user in users whose queue is not
+// empty, so that requests queued behind the same voice message are handed
+// over one after the other; release or handOff must then be called with it.
+// A request with no voice whose users all have empty queues gets no ticket.
 func (g *orderGate) join(users, voiceUsers []string) (earlier []*orderTicket, mine *orderTicket) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -84,9 +96,15 @@ func (g *orderGate) join(users, voiceUsers []string) (earlier []*orderTicket, mi
 			}
 		}
 	}
-	if len(voiceUsers) > 0 {
-		mine = &orderTicket{users: voiceUsers, done: make(chan struct{})}
-		for _, u := range voiceUsers {
+	hold := append([]string(nil), voiceUsers...)
+	for _, u := range users {
+		if len(g.queues[u]) > 0 && !slices.Contains(hold, u) {
+			hold = append(hold, u)
+		}
+	}
+	if len(hold) > 0 {
+		mine = &orderTicket{users: hold, done: make(chan struct{})}
+		for _, u := range hold {
 			g.queues[u] = append(g.queues[u], mine)
 		}
 	}

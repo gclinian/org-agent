@@ -547,3 +547,56 @@ func TestActionRejectedTextsStateTheProblemOnly(t *testing.T) {
 		t.Errorf("statedProblem = %q", got)
 	}
 }
+
+// A quoted meeting title that contains 「，請」 is part of the fact, not a
+// request to the caller: only a request outside the quotes is dropped.
+func TestStatedProblemKeepsQuotedTitles(t *testing.T) {
+	quoted := "會議時段 12/17（四）10:00–11:00 與行事曆上的「部門週會，請準時出席」12/17（四）09:30–10:30 時間重疊，無法建立會議。"
+	if got := statedProblem(quoted); got != quoted {
+		t.Errorf("statedProblem cut inside the title: %q", got)
+	}
+	withRequest := "與行事曆上的「部門週會，請準時出席」時間重疊，無法建立會議，請改選其他時段。"
+	if got, want := statedProblem(withRequest), "與行事曆上的「部門週會，請準時出席」時間重疊，無法建立會議。"; got != want {
+		t.Errorf("statedProblem = %q, want %q", got, want)
+	}
+}
+
+// ---- bus redeliveries ------------------------------------------------------------------
+
+// A failed delivery is recorded once per bus message: the first delivery of
+// a task.advance message records it, the bus's redeliveries of the same
+// message do not, although they still fail (and so keep being retried).
+func TestBusRedeliveryIsNotAnotherDeliveryFailure(t *testing.T) {
+	h := newHarness(t)
+	f := h.flaky()
+	f.setFail(xiaoming, -1)
+	id := h.dispatch()
+	if errs := h.drainErrs(); len(errs) != 1 || !errors.Is(errs[0], errTest) {
+		t.Fatalf("drain errors = %v", errs)
+	}
+	if n := h.task(id).DeliveryFailures; n != 1 {
+		t.Fatalf("failures after attempt 1 = %d", n)
+	}
+	payload, err := json.Marshal(ports.TaskAdvancePayload{TaskID: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	advance := func(attempt int) error {
+		return h.o.onAdvance(h.ctx, ports.BusMessage{
+			ID: "advance", Topic: ports.TopicTaskAdvance, Key: id, Payload: payload, Attempt: attempt,
+		})
+	}
+	if err := advance(3); !errors.Is(err, errTest) {
+		t.Fatalf("attempt 3 = %v, want the delivery error for a retry", err)
+	}
+	got := h.task(id)
+	if got.DeliveryFailures != 1 || got.Status != domain.StatusWaitingApproval || got.CardDeliveredRevision != 0 {
+		t.Fatalf("after attempt 3: failures %d status %s card r%d", got.DeliveryFailures, got.Status, got.CardDeliveredRevision)
+	}
+	if err := advance(1); !errors.Is(err, errTest) {
+		t.Fatalf("attempt 1 of a new message = %v", err)
+	}
+	if n := h.task(id).DeliveryFailures; n != 2 {
+		t.Fatalf("failures after a new message = %d, want 2", n)
+	}
+}

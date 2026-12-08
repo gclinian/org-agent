@@ -2,6 +2,9 @@ package preflight
 
 import (
 	"context"
+	"encoding/binary"
+	"io"
+	"net"
 	"net/url"
 	"os"
 	"strings"
@@ -61,6 +64,121 @@ func TestUnreachableDatabaseFails(t *testing.T) {
 	}})
 	if len(rs) != 1 || rs[0].Status != Fail || !strings.Contains(hintsText(rs[0]), "DATABASE_URL") {
 		t.Fatalf("results = %+v", rs)
+	}
+}
+
+// fakePasswordServer is a PostgreSQL server that asks every client for a
+// cleartext password and then refuses it, as a server does for a wrong
+// password. It returns the server's host:port.
+func fakePasswordServer(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	msg := func(typ byte, body []byte) []byte {
+		out := []byte{typ, 0, 0, 0, 0}
+		binary.BigEndian.PutUint32(out[1:], uint32(len(body)+4))
+		return append(out, body...)
+	}
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				var size [4]byte
+				if _, err := io.ReadFull(conn, size[:]); err != nil {
+					return
+				}
+				if _, err := io.ReadFull(conn, make([]byte, binary.BigEndian.Uint32(size[:])-4)); err != nil {
+					return
+				}
+				if _, err := conn.Write(msg('R', []byte{0, 0, 0, 3})); err != nil { // AuthenticationCleartextPassword
+					return
+				}
+				var head [5]byte
+				if _, err := io.ReadFull(conn, head[:]); err != nil {
+					return
+				}
+				if _, err := io.ReadFull(conn, make([]byte, binary.BigEndian.Uint32(head[1:])-4)); err != nil {
+					return
+				}
+				fields := "SFATAL\x00VFATAL\x00C28P01\x00Mpassword authentication failed for user \"orgagent\"\x00\x00"
+				_, _ = conn.Write(msg('E', []byte(fields)))
+			}()
+		}
+	}()
+	return l.Addr().String()
+}
+
+// TestDatabaseErrorsNeverShowThePassword: pgconn leaves the password out of
+// its errors, so preflight need not mask a short DATABASE_URL password: the
+// raw (unredacted) storage result of a refused password and of an
+// unreachable host never contains it.
+func TestDatabaseErrorsNeverShowThePassword(t *testing.T) {
+	const password = "Zk4-qW8-pX2r"
+	unreachable := func() string {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := l.Addr().String()
+		l.Close()
+		return addr
+	}()
+	for name, host := range map[string]string{"wrong password": fakePasswordServer(t), "unreachable host": unreachable} {
+		t.Run(name, func(t *testing.T) {
+			rs := inspectStorage(context.Background(), config.Config{Storage: config.StorageConfig{
+				Driver:         config.StoragePostgres,
+				DatabaseURL:    "postgres://orgagent:" + password + "@" + host + "/orgagent?sslmode=disable&connect_timeout=1",
+				ConnectTimeout: time.Second,
+			}})
+			if len(rs) != 1 || rs[0].Status != Fail {
+				t.Fatalf("results = %+v", rs)
+			}
+			text := rs[0].Detail + "\n" + hintsText(rs[0])
+			if strings.Contains(text, password) || strings.Contains(text, password[:6]) {
+				t.Errorf("the result shows the password:\n%s", text)
+			}
+			if name == "wrong password" && !strings.Contains(text, "FATAL: password auth") {
+				t.Errorf("the result does not say the password was refused:\n%s", text)
+			}
+		})
+	}
+}
+
+// TestDatabaseUserAndNameStayReadable: with the shipped DATABASE_URL, whose
+// password equals its user and database name, preflight's database messages
+// keep user=orgagent database=orgagent; a distinct long password is still
+// masked wherever it appears, and a short one is not treated as a secret.
+func TestDatabaseUserAndNameStayReadable(t *testing.T) {
+	const detail = "無法連線到 PostgreSQL：failed to connect to `user=orgagent database=orgagent`: 127.0.0.1:5432"
+	run := func(databaseURL, extra string) string {
+		cfg := config.Config{Storage: config.StorageConfig{Driver: config.StoragePostgres, DatabaseURL: databaseURL}}
+		return newRedactor(cfg).result(Result{Title: "資料庫", Status: Fail, Detail: detail + extra}).Detail
+	}
+	for _, u := range []string{
+		"postgres://orgagent:orgagent@localhost:5432/orgagent?sslmode=disable",
+		"postgres://app:orgagent@localhost:5432/orgagent",
+		"postgres://orgagent:orgagent@localhost:5432/other",
+		"postgres://app:pw12345@localhost:5432/orgagent",
+	} {
+		if got := run(u, ""); got != detail {
+			t.Errorf("%s: detail = %q, want it unchanged", u, got)
+		}
+	}
+	const long = "Zk4-qW8-pX2r"
+	got := run("postgres://orgagent:"+long+"@localhost:5432/orgagent", " password "+long+" again "+long)
+	if strings.Contains(got, long) || !strings.Contains(got, "user=orgagent database=orgagent") || strings.Count(got, maskSecret(long)) != 2 {
+		t.Errorf("detail = %q, want the password masked twice and the names readable", got)
+	}
+	if got := run("postgres://orgagent:Pw345678@localhost:5432/orgagent", " Pw345678"); strings.Contains(got, "Pw345678") {
+		t.Errorf("an 8-character password is not masked: %q", got)
 	}
 }
 

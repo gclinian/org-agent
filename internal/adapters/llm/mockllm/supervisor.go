@@ -71,7 +71,7 @@ func (b *Brain) supervise(req ports.ChatRequest, system string) (domain.ChatMess
 			return dispatchAnswer(original, mentions, roster)
 		case len(mentions) == 0 && isCancellation(text):
 			return assistantText(cancelledReply), nil
-		case len(mentions) == 0 && originalBare && !isProgressQuestion(text) && !isCourtesy(text):
+		case len(mentions) == 0 && originalBare && !isProgressQuestion(text) && !domain.IsCourtesy(text):
 			// "What should 小明 do?" answered with the work.
 			return dispatchWork(text, named)
 		}
@@ -85,7 +85,7 @@ func (b *Brain) supervise(req ports.ChatRequest, system string) (domain.ChatMess
 	assignees := addressees(text, mentions)
 	if len(assignees) == 0 {
 		switch {
-		case isCourtesy(text):
+		case domain.IsCourtesy(text):
 			return assistantText(courtesyReply(text)), nil
 		case looksLikeWork(text):
 			return assistantText(unknownAssigneeReply(roster)), nil
@@ -421,7 +421,12 @@ func deriveTitle(text string, mentions []mention) string {
 	case meeting && customer != "":
 		return customer + meetingKind(text) + "安排"
 	case meeting:
-		if party, _ := extractMeetingParty(text); party != "" {
+		var colleagues []string
+		for _, m := range mentions {
+			colleagues = append(colleagues, m.said, m.entry.Name)
+			colleagues = append(colleagues, m.entry.Aliases...)
+		}
+		if party, _ := extractMeetingParty(text, colleagues...); party != "" {
 			return party + meetingKind(text) + "安排"
 		}
 	}
@@ -598,26 +603,6 @@ func hasAnyPrefix(s string, words []string) bool {
 		}
 	}
 	return false
-}
-
-// courtesyWords are whole messages of thanks, acknowledgement or greeting.
-var courtesyWords = []string{
-	"麻煩你了", "麻煩了", "辛苦你了", "辛苦了", "辛苦", "謝謝你", "謝謝您", "謝謝", "感謝", "多謝", "謝啦", "謝了", "3q", "thanks", "thank you", "thx",
-	"不客氣", "沒問題", "知道了", "了解", "瞭解", "收到", "好的", "好喔", "好哦", "好啊", "好滴", "好", "ok", "okay", "讚", "太好了", "很好",
-	"嗯嗯", "嗯", "對", "是的", "你好", "您好", "哈囉", "嗨", "hi", "hello", "早安", "午安", "晚安", "👍", "🙏",
-}
-
-// isCourtesy reports whether text is only courtesy or chit-chat such as
-// 「好，謝謝」, 「OK 收到」 or 「辛苦了！」.
-func isCourtesy(text string) bool {
-	t := strings.ToLower(text)
-	for _, w := range courtesyWords {
-		t = strings.ReplaceAll(t, w, " ")
-	}
-	t = strings.TrimFunc(t, func(r rune) bool {
-		return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) || r == '～' || r == '~'
-	})
-	return t == "" && strings.TrimSpace(text) != ""
 }
 
 // workKeywords mark a work request even when nobody is named.

@@ -634,11 +634,11 @@ func newChannels(cfg config.Config, model ports.LLMProvider, employees ports.Emp
 				log.Info("mock channel is enabled without MOCK_CHANNEL_TOKEN; the server listens on loopback only, so only this machine can use it",
 					slog.String("http_addr", cfg.HTTPAddr))
 			case loopbackHost(cfg.PublishedBind):
-				log.Info("mock channel is enabled without MOCK_CHANNEL_TOKEN; the port is published on loopback only (APP_BIND), so only this machine can use it",
-					slog.String("http_addr", cfg.HTTPAddr), slog.String("app_bind", cfg.PublishedBind))
+				log.Info("mock channel is enabled without MOCK_CHANNEL_TOKEN; docker compose publishes the port on loopback only (APP_BIND), so only this machine can use it",
+					slog.String("http_addr", cfg.HTTPAddr), slog.String("published_bind", cfg.PublishedBind))
 			default:
 				log.Warn("mock channel is enabled without MOCK_CHANNEL_TOKEN and HTTP_ADDR is not a loopback address: anyone who can reach the port can act as any employee; listen on loopback (HTTP_ADDR=127.0.0.1:8080), publish the port on loopback only (docker compose does unless APP_BIND says otherwise), or set MOCK_CHANNEL_TOKEN",
-					slog.String("http_addr", cfg.HTTPAddr), slog.String("app_bind", cfg.PublishedBind))
+					slog.String("http_addr", cfg.HTTPAddr), slog.String("published_bind", cfg.PublishedBind))
 			}
 		}
 	}
@@ -663,8 +663,8 @@ func loopbackAddr(addr string) bool {
 }
 
 // loopbackHost reports whether host is "localhost" or a loopback IP. It is
-// also how APP_BIND (the interface docker compose publishes the port on) is
-// judged; an empty host is not loopback.
+// also how config.Config.PublishedBind (the interface docker compose
+// publishes the port on) is judged; an empty host is not loopback.
 func loopbackHost(host string) bool {
 	if strings.EqualFold(host, "localhost") {
 		return true
