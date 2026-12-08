@@ -120,9 +120,10 @@ const (
 	STTModeOff            = "off"
 )
 
-// validListenAddr reports whether addr is a listen address of the form
-// host:port or :port with a numeric port.
-func validListenAddr(addr string) bool {
+// ValidListenAddr reports whether addr is a listen address of the form
+// host:port or :port with a numeric port. mockcli uses the same rule to
+// decide whether it can take the server's port from HTTP_ADDR.
+func ValidListenAddr(addr string) bool {
 	_, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return false
@@ -316,7 +317,7 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 	if cfg.LogFormat != "json" && cfg.LogFormat != "text" {
 		r.fail("LOG_FORMAT", `must be "json" or "text"`)
 	}
-	if !validListenAddr(cfg.HTTPAddr) {
+	if !ValidListenAddr(cfg.HTTPAddr) {
 		r.fail("HTTP_ADDR", `must be host:port or :port with a port number, such as "127.0.0.1:8080" or ":8080"`)
 	}
 

@@ -88,13 +88,17 @@ func envOr(key, def string) string {
 }
 
 // defaultURL is ORG_AGENT_URL, else the local server on HTTP_ADDR's port,
-// else http://localhost:8080.
+// else http://localhost:8080. An HTTP_ADDR the server would refuse
+// (config.ValidListenAddr) is not used: `make run-offline` falls back to
+// port 8080 for it as well.
 func defaultURL() string {
 	if v := envOr("ORG_AGENT_URL", ""); v != "" {
 		return v
 	}
-	if _, port, err := net.SplitHostPort(envOr("HTTP_ADDR", "")); err == nil && port != "" {
-		return "http://localhost:" + port
+	if addr := envOr("HTTP_ADDR", ""); config.ValidListenAddr(addr) {
+		if _, port, err := net.SplitHostPort(addr); err == nil {
+			return "http://localhost:" + port
+		}
 	}
 	return "http://localhost:8080"
 }

@@ -85,6 +85,28 @@ func TestRealEnvironmentWinsOverDotEnv(t *testing.T) {
 	}
 }
 
+// TestDefaultURLFollowsTheServersAddressRule: the port of HTTP_ADDR is used
+// only when the server would accept the address; otherwise both fall back to
+// port 8080 (make run-offline drops an address it cannot use).
+func TestDefaultURLFollowsTheServersAddressRule(t *testing.T) {
+	unsetEnv(t, "ORG_AGENT_URL")
+	for addr, want := range map[string]string{
+		":9123":          "http://localhost:9123",
+		"127.0.0.1:9124": "http://localhost:9124",
+		"[::1]:9125":     "http://localhost:9125",
+		"":               "http://localhost:8080",
+		"18080":          "http://localhost:8080",
+		":99999":         "http://localhost:8080",
+		"127.0.0.1:http": "http://localhost:8080",
+		"localhost":      "http://localhost:8080",
+	} {
+		t.Setenv("HTTP_ADDR", addr)
+		if got := defaultURL(); got != want {
+			t.Errorf("HTTP_ADDR=%q: defaultURL() = %q, want %q", addr, got, want)
+		}
+	}
+}
+
 // TestMalformedDotEnvOnlyWarns: a broken .env must not stop the CLI.
 func TestMalformedDotEnvOnlyWarns(t *testing.T) {
 	dir := t.TempDir()

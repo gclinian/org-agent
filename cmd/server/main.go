@@ -61,10 +61,16 @@ const dotEnvModeVar = "ORG_AGENT_DOTENV"
 // sets HTTP_ADDR.
 const offlineAddr = "127.0.0.1:8080"
 
-// offlineKept are the .env settings the optional mode tries to keep when it
-// drops the rest of the file: mockcli reads the same two from the same file,
-// so client and server still agree on the address and the token.
-var offlineKept = []string{"HTTP_ADDR", "MOCK_CHANNEL_TOKEN"}
+// offlineKeeps are the .env settings the optional mode tries to keep when it
+// drops the rest of the file, in the order tried: mockcli reads the same two
+// from the same file, so client and server agree on the address and the
+// token for as long as these can be kept.
+var offlineKeeps = [][]string{
+	{"HTTP_ADDR", "MOCK_CHANNEL_TOKEN"},
+	{"HTTP_ADDR"},
+	{"MOCK_CHANNEL_TOKEN"},
+	nil,
+}
 
 // loadConfig applies the .env at path to the process environment (a
 // convenience for `go run`: containers get their environment injected) and
@@ -98,11 +104,11 @@ func loadConfig(path string, stderr io.Writer) (config.Config, bool) {
 //   - a .env that cannot be read is skipped as a whole with a warning, which
 //     is also what mockcli does with such a file;
 //   - a .env that reads but makes the configuration invalid is dropped with
-//     a warning: first everything except offlineKept, and when the
-//     configuration is still not valid, those two as well. mockcli falls
-//     back to the default address for an HTTP_ADDR it cannot use, and a
-//     server without a token accepts whatever token the client sends, so
-//     the two still agree;
+//     a warning that says what was kept and where the server listens. The
+//     combinations in offlineKeeps are tried in turn and the first that
+//     gives a valid configuration wins;
+//   - dropping a token the file set is only accepted when the server then
+//     listens on loopback: the mock channel can act as any employee;
 //   - a configuration that is not valid without the file either is fatal:
 //     the cause is on the command line or in the environment, and the error
 //     is printed without blaming the file;
@@ -125,18 +131,21 @@ func loadOfflineConfig(path string, stderr io.Writer) (config.Config, bool) {
 		return cfg, true
 	}
 	if len(added) > 0 {
-		for _, keep := range [][]string{offlineKept, nil} {
+		for _, keep := range offlineKeeps {
 			drop := slices.DeleteFunc(slices.Clone(added), func(name string) bool { return slices.Contains(keep, name) })
 			retry, retryErr := config.LoadFrom(offlineLookup(drop))
 			if retryErr != nil {
 				continue
 			}
-			kept := "except " + strings.Join(keep, " and ")
-			if keep == nil {
-				kept = strings.Join(offlineKept, " and ") + " included"
+			if slices.Contains(drop, "MOCK_CHANNEL_TOKEN") && !loopbackAddr(retry.HTTPAddr) {
+				continue
 			}
-			fmt.Fprintf(stderr, "warning: the settings of the .env file are dropped, %s (%s=optional), because they are not valid:\n%v\n",
-				kept, dotEnvModeVar, err)
+			kept := "nothing"
+			if names := slices.DeleteFunc(slices.Clone(keep), func(name string) bool { return !slices.Contains(added, name) }); len(names) > 0 {
+				kept = strings.Join(names, " and ")
+			}
+			fmt.Fprintf(stderr, "warning: the settings of the .env file are dropped because they are not valid (%s=optional); kept from the file: %s; listening on %s:\n%v\n",
+				dotEnvModeVar, kept, retry.HTTPAddr, err)
 			for _, name := range drop {
 				os.Unsetenv(name)
 			}
@@ -145,6 +154,17 @@ func loadOfflineConfig(path string, stderr io.Writer) (config.Config, bool) {
 	}
 	fmt.Fprintln(stderr, err)
 	return config.Config{}, false
+}
+
+// loopbackAddr reports whether the listen address addr is reachable from
+// this machine only.
+func loopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return host == "localhost" || (ip != nil && ip.IsLoopback())
 }
 
 // offlineLookup reads the environment without the variables in hidden, and
