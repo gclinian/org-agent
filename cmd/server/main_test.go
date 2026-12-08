@@ -246,8 +246,131 @@ func TestOptionalEnvFileWithInvalidKeptSettings(t *testing.T) {
 	if cfg, ok := loadConfig(writeEnvFile(t, "ORGTEST_SRV_FIRST=1\nMOCK_CHANNEL_TOKEN='#x-s3cret'\n"), &stderr); ok {
 		t.Errorf("started on %q with token set=%v although the token of the .env was not usable", cfg.HTTPAddr, cfg.Mock.Token != "")
 	}
-	if out := stderr.String(); !strings.Contains(out, "MOCK_CHANNEL_TOKEN") || strings.Contains(out, "s3cret") || strings.Contains(out, "are dropped") {
-		t.Errorf("stderr = %q, want the token error, no secret and no claim that the file was dropped", out)
+	if out := stderr.String(); !strings.Contains(out, "MOCK_CHANNEL_TOKEN starts with") ||
+		!strings.Contains(out, "does not start on :18096 without a token") ||
+		strings.Contains(out, "s3cret") || strings.Contains(out, "are dropped") {
+		t.Errorf("stderr = %q, want the token error, the reason the fallback gave up, no secret and no claim that the file was dropped", out)
+	}
+
+	// The same with an address of the file that is not loopback either: the
+	// reason names the address of the command line, which is where the
+	// server would have listened.
+	offlineEnv(t)
+	t.Setenv(dotEnvModeVar, "optional")
+	t.Setenv("HTTP_ADDR", "0.0.0.0:18095")
+	stderr.Reset()
+	if _, ok := loadConfig(writeEnvFile(t, "LLM_TIMEOUT=60\nMOCK_CHANNEL_TOKEN='#x-s3cret'\n"), &stderr); ok {
+		t.Error("started on every interface although the token of the .env was not usable")
+	}
+	if out := stderr.String(); strings.Count(out, "does not start on 0.0.0.0:18095 without a token") != 1 || strings.Contains(out, "s3cret") {
+		t.Errorf("stderr = %q, want the reason once and no secret", out)
+	}
+}
+
+// A .env that cannot be read is skipped as a whole, and a token in it with
+// it. That must not leave the mock channel open beyond loopback: the server
+// then does not start, unless a token comes from somewhere else.
+func TestSkippedEnvFileNeverOpensTheMockChannel(t *testing.T) {
+	const token = "tok-s3cret-0123456789"
+	files := map[string]string{
+		"a valid token and an unreadable line": "MOCK_CHANNEL_TOKEN=" + token + "\nLLM_MODEL=#todo\n",
+		"a line without =":                     "MOCK_CHANNEL_TOKEN=" + token + "\nthis is not a setting\n",
+		"an unquoted token starting with #":    "MOCK_CHANNEL_TOKEN=#x-s3cret\n",
+		"a note after an empty token":          "MOCK_CHANNEL_TOKEN=   # s3cret note\n",
+		"no token at all":                      "LLM_API_KEY=sk-ab$cd-s3cret\n",
+	}
+	for name, content := range files {
+		for _, addr := range []string{":18094", "0.0.0.0:18094", "[::]:18094", "192.0.2.1:18094", "example.org:18094"} {
+			offlineEnv(t)
+			t.Setenv(dotEnvModeVar, "optional")
+			t.Setenv("HTTP_ADDR", addr)
+			var stderr bytes.Buffer
+			if cfg, ok := loadConfig(writeEnvFile(t, content), &stderr); ok {
+				t.Errorf("%s, HTTP_ADDR=%s: started on %q with token set=%v", name, addr, cfg.HTTPAddr, cfg.Mock.Token != "")
+			}
+			out := stderr.String()
+			if !strings.Contains(out, "skipped as a whole") || strings.Count(out, "does not start on "+addr+" without a token") != 1 ||
+				!strings.Contains(out, "set MOCK_CHANNEL_TOKEN on the command line") || strings.Contains(out, "s3cret") {
+				t.Errorf("%s, HTTP_ADDR=%s: stderr = %q, want the warning, the reason once and no secret", name, addr, out)
+			}
+			if v, set := os.LookupEnv("MOCK_CHANNEL_TOKEN"); set {
+				t.Errorf("%s: MOCK_CHANNEL_TOKEN = %q was applied from a skipped file", name, v)
+			}
+		}
+
+		// On loopback (given, or the default) the skipped file still does
+		// not stop the fallback.
+		for _, addr := range []string{"", "127.0.0.1:18094", "[::1]:18094", "localhost:18094"} {
+			offlineEnv(t)
+			t.Setenv(dotEnvModeVar, "optional")
+			want := offlineAddr
+			if addr != "" {
+				t.Setenv("HTTP_ADDR", addr)
+				want = addr
+			}
+			var stderr bytes.Buffer
+			cfg, ok := loadConfig(writeEnvFile(t, content), &stderr)
+			if !ok || cfg.HTTPAddr != want || cfg.Mock.Token != "" {
+				t.Errorf("%s, HTTP_ADDR=%q: ok=%v HTTPAddr=%q token set=%v, want it started on %s: %s",
+					name, addr, ok, cfg.HTTPAddr, cfg.Mock.Token != "", want, stderr.String())
+			}
+			if out := stderr.String(); !strings.Contains(out, "skipped as a whole") || strings.Contains(out, "does not start") {
+				t.Errorf("%s, HTTP_ADDR=%q: stderr = %q, want only the warning", name, addr, out)
+			}
+		}
+
+		// A token on the command line protects the address: it starts.
+		offlineEnv(t)
+		t.Setenv(dotEnvModeVar, "optional")
+		t.Setenv("HTTP_ADDR", ":18094")
+		t.Setenv("MOCK_CHANNEL_TOKEN", token)
+		var stderr bytes.Buffer
+		if cfg, ok := loadConfig(writeEnvFile(t, content), &stderr); !ok || cfg.HTTPAddr != ":18094" || cfg.Mock.Token != token {
+			t.Errorf("%s with a token on the command line: ok=%v HTTPAddr=%q token set=%v: %s", name, ok, cfg.HTTPAddr, cfg.Mock.Token != "", stderr.String())
+		}
+	}
+
+	// A MOCK_CHANNEL_TOKEN set to nothing on the command line wins over the
+	// file, so skipping the file loses no token: an open address is then
+	// what the operator asked for.
+	offlineEnv(t)
+	t.Setenv(dotEnvModeVar, "optional")
+	t.Setenv("HTTP_ADDR", ":18094")
+	t.Setenv("MOCK_CHANNEL_TOKEN", "")
+	var blank bytes.Buffer
+	if cfg, ok := loadConfig(writeEnvFile(t, files["a valid token and an unreadable line"]), &blank); !ok || cfg.HTTPAddr != ":18094" || cfg.Mock.Token != "" {
+		t.Errorf("a blank token on the command line: ok=%v HTTPAddr=%q token set=%v: %s", ok, cfg.HTTPAddr, cfg.Mock.Token != "", blank.String())
+	}
+	if out := blank.String(); !strings.Contains(out, "skipped as a whole") || strings.Contains(out, "does not start") {
+		t.Errorf("a blank token on the command line: stderr = %q, want only the warning", out)
+	}
+
+	// No file at all, or a file that reads and holds no token: an open
+	// address is then what the operator asked for.
+	for name, path := range map[string]string{
+		"no file":              filepath.Join(t.TempDir(), "absent.env"),
+		"a file with no token": writeEnvFile(t, "ORGTEST_SRV_FIRST=1\n"),
+	} {
+		offlineEnv(t)
+		t.Setenv(dotEnvModeVar, "optional")
+		t.Setenv("HTTP_ADDR", ":18094")
+		var stderr bytes.Buffer
+		if cfg, ok := loadConfig(path, &stderr); !ok || cfg.HTTPAddr != ":18094" || stderr.Len() != 0 {
+			t.Errorf("%s: ok=%v HTTPAddr=%q stderr=%q, want it started without a message", name, ok, cfg.HTTPAddr, stderr.String())
+		}
+		unsetEnv(t, "ORGTEST_SRV_FIRST")
+	}
+
+	// With the mock channel off there is nothing to protect.
+	offlineEnv(t)
+	t.Setenv(dotEnvModeVar, "optional")
+	t.Setenv("HTTP_ADDR", ":18094")
+	t.Setenv("MOCK_CHANNEL_ENABLED", "false")
+	t.Setenv("LINE_CHANNEL_SECRET", "0123456789abcdef0123456789abcdef")
+	t.Setenv("LINE_CHANNEL_ACCESS_TOKEN", "line-access-token-for-the-test")
+	var stderr bytes.Buffer
+	if _, ok := loadConfig(writeEnvFile(t, files["a line without ="]), &stderr); !ok {
+		t.Errorf("a skipped file stopped a server without a mock channel: %s", stderr.String())
 	}
 }
 

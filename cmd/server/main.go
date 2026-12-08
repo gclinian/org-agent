@@ -107,8 +107,12 @@ func loadConfig(path string, stderr io.Writer) (config.Config, bool) {
 //     a warning that says what was kept and where the server listens. The
 //     combinations in offlineKeeps are tried in turn and the first that
 //     gives a valid configuration wins;
-//   - dropping a token the file set is only accepted when the server then
-//     listens on loopback: the mock channel can act as any employee;
+//   - a token the file holds, or may hold, is only given up when the server
+//     then listens on loopback, because the mock channel can act as any
+//     employee. Dropping the token of the file, and skipping a file that
+//     cannot be read, are both refused when that leaves the mock channel
+//     without a token on another address (unless MOCK_CHANNEL_TOKEN is set
+//     in the environment, even to nothing: the file cannot change it then);
 //   - a configuration that is not valid without the file either is fatal:
 //     the cause is on the command line or in the environment, and the error
 //     is printed without blaming the file;
@@ -116,10 +120,11 @@ func loadConfig(path string, stderr io.Writer) (config.Config, bool) {
 //     mock channel of the offline mode has no token.
 func loadOfflineConfig(path string, stderr io.Writer) (config.Config, bool) {
 	preset := environNames()
-	if _, err := config.LoadDotEnv(path); err != nil {
-		fmt.Fprintf(stderr, "warning: the .env file is skipped as a whole (%s=optional): %v\n", dotEnvModeVar, err)
+	_, fileErr := config.LoadDotEnv(path)
+	if fileErr != nil {
+		fmt.Fprintf(stderr, "warning: the .env file is skipped as a whole (%s=optional): %v\n", dotEnvModeVar, fileErr)
 	}
-	var added []string // what the file added to the environment
+	var added []string // what the file added to the environment: nothing when it was skipped
 	for name := range environNames() {
 		if !preset[name] {
 			added = append(added, name)
@@ -128,8 +133,16 @@ func loadOfflineConfig(path string, stderr io.Writer) (config.Config, bool) {
 
 	cfg, err := config.LoadFrom(offlineLookup(nil))
 	if err == nil {
+		// A MOCK_CHANNEL_TOKEN of the environment, also a blank one, wins
+		// over the file: skipping the file then loses no token.
+		if fileErr != nil && !preset["MOCK_CHANNEL_TOKEN"] && unguardedMock(cfg) {
+			fmt.Fprintf(stderr, "the .env file is skipped, so a MOCK_CHANNEL_TOKEN it may hold is not used, and the mock channel does not start on %s without a token: "+
+				"correct the .env file, set MOCK_CHANNEL_TOKEN on the command line, or use a loopback HTTP_ADDR\n", cfg.HTTPAddr)
+			return config.Config{}, false
+		}
 		return cfg, true
 	}
+	refusedAddr := "" // where an attempt would have listened without the token of the file
 	if len(added) > 0 {
 		for _, keep := range offlineKeeps {
 			drop := slices.DeleteFunc(slices.Clone(added), func(name string) bool { return slices.Contains(keep, name) })
@@ -137,7 +150,8 @@ func loadOfflineConfig(path string, stderr io.Writer) (config.Config, bool) {
 			if retryErr != nil {
 				continue
 			}
-			if slices.Contains(drop, "MOCK_CHANNEL_TOKEN") && !loopbackAddr(retry.HTTPAddr) {
+			if slices.Contains(drop, "MOCK_CHANNEL_TOKEN") && unguardedMock(retry) {
+				refusedAddr = retry.HTTPAddr
 				continue
 			}
 			kept := "nothing"
@@ -153,7 +167,17 @@ func loadOfflineConfig(path string, stderr io.Writer) (config.Config, bool) {
 		}
 	}
 	fmt.Fprintln(stderr, err)
+	if refusedAddr != "" {
+		fmt.Fprintf(stderr, "the MOCK_CHANNEL_TOKEN of the .env file cannot be used, and the mock channel does not start on %s without a token: "+
+			"correct the token in the .env file, set MOCK_CHANNEL_TOKEN on the command line, or use a loopback HTTP_ADDR\n", refusedAddr)
+	}
 	return config.Config{}, false
+}
+
+// unguardedMock reports whether cfg serves the mock channel beyond loopback
+// without a token.
+func unguardedMock(cfg config.Config) bool {
+	return cfg.Mock.Enabled && cfg.Mock.Token == "" && !loopbackAddr(cfg.HTTPAddr)
 }
 
 // loopbackAddr reports whether the listen address addr is reachable from

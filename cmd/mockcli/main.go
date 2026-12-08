@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -36,7 +37,8 @@ const usage = `mockcli — 免 LINE 的本機測試工具（透過 mock channel 
 
 全域選項：
   -url string     服務位址（預設取自環境變數 ORG_AGENT_URL；否則依 HTTP_ADDR 的埠號
-                  連到 http://localhost:<埠號>，都沒有時為 http://localhost:8080）
+                  連到 http://localhost:<埠號>，HTTP_ADDR 指定 [::1] 這類 127.0.0.1 以外的
+                  本機位址時連到該位址；都沒有時為 http://localhost:8080）
   -token string   MOCK_CHANNEL_TOKEN（預設取自環境變數 MOCK_CHANNEL_TOKEN）
 
 目前目錄下的 .env 會和伺服器一樣自動讀取（已設定的環境變數優先），
@@ -90,14 +92,22 @@ func envOr(key, def string) string {
 // defaultURL is ORG_AGENT_URL, else the local server on HTTP_ADDR's port,
 // else http://localhost:8080. An HTTP_ADDR the server would refuse
 // (config.ValidListenAddr) is not used: `make run-offline` falls back to
-// port 8080 for it as well.
+// port 8080 for it as well. The host is localhost, which always reaches
+// 127.0.0.1; another loopback address ([::1], 127.0.0.2) is dialled as
+// written, because localhost need not resolve to it.
 func defaultURL() string {
 	if v := envOr("ORG_AGENT_URL", ""); v != "" {
 		return v
 	}
 	if addr := envOr("HTTP_ADDR", ""); config.ValidListenAddr(addr) {
-		if _, port, err := net.SplitHostPort(addr); err == nil {
-			return "http://localhost:" + port
+		if listen, port, err := net.SplitHostPort(addr); err == nil {
+			host := "localhost"
+			if ip, err := netip.ParseAddr(listen); err == nil {
+				if ip = ip.WithZone("").Unmap(); ip.IsLoopback() && ip != netip.AddrFrom4([4]byte{127, 0, 0, 1}) {
+					host = ip.String()
+				}
+			}
+			return "http://" + net.JoinHostPort(host, port)
 		}
 	}
 	return "http://localhost:8080"

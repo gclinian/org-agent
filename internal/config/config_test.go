@@ -526,6 +526,31 @@ func TestLoadDotEnvIsAllOrNothing(t *testing.T) {
 		}
 	}
 
+	// A NUL character cannot be put in the environment: the file is
+	// refused before anything of it is applied, also inside quotes, in a
+	// comment and for a file saved as UTF-16.
+	for name, content := range map[string]string{
+		"nul.env:2":    "ORGTEST_FIRST=1\nORGTEST_KEY=sk-s3\x00cret\nORGTEST_LAST=2\n",
+		"quoted.env:2": "ORGTEST_FIRST=1\nORGTEST_KEY='sk-s3\x00cret'\nORGTEST_LAST=2\n",
+		"note.env:3":   "ORGTEST_FIRST=1\nORGTEST_LAST=2\n# a note\x00\n",
+		"utf16.env:1":  "\xff\xfeO\x00R\x00G\x00T\x00E\x00S\x00T\x00_\x00F\x00I\x00R\x00S\x00T\x00=\x001\x00\n\x00",
+	} {
+		file, _, _ := strings.Cut(name, ":")
+		path := filepath.Join(dir, file)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		n, err := LoadDotEnv(path)
+		if err == nil || n != 0 || !strings.Contains(err.Error(), name+": ") || !strings.Contains(err.Error(), "NUL character") || strings.Contains(err.Error(), "s3") {
+			t.Errorf("%s: n=%d err=%v, want the NUL error for that line without its content", name, n, err)
+		}
+		for _, k := range []string{"ORGTEST_FIRST", "ORGTEST_LAST"} {
+			if v, set := os.LookupEnv(k); set {
+				t.Errorf("%s: %s = %q was applied from a refused file", name, k, v)
+			}
+		}
+	}
+
 	good := filepath.Join(dir, "good.env")
 	if err := os.WriteFile(good, []byte("\uFEFFORGTEST_BOM=bom\r\nORGTEST_CRLF=crlf\r\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -753,7 +778,7 @@ func TestListenAddressIsValidated(t *testing.T) {
 			t.Errorf("HTTP_ADDR=%q: HTTPAddr=%q err=%v, want it accepted", addr, cfg.HTTPAddr, err)
 		}
 	}
-	for _, addr := range []string{"8080", "localhost", ":http", ":99999", "127.0.0.1", "a:b:c", ":"} {
+	for _, addr := range []string{"8080", "localhost", ":http", ":99999", "127.0.0.1", "a:b:c", ":", ":+8080", "127.0.0.1:-0", ": 8080", ":８０８０"} {
 		vars := map[string]string{"HTTP_ADDR": addr}
 		for k, v := range base {
 			vars[k] = v

@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -87,22 +88,41 @@ func TestRealEnvironmentWinsOverDotEnv(t *testing.T) {
 
 // TestDefaultURLFollowsTheServersAddressRule: the port of HTTP_ADDR is used
 // only when the server would accept the address; otherwise both fall back to
-// port 8080 (make run-offline drops an address it cannot use).
+// port 8080 (make run-offline drops an address it cannot use). The host is
+// localhost, except for a loopback address other than 127.0.0.1, which is
+// dialled as written (without its zone).
 func TestDefaultURLFollowsTheServersAddressRule(t *testing.T) {
 	unsetEnv(t, "ORG_AGENT_URL")
 	for addr, want := range map[string]string{
-		":9123":          "http://localhost:9123",
-		"127.0.0.1:9124": "http://localhost:9124",
-		"[::1]:9125":     "http://localhost:9125",
-		"":               "http://localhost:8080",
-		"18080":          "http://localhost:8080",
-		":99999":         "http://localhost:8080",
-		"127.0.0.1:http": "http://localhost:8080",
-		"localhost":      "http://localhost:8080",
+		":9123":                   "http://localhost:9123",
+		"0.0.0.0:9123":            "http://localhost:9123",
+		"[::]:9123":               "http://localhost:9123",
+		"localhost:9123":          "http://localhost:9123",
+		"example.org:9123":        "http://localhost:9123",
+		"127.0.0.1:9124":          "http://localhost:9124",
+		"[::ffff:127.0.0.1]:9124": "http://localhost:9124",
+		"127.0.0.2:9124":          "http://127.0.0.2:9124",
+		"[::ffff:127.0.0.2]:9124": "http://127.0.0.2:9124",
+		"[::1]:9125":              "http://[::1]:9125",
+		"[::1%lo]:9125":           "http://[::1]:9125",
+		"[fe80::1%eth0]:9125":     "http://localhost:9125",
+		"192.0.2.7:9125":          "http://localhost:9125",
+		":0":                      "http://localhost:0",
+		"":                        "http://localhost:8080",
+		"18080":                   "http://localhost:8080",
+		":99999":                  "http://localhost:8080",
+		":+9126":                  "http://localhost:8080",
+		"127.0.0.1:-0":            "http://localhost:8080",
+		"127.0.0.1:http":          "http://localhost:8080",
+		"localhost":               "http://localhost:8080",
 	} {
 		t.Setenv("HTTP_ADDR", addr)
-		if got := defaultURL(); got != want {
+		got := defaultURL()
+		if got != want {
 			t.Errorf("HTTP_ADDR=%q: defaultURL() = %q, want %q", addr, got, want)
+		}
+		if _, err := url.Parse(got); err != nil {
+			t.Errorf("HTTP_ADDR=%q: defaultURL() = %q is not a URL: %v", addr, got, err)
 		}
 	}
 }

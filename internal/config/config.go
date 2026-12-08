@@ -121,15 +121,16 @@ const (
 )
 
 // ValidListenAddr reports whether addr is a listen address of the form
-// host:port or :port with a numeric port. mockcli uses the same rule to
-// decide whether it can take the server's port from HTTP_ADDR.
+// host:port or :port, the port being a number of digits only (no sign, so
+// that the same text is also a valid port in a URL). mockcli uses the same
+// rule to decide whether it can take the server's port from HTTP_ADDR.
 func ValidListenAddr(addr string) bool {
 	_, port, err := net.SplitHostPort(addr)
-	if err != nil {
+	if err != nil || port == "" || strings.Trim(port, "0123456789") != "" {
 		return false
 	}
 	n, err := strconv.Atoi(port)
-	return err == nil && n >= 0 && n <= 65535
+	return err == nil && n <= 65535
 }
 
 // reasoningEfforts are the values LLM_REASONING_EFFORT accepts (the union of

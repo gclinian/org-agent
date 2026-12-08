@@ -48,7 +48,9 @@ import (
 //     after a bare name (Compose fails on it). At the start of a line and
 //     at the end of a value Compose drops every Unicode space, and so does
 //     this loader;
-//   - a line that is only "export".
+//   - a line that is only "export";
+//   - a NUL character anywhere: an environment variable cannot hold one,
+//     and a file saved as UTF-16 is full of them.
 //
 // Variables that were already set in the process environment are never
 // overridden. A missing file is not an error. The file is applied as a
@@ -70,6 +72,9 @@ func LoadDotEnv(path string) (int, error) {
 	var keys []string
 	text := strings.TrimPrefix(string(data), "\uFEFF")
 	for i, line := range strings.Split(text, "\n") {
+		if strings.ContainsRune(line, 0) {
+			return 0, fmt.Errorf("%s:%d: the line holds a NUL character: save the file as plain UTF-8 text", path, i+1)
+		}
 		key, value, ok, err := parseDotEnvLine(line)
 		if err != nil {
 			return 0, fmt.Errorf("%s:%d: %w", path, i+1, err)

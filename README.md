@@ -51,6 +51,8 @@ make demo
 `.env` 裡有讀不懂的行（見[環境變數](#環境變數)的規則）或無效的設定值時，它會印出警告、略過 `.env` 的設定，改用預設值啟動，不會因此起不來
 （讀得懂的 `.env` 會盡量保留 `HTTP_ADDR` 與 `MOCK_CHANNEL_TOKEN` 兩項，因為 `make demo`、`make chat-*` 也是從同一個檔案讀這兩項；
 沒有設定 `HTTP_ADDR` 或它保留不了時聽在 `127.0.0.1:8080`。警告訊息會寫出保留了哪幾項與實際監聽的位址；`make demo` 連不上時加上 `BASE_URL=http://localhost:8080`）。
+唯一會讓它因為 `.env` 而停下來的情況，是你在命令列另外指定了對外的位址（例如 `HTTP_ADDR=:8080 make run-offline`），而 `.env` 讀不懂或裡面的 token 無效：
+它不會讓沒有 token 的 mock channel 對外開放，訊息會寫出原因與處理方式。
 
 > 離線模式的「LLM」是一個規則式的假模型（`internal/adapters/llm/mockllm`），只看得懂 Demo 劇本這類句型，
 > 用途是讓流程在沒有金鑰時也能完整展示。正式 Demo 請接上真實模型（見下文）。
@@ -512,7 +514,8 @@ go run ./cmd/mockcli reject  -as mock-xiaoming -comment "改成下週四早上"
 go run ./cmd/mockcli approve -as mock-xiaoming
 ```
 
-全域選項：`-url`（預設取自 `ORG_AGENT_URL`，否則是本機 `HTTP_ADDR` 的埠，也就是 `http://localhost:8080`）、`-token`（或 `MOCK_CHANNEL_TOKEN`）。
+全域選項：`-url`（預設取自 `ORG_AGENT_URL`；否則依 `HTTP_ADDR` 的埠連到 `http://localhost:<埠>`，也就是 `http://localhost:8080`；
+`HTTP_ADDR` 寫的是 `[::1]` 這類 `127.0.0.1` 以外的本機位址時就連那個位址）、`-token`（或 `MOCK_CHANNEL_TOKEN`）。
 mockcli 和伺服器一樣會讀目前目錄的 `.env`，所以設定過 token 之後不用另外帶參數。
 內建帳號：`mock-boss`、`mock-xiaoming`、`mock-xiaohua`、`mock-meiling`、`mock-ajie`。
 outbox 的每則訊息會顯示它的冪等鍵（例如 `<task>:card:r1`、`<task>:report`），方便確認重送沒有變成兩則。
@@ -577,14 +580,19 @@ Docker Compose 會讀成「和看起來不一樣」的寫法，載入器一律�
   `make run` / `make preflight` 會指出是哪一行；用 `docker compose` 啟動時則是容器啟動失敗並指出是哪個變數（`X starts with "#"`）。也因為這條檢查，任何設定值都不能以 `#` 開頭。
 - 值裡有 `$`、反斜線、雙引號或「空白 + `#`」時用單引號包起來（`KEY='p@$$w0rd'`）。值本身含有單引號、或以反斜線結尾時沒辦法這樣包（Docker Compose 會把 `\'` 當成跳脫的引號），請換一個不含這些字元的值。
 - 等號兩側不要有全形空白：Docker Compose 遇到等號前面的全形空白會直接報錯，等號後面（值前面）的則會變成值的一部分。行首與值結尾的全形空白兩邊都會去掉，不影響結果。
+- 檔案請存成 UTF-8 純文字：存成 UTF-16（Windows 記事本的「Unicode」）或含有 NUL 字元的檔案會被拒絕。
 - 上面這些寫法只要出現一行，`make run` 與 `make preflight` 就會拒絕整個檔案：伺服器不啟動、`make preflight` 的「設定」項目失敗，訊息指出行號（認得出變數名稱時也會指出名稱），但不會印出該行的任何內容（裡面可能有金鑰）。
   **`docker compose` 多半不會拒絕**：沒有用單引號包住的 `$` 會被它展開、雙引號裡的反斜線會被它解讀，頂多印出警告，容器拿到的就是改過的值，容器裡的檢查看不出來
   （少數寫法它自己也會報錯，例如等號前面的全形空白，而且它的錯誤訊息會印出那一行的內容）。
   所以即使只用 docker compose，填好 `.env` 之後也請在本機執行一次 `make preflight`（只有它看得到這個檔案）。
-- `make run-offline` 是例外（`ORG_AGENT_DOTENV=optional`）：它是現場的備案，遇到讀不懂的 `.env` 只會印出警告並略過整個檔案；
+- `make run-offline` 是例外（`ORG_AGENT_DOTENV=optional`）：它是現場的備案，遇到讀不懂的 `.env` 只會印出警告並略過整個檔案（裡面的 token 也一併略過）；
   `.env` 讀得懂但裡面的設定值無效時（例如 `LLM_TIMEOUT=60` 少了單位），同樣印出警告並改用預設值，只保留 `.env` 裡的 `HTTP_ADDR` 與 `MOCK_CHANNEL_TOKEN`。
   這兩項其中一項本身無效時也會被略過，另一項盡量保留；唯一的例外是 token 無效而位址不是本機（例如 `:8080`）：這時位址也一併略過、改聽 `127.0.0.1:8080`，不會在沒有 token 的情況下對外開放。
-  命令列或環境變數本身給錯的值會讓它停下來，錯誤訊息會指出是哪個變數；在命令列指定了對外的 `HTTP_ADDR`、而 `.env` 的 token 又無效時也一樣。
+  命令列或環境變數本身給錯的值會讓它停下來，錯誤訊息會指出是哪個變數。
+  另外，它不會讓沒有 token 的 mock channel 對外開放：在命令列指定了對外的 `HTTP_ADDR`（例如 `HTTP_ADDR=:8080 make run-offline`），
+  而 `.env` 讀不懂（整個檔案連同 token 被略過）或 `.env` 的 token 值無效（例如 `MOCK_CHANNEL_TOKEN='#x'`）時，它會停下來並說明原因：
+  修好 `.env`、在命令列一併指定 `MOCK_CHANNEL_TOKEN`，或改用本機位址（不指定 `HTTP_ADDR` 就是 `127.0.0.1:8080`）。
+  沒有 `.env`、`.env` 讀得懂而本來就沒有 token，或命令列明確寫了空的 `MOCK_CHANNEL_TOKEN=` 時，對外開放是你自己指定的，它會照做，啟動日誌會提出警告。
 
 | 變數 | 預設 | 說明 |
 | --- | --- | --- |
@@ -851,7 +859,8 @@ Handler 本身是冪等的，所以處理完之後的重送無害。
 | 傳語音得到「尚未開放語音辨識」 | `STT_MODEL` 是空的、`STT_MODE=off`，或供應商拒絕了這個請求（模型名稱、金鑰、音檔格式）。看啟動日誌的 `speech-to-text` 那幾行，並執行 `make preflight`——它會用一段 M4A 樣本實際轉寫一次並印出供應商的錯誤訊息 |
 | 傳語音得到「語音辨識暫時發生問題」 | 供應商逾時、限流（429）或 5xx，稍後再試；持續發生請看 `make logs` |
 | 老闆交辦後助理沒有任何動作，日誌有 LLM 400 | 模型不接受某個參數：OpenAI GPT-6 系列要 `LLM_REASONING_EFFORT=none`，舊模型則要把它留空；`make preflight` 會指出是哪一種 |
-| 啟動時出現 `invalid .env file: .env:N: …` | `.env` 第 N 行的格式有誤（訊息不會印出該行內容）：每行一個 `KEY=VALUE`；值裡有 `$`、反斜線或雙引號時用單引號包起來（值本身含單引號或以反斜線結尾時無法這樣寫）；值留空時同一行不要加說明。現場來不及修時，`make run-offline` 仍然可以啟動 |
+| 啟動時出現 `invalid .env file: .env:N: …` | `.env` 第 N 行的格式有誤（訊息不會印出該行內容）：每行一個 `KEY=VALUE`；值裡有 `$`、反斜線或雙引號時用單引號包起來（值本身含單引號或以反斜線結尾時無法這樣寫）；值留空時同一行不要加說明。現場來不及修時，`make run-offline` 仍然可以啟動（命令列另外指定了對外的 `HTTP_ADDR` 時除外，見下一列） |
+| `make run-offline` 停在 `… the mock channel does not start on <位址> without a token` | 命令列指定了對外的 `HTTP_ADDR`，而 `.env` 讀不懂或它的 `MOCK_CHANNEL_TOKEN` 無效，所以 token 用不上：它不會在沒有 token 的情況下對外開放。拿掉命令列的 `HTTP_ADDR`（改聽 `127.0.0.1:8080`）、在命令列加上 `MOCK_CHANNEL_TOKEN=…`，或修好 `.env` |
 | 容器啟動時出現 `X starts with "#"` | 值留空的那一行後面接了說明（`X=   # 說明`），Docker Compose 會把說明當成值：把說明移到上一行。設定值本身不能以 `#` 開頭 |
 | `make demo` 說「無法連線」但 `docker compose ps` 顯示 app 是 healthy | 改過 `APP_PORT`：加上 `BASE_URL=http://localhost:<APP_PORT>` |
 | `/readyz` 回 503 | 資料庫連不上；`docker compose ps` 確認 postgres 為 healthy |
