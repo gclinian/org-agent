@@ -11,9 +11,10 @@ import (
 // so 「您好」 and 「好的」 are removed whole before 「好」.
 var courtesyWords = longestFirst([]string{
 	"麻煩你了", "麻煩您了", "麻煩了", "辛苦你了", "辛苦您了", "辛苦了", "辛苦",
-	"謝謝你", "謝謝您", "謝謝", "感謝你", "感謝您", "感謝", "感恩", "多謝", "謝啦", "謝了",
+	"謝謝你", "謝謝您", "謝謝", "感謝你", "感謝您", "感謝", "感恩", "多謝", "謝啦", "謝了", "謝囉",
 	"3q", "thank you", "thanks", "thx",
-	"不客氣", "沒問題", "知道了", "了解", "瞭解", "明白", "收到", "可以",
+	"不客氣", "沒問題", "沒事", "我知道了", "知道了", "知道", "了解", "瞭解", "明白", "懂了", "已收到", "收到", "可以",
+	"got it", "noted",
 	"好的", "好喔", "好哦", "好啊", "好滴", "好", "okay", "ok", "讚", "太好了", "很好",
 	"嗯嗯", "嗯", "對", "是的",
 	"你好", "您好", "哈囉", "嗨", "hello", "hi", "早安", "午安", "晚安",
@@ -21,12 +22,12 @@ var courtesyWords = longestFirst([]string{
 })
 
 // These may stand next to a courtesy word without adding content:
-// sentence-final particles (「收到了」, 「好啦」, 「OK 喔」) and 「老闆」 as a
-// form of address (「謝謝老闆」). Alone they are not a courtesy.
-const (
-	courtesyParticles = "了啦喔哦啊呀囉唷喲呦耶嘿吧嘛"
-	courtesyAddress   = "老闆"
-)
+// sentence-final particles (「收到了」, 「好啦」, 「OK 喔」, 「好的呢」) and
+// forms of address (「謝謝老闆」, 「辛苦大家了」). Alone they are not a
+// courtesy.
+const courtesyParticles = "了啦喔哦啊呀囉唷喲呦耶嘿吧嘛欸捏呢噠的"
+
+var courtesyAddress = []string{"老闆", "經理", "主管", "大家", "各位"}
 
 func longestFirst(words []string) []string {
 	slices.SortStableFunc(words, func(a, b string) int { return len(b) - len(a) })
@@ -51,7 +52,9 @@ func IsCourtesy(text string) bool {
 	if !found {
 		return false
 	}
-	t = strings.ReplaceAll(t, courtesyAddress, " ")
+	for _, w := range courtesyAddress {
+		t = strings.ReplaceAll(t, w, " ")
+	}
 	t = strings.TrimFunc(t, func(r rune) bool {
 		return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) ||
 			unicode.Is(unicode.Variation_Selector, r) || strings.ContainsRune(courtesyParticles, r)

@@ -17,6 +17,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -51,50 +53,95 @@ func main() {
 	os.Exit(run())
 }
 
-// dotEnvModeVar selects what a .env that cannot be read does to the server:
+// dotEnvModeVar selects what a .env that cannot be used does to the server:
 // nothing set stops it, "optional" goes on without the file.
 const dotEnvModeVar = "ORG_AGENT_DOTENV"
 
-// offlineAddr is where the server listens when a skipped .env leaves
-// HTTP_ADDR unset.
+// offlineAddr is where the server listens in the optional mode when nothing
+// sets HTTP_ADDR.
 const offlineAddr = "127.0.0.1:8080"
 
-// loadEnvFile applies the .env at path to the process environment, a
-// convenience for `go run`: containers get their environment injected. It
-// reports whether the server may go on.
+// offlineKept are the .env settings the optional mode keeps when it drops
+// the rest of the file: mockcli reads the same two from the same file, so
+// client and server still agree on the address and the token.
+var offlineKept = []string{"HTTP_ADDR", "MOCK_CHANNEL_TOKEN"}
+
+// loadConfig applies the .env at path to the process environment (a
+// convenience for `go run`: containers get their environment injected) and
+// loads the configuration. It reports whether the server may start.
 //
-// A .env that cannot be read as a whole is fatal: starting with half of the
-// configuration only hides the cause. The exception is ORG_AGENT_DOTENV=
-// optional, which `make run-offline` sets. That target is the fallback when
-// the real demo breaks, it takes every setting that matters from its command
-// line, and it must not be stopped by a line it would ignore anyway. The file
-// is then skipped as a whole with a warning, which is also what mockcli does
-// with such a file, so the two still agree on the address and the token. The
-// skipped file may have held HTTP_ADDR, and the mock channel has no token
-// without the file, so the server then listens on loopback only.
-func loadEnvFile(path string, stderr io.Writer) bool {
-	_, err := config.LoadDotEnv(path)
-	if err == nil {
-		return true
+// A .env that cannot be read as a whole, or whose settings are not valid, is
+// fatal: starting with half of the configuration only hides the cause.
+//
+// The exception is ORG_AGENT_DOTENV=optional, which `make run-offline` sets.
+// That target is the fallback when the real demo breaks. It takes every
+// setting that matters from its command line, so it must not be stopped by a
+// file it does not need:
+//
+//   - a .env that cannot be read is skipped as a whole with a warning, which
+//     is also what mockcli does with such a file;
+//   - a .env that reads but makes the configuration invalid is dropped with
+//     a warning, except for offlineKept, and the configuration is loaded
+//     again; an error that remains is fatal;
+//   - when nothing sets HTTP_ADDR the server listens on loopback only: the
+//     mock channel of the offline mode has no token.
+func loadConfig(path string, stderr io.Writer) (config.Config, bool) {
+	optional := os.Getenv(dotEnvModeVar) == "optional"
+	preset := environNames()
+	if _, err := config.LoadDotEnv(path); err != nil {
+		if !optional {
+			fmt.Fprintln(stderr, "invalid .env file:", err)
+			return config.Config{}, false
+		}
+		fmt.Fprintf(stderr, "warning: the .env file is skipped as a whole (%s=optional): %v\n", dotEnvModeVar, err)
 	}
-	if os.Getenv(dotEnvModeVar) != "optional" {
-		fmt.Fprintln(stderr, "invalid .env file:", err)
-		return false
-	}
-	fmt.Fprintf(stderr, "warning: the .env file is skipped as a whole (%s=optional): %v\n", dotEnvModeVar, err)
-	if os.Getenv("HTTP_ADDR") == "" {
+	if optional && os.Getenv("HTTP_ADDR") == "" {
 		os.Setenv("HTTP_ADDR", offlineAddr)
 	}
-	return true
+	cfg, err := config.Load()
+	if err != nil && optional && dropEnvFile(preset) {
+		fmt.Fprintf(stderr, "warning: the settings of the .env file are dropped, except %s (%s=optional), because they are not valid:\n%v\n",
+			strings.Join(offlineKept, " and "), dotEnvModeVar, err)
+		if os.Getenv("HTTP_ADDR") == "" {
+			os.Setenv("HTTP_ADDR", offlineAddr)
+		}
+		cfg, err = config.Load()
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return config.Config{}, false
+	}
+	return cfg, true
+}
+
+// environNames returns the names of the variables set in the environment.
+func environNames() map[string]bool {
+	names := map[string]bool{}
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		names[name] = true
+	}
+	return names
+}
+
+// dropEnvFile unsets what the .env added to the environment: every variable
+// that is not in preset, the names set before the file was applied, except
+// offlineKept. It reports whether it unset anything.
+func dropEnvFile(preset map[string]bool) bool {
+	dropped := false
+	for name := range environNames() {
+		if preset[name] || slices.Contains(offlineKept, name) {
+			continue
+		}
+		os.Unsetenv(name)
+		dropped = true
+	}
+	return dropped
 }
 
 func run() int {
-	if !loadEnvFile(".env", os.Stderr) {
-		return 2
-	}
-	cfg, err := config.Load()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+	cfg, ok := loadConfig(".env", os.Stderr)
+	if !ok {
 		return 2
 	}
 

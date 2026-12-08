@@ -48,7 +48,8 @@ make demo
 
 `make run-offline` 不使用 `.env` 裡的 LINE 與 LLM 設定（強制使用記憶體儲存、假模型與 mock channel），
 所以就算 `.env` 已經填好正式 Demo 的金鑰，它仍然是現場出狀況時可以立刻切換的備案。
-`.env` 裡有讀不懂的行時（見[環境變數](#環境變數)的規則），它會印出一行警告、略過整個 `.env`，改用預設值在 `127.0.0.1:8080` 啟動，不會因此起不來。
+`.env` 裡有讀不懂的行（見[環境變數](#環境變數)的規則）或無效的設定值時，它會印出警告、略過 `.env` 的設定，改用預設值啟動，不會因此起不來
+（讀得懂的 `.env` 仍會保留 `HTTP_ADDR` 與 `MOCK_CHANNEL_TOKEN` 兩項，因為 `make demo`、`make chat-*` 也是從同一個檔案讀這兩項；都沒有時聽在 `127.0.0.1:8080`）。
 
 > 離線模式的「LLM」是一個規則式的假模型（`internal/adapters/llm/mockllm`），只看得懂 Demo 劇本這類句型，
 > 用途是讓流程在沒有金鑰時也能完整展示。正式 Demo 請接上真實模型（見下文）。
@@ -303,7 +304,7 @@ make demo                        # 透過 mock channel 跑完整劇本（情境 
 ```
 
 > 8080 被占用時在 `.env` 設定 `APP_PORT`（例如 `APP_PORT=18080`）：上面的 `curl` 改用那個埠，
-> `make demo`、`make chat-*` 要加上 `BASE_URL=http://localhost:18080`（`make up` 結束時會印出 compose 實際發佈的網址），ngrok / cloudflared 也要指向它。
+> `make demo`、`make chat-*` 要加上 `BASE_URL=http://localhost:18080`（`make up` 結束時會印出 compose 實際發佈的網址；app 容器沒有在執行時則提示去看日誌），ngrok / cloudflared 也要指向它。
 
 > `.env` 填了 LINE 金鑰之後（情境 B），`channels` 會變成 `["line"]`，mock channel 自動關閉，`make demo` 會得到 404——
 > 這是刻意的安全預設，說明與同時啟用的方法見[免 LINE 本機測試](#免-line-本機測試cli-與-curl)。
@@ -569,15 +570,18 @@ curl -s "$B/mock/outbox?user_id=mock-boss&after=1&wait=15"
 載入器接受的每一種寫法，讀出來的值都和 Docker Compose 相同（逐項對照過，`make test-dotenv-parity` 可以用你機器上的 Docker Compose 再驗一次）；
 Docker Compose 會讀成「和看起來不一樣」的寫法，載入器一律拒絕，不會自己猜：
 
-- 同一個變數出現兩次時以最後一行為準；已經存在於環境變數的值不會被 `.env` 蓋掉。
+- 同一個變數出現兩次時以最後一行為準。`make run` / `make preflight` 下，已經存在於環境變數的值不會被 `.env` 蓋掉；
+  `docker compose` 下容器拿到的是 `.env` 的值，終端機裡設定的環境變數只影響 `APP_PORT`、`APP_BIND`、`POSTGRES_PORT` 這類寫在 `docker-compose.yml` 裡的項目。
 - 值後面的說明要以「空白 + `#`」開頭。值留空時同一行不要加說明：`KEY=   # 說明` 在 Docker Compose 下值會變成「# 說明」。
   `make run` / `make preflight` 會指出是哪一行；用 `docker compose` 啟動時則是容器啟動失敗並指出是哪個變數（`X starts with "#"`）。也因為這條檢查，任何設定值都不能以 `#` 開頭。
 - 值裡有 `$`、反斜線、雙引號或「空白 + `#`」時用單引號包起來（`KEY='p@$$w0rd'`）。值本身含有單引號、或以反斜線結尾時沒辦法這樣包（Docker Compose 會把 `\'` 當成跳脫的引號），請換一個不含這些字元的值。
-- 等號兩側與值的前後不要有全形空白（Docker Compose 只會去掉半形空白，全形空白會變成值的一部分）。
+- 等號兩側不要有全形空白：Docker Compose 遇到等號前面的全形空白會直接報錯，等號後面（值前面）的則會變成值的一部分。行首與值結尾的全形空白兩邊都會去掉，不影響結果。
 - 上面這些寫法只要出現一行，`make run` 與 `make preflight` 就會拒絕整個檔案：伺服器不啟動、`make preflight` 的「設定」項目失敗，訊息指出行號（認得出變數名稱時也會指出名稱），但不會印出該行的任何內容（裡面可能有金鑰）。
-  **`docker compose` 不會拒絕**：沒有用單引號包住的 `$` 會被它展開、雙引號裡的反斜線會被它解讀，最多印出一行警告，容器拿到的就是改過的值，容器裡的檢查看不出來。
+  **`docker compose` 多半不會拒絕**：沒有用單引號包住的 `$` 會被它展開、雙引號裡的反斜線會被它解讀，頂多印出警告，容器拿到的就是改過的值，容器裡的檢查看不出來
+  （少數寫法它自己也會報錯，例如等號前面的全形空白，而且它的錯誤訊息會印出那一行的內容）。
   所以即使只用 docker compose，填好 `.env` 之後也請在本機執行一次 `make preflight`（只有它看得到這個檔案）。
-- `make run-offline` 是例外：它是現場的備案，遇到讀不懂的 `.env` 只會印出警告並略過整個檔案（`ORG_AGENT_DOTENV=optional`）。
+- `make run-offline` 是例外（`ORG_AGENT_DOTENV=optional`）：它是現場的備案，遇到讀不懂的 `.env` 只會印出警告並略過整個檔案；
+  `.env` 讀得懂但裡面的設定值無效時（例如 `LLM_TIMEOUT=60` 少了單位），同樣印出警告並改用預設值，只保留 `HTTP_ADDR` 與 `MOCK_CHANNEL_TOKEN`。命令列或環境變數本身給錯的值仍然會讓它停下來。
 
 | 變數 | 預設 | 說明 |
 | --- | --- | --- |

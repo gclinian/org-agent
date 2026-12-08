@@ -256,6 +256,8 @@ func TestIsCourtesy(t *testing.T) {
 		// With a sentence-final particle, a form of address or full-width letters.
 		"收到了", "明白了", "了解了", "好了", "好啦", "好唷", "好吧", "對啊", "OK了", "OK 喔！", "ＯＫ", "ｏｋ　收到", "好啦謝謝",
 		"感恩", "感謝您", "謝謝老闆", "老闆好", "可以", "可以了", "👌", "👍🏻",
+		"好，我知道了", "懂了", "知道", "已收到", "好欸", "好捏", "好的呢", "好噠", "OK的", "謝囉", "謝謝大家", "辛苦大家了",
+		"謝謝經理", "好的經理", "沒事", "Got it", "noted", "各位辛苦了",
 	} {
 		if !IsCourtesy(text) {
 			t.Errorf("IsCourtesy(%q) = false, want true", text)
@@ -267,6 +269,8 @@ func TestIsCourtesy(t *testing.T) {
 		// A particle or a form of address alone, and anything with content.
 		"了", "啦", "老闆", "不用了", "不可以", "可以改成週四嗎", "好了，改成週四", "好啦，取消吧", "老闆說要改期", "book", "this",
 		"OK 週四", "對，週四", "好，就這樣",
+		"不知道", "你知道嗎", "我不懂", "的", "經理", "大家", "經理說可以改期", "沒事了，改成週四", "通知大家改期", "noted, move it to Thursday",
+		"不好", "不對", "還好", "好像可以", "可以嗎", "好不好", "好嗎", "收到報價", "明白人",
 	} {
 		if IsCourtesy(text) {
 			t.Errorf("IsCourtesy(%q) = true, want false", text)

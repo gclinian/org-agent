@@ -42,9 +42,12 @@ import (
 //     quote is escaped and the value goes on);
 //   - an unquoted value that starts with #, as in "KEY=  # note": for
 //     Compose the note is the value;
-//   - a full-width or other Unicode space next to a key or a value (Compose
-//     trims only ASCII white space, U+0085 and U+00A0), and a line that is
-//     only "export".
+//   - a full-width or other Unicode space between the key and "=" (Compose
+//     fails on it) or before the value (Compose keeps it as part of the
+//     value; it trims only ASCII white space, U+0085 and U+00A0 there). At
+//     the start of a line and at the end of a value Compose drops every
+//     Unicode space, and so does this loader;
+//   - a line that is only "export".
 //
 // Variables that were already set in the process environment are never
 // overridden. A missing file is not an error. The file is applied as a
@@ -97,7 +100,7 @@ func LoadDotEnv(path string) (int, error) {
 // key is not a valid name: a secret pasted on a line of its own looks like
 // one.
 func parseDotEnvLine(line string) (key, value string, ok bool, err error) {
-	line = trimComposeSpace(line)
+	line = strings.TrimSpace(line)
 	if line == "" || strings.HasPrefix(line, "#") {
 		return "", "", false, nil
 	}
@@ -154,25 +157,27 @@ func parseDotEnvLine(line string) (key, value string, ok bool, err error) {
 		return key, inner, true, nil
 	}
 
-	// Unquoted: the value ends at the first " #".
+	// Unquoted: the value ends at the first " #", and what is left loses the
+	// white space at its end (any Unicode space, as in Compose).
 	if i := strings.Index(value, " #"); i >= 0 {
-		value = trimComposeSpace(value[:i])
+		value = strings.TrimRightFunc(value[:i], unicode.IsSpace)
 	}
 	switch {
 	case strings.HasPrefix(value, "#"):
 		return "", "", false, fmt.Errorf("%s: the value starts with #: Docker Compose reads a note after an empty value (KEY=  # note) as the value; leave the value empty and put the note on its own line (a value that really starts with # needs single quotes, and no org-agent setting may start with #)", key)
-	case value != strings.TrimSpace(value):
-		// Only a Unicode space Compose does not trim can be left at an end.
-		return "", "", false, fmt.Errorf("%s: a full-width or other Unicode space next to the value, which Docker Compose keeps as part of the value; remove it", key)
+	case value != strings.TrimLeftFunc(value, unicode.IsSpace):
+		// Only a Unicode space Compose does not trim can be left in front.
+		return "", "", false, fmt.Errorf("%s: a full-width or other Unicode space before the value, which Docker Compose keeps as part of the value; remove it", key)
 	case strings.Contains(value, "$"):
 		return "", "", false, fmt.Errorf("%s: the value contains $, which Docker Compose expands; wrap the value in single quotes", key)
 	}
 	return key, value, true, nil
 }
 
-// trimComposeSpace trims the white space Docker Compose trims around keys
-// and values: tab, vertical tab, form feed, carriage return, space, U+0085
-// and U+00A0. Other Unicode spaces (the full-width U+3000 among them) stay.
+// trimComposeSpace trims the white space Docker Compose trims between a key,
+// its "=" and the value: tab, vertical tab, form feed, carriage return,
+// space, U+0085 and U+00A0. Other Unicode spaces (the full-width U+3000
+// among them) stay.
 func trimComposeSpace(s string) string {
 	return strings.TrimFunc(s, func(r rune) bool {
 		switch r {

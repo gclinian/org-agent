@@ -333,7 +333,7 @@ func TestDotEnvLinesReadAsDockerComposeReadsThem(t *testing.T) {
 		}
 	}
 	// Lines that set nothing.
-	for _, line := range []string{"", "   ", "# comment", "  # indented comment", "BARE_NAME", "export BARE_NAME"} {
+	for _, line := range []string{"", "   ", "\u3000", "\u3000\u2003 ", "# comment", "  # indented comment", "\u3000# comment", "BARE_NAME", "export BARE_NAME"} {
 		if _, _, ok, err := parseDotEnvLine(line); ok || err != nil {
 			t.Errorf("%q -> ok=%v err=%v, want a skipped line", line, ok, err)
 		}
@@ -373,6 +373,14 @@ var composeVerifiedLines = map[string]string{
 	"K=value\r":                         "value",
 	"K=修改意見 # 說明":                       "修改意見",
 	"K=  'quoted after spaces'  # note": "quoted after spaces",
+	// Docker Compose drops any Unicode space at the start of a line and at
+	// the end of a value.
+	"K=v\u3000":        "v",
+	"K=v\u3000 # note": "v",
+	"K=\u3000 # note":  "",
+	"K=v\u2003":        "v",
+	"\u3000K=lead":     "lead",
+	"K='q'\u3000":      "q",
 }
 
 // TestDotEnvAgainstDockerCompose asks the installed Docker Compose how it
@@ -453,19 +461,18 @@ func TestDotEnvLinesThatWouldDifferAreRefused(t *testing.T) {
 		"K='a" + secret + `\' #x'`: "escaped quote",
 		// Docker Compose keeps a full-width space as part of the value, and
 		// refuses one next to the key.
-		"K=\u3000" + secret:             "Unicode space",
-		"K=" + secret + "\u3000":        "Unicode space",
-		"K=\u3000'" + secret + "'":      "Unicode space",
-		"K=" + secret + "\u3000 # note": "Unicode space",
-		"K=\u2003" + secret:             "Unicode space",
-		"K\u3000=" + secret:             "cannot contain a space",
-		"\u3000K=" + secret:             "cannot contain a space",
-		"\u3000":                        "no = on this line",
-		"export":                        "after export",
-		"export  ":                      "after export",
-		"=" + secret:                    "key is empty",
-		"K@Y=" + secret:                 "may only contain",
-		"1K=" + secret:                  "may only contain",
+		"K=\u3000" + secret:              "Unicode space",
+		"K=\u3000'" + secret + "'":       "Unicode space",
+		"K=\u2003" + secret:              "Unicode space",
+		"K=\u3000#" + secret:             "Unicode space",
+		"K\u3000=" + secret:              "cannot contain a space",
+		"export\u3000K=" + secret:        "cannot contain a space",
+		"K='" + secret + "'\u3000# note": "closing quote",
+		"export":                         "after export",
+		"export  ":                       "after export",
+		"=" + secret:                     "key is empty",
+		"K@Y=" + secret:                  "may only contain",
+		"1K=" + secret:                   "may only contain",
 	} {
 		_, _, ok, err := parseDotEnvLine(line)
 		if err == nil || ok {
